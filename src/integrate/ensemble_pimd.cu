@@ -2,15 +2,15 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
@@ -458,9 +458,6 @@ void Ensemble_PIMD::initialize(Atom& atom)
   free_ring_polymer_frequency.resize(number_of_beads);
   free_ring_polymer_cosine.resize(number_of_beads);
   free_ring_polymer_sine.resize(number_of_beads);
-  if (use_eco_pimd) {
-    eco_mode_factors.resize(number_of_beads);
-  }
 
   position_normal.resize(number_of_atoms * number_of_beads * 3);
   velocity_normal.resize(number_of_atoms * number_of_beads * 3);
@@ -524,7 +521,7 @@ void Ensemble_PIMD::update_eco_modes()
   const double x_max = cm_to_kelvin * eco_omega_max_cm1 / temperature;
   Eco_PIMD_Result result =
     find_eco_pimd_frequencies(number_of_beads, x_max, eco_independent_frequencies);
-  eco_mode_factors.copy_from_host(result.mode_factors.data());
+  eco_mode_factors = std::move(result.mode_factors);
   eco_independent_frequencies = std::move(result.independent_frequencies);
   eco_last_temperature = temperature;
 

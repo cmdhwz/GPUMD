@@ -2,13 +2,13 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version. GPUMD is distributed in the hope that it will be useful, but
    WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
-   PARTICULAR PURPOSE.  See the GNU General Public License for more details. You should have
-   received a copy of the GNU General Public License along with GPUMD.  If not, see
-   <http://www.gnu.org/licenses/>.
+   PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more details. You should have
+   received a copy of the GNU Lesser General Public License along with GPUMD.  If not, see
+   <https://www.gnu.org/licenses/>.
 */
 
 /*----------------------------------------------------------------------------80
@@ -313,7 +313,7 @@ void Force::parse_potential(
 
   potential->N1 = 0;
   potential->N2 = number_of_atoms;
-  potential->set_pppm_mesh_spacing(pppm_mesh_spacing_);
+  if (pppm_mesh_spacing_ > 0.0) potential->set_pppm_mesh_spacing(pppm_mesh_spacing_);
   potential->set_md_qnep_bec(md_qnep_bec_mode_ == 1);
 
   // Move the pointer into the list of potentials
@@ -1160,7 +1160,7 @@ void Force::refresh_pimd_bead_gpu_workers_()
       (use_primary_batch_neighbor_setting || use_primary_dp_neighbor_setting)
         ? pimd_bead_neighbor_always_rebuild_
         : false);
-    potentials[0]->set_pppm_mesh_spacing(pppm_mesh_spacing_);
+    if (pppm_mesh_spacing_ > 0.0) potentials[0]->set_pppm_mesh_spacing(pppm_mesh_spacing_);
     potentials[0]->set_pimd_batch_bec(pimd_qnep_batch_bec_enabled_());
     potentials[0]->set_pimd_batch_profile(primary_batch_profile);
   }
@@ -1206,7 +1206,7 @@ void Force::refresh_pimd_bead_gpu_workers_()
     worker->potential->set_pimd_batch_profile(pimd_nep_batch_profile_enabled_);
     worker->potential->set_pimd_batch_bec(pimd_qnep_batch_bec_enabled_());
     worker->potential->set_neighbor_rebuild(pimd_bead_neighbor_always_rebuild_);
-    worker->potential->set_pppm_mesh_spacing(pppm_mesh_spacing_);
+    if (pppm_mesh_spacing_ > 0.0) worker->potential->set_pppm_mesh_spacing(pppm_mesh_spacing_);
     worker->potential->N1 = 0;
     worker->potential->N2 = number_of_atoms_;
     worker->type.resize(number_of_atoms_);
@@ -1906,6 +1906,36 @@ void Force::compute_single_potential(
     potential.compute(
       box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
   }
+}
+
+void Force::compute_one_potential(
+  const int potential_index,
+  Box& box,
+  GPU_Vector<double>& position_per_atom,
+  GPU_Vector<int>& type,
+  const std::vector<Group>& group,
+  GPU_Vector<double>& potential_per_atom,
+  GPU_Vector<double>& force_per_atom,
+  GPU_Vector<double>& virial_per_atom)
+{
+  const int number_of_atoms = type.size();
+  initialize_properties<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
+    number_of_atoms,
+    force_per_atom.data(),
+    force_per_atom.data() + number_of_atoms,
+    force_per_atom.data() + number_of_atoms * 2,
+    potential_per_atom.data(),
+    virial_per_atom.data());
+  GPU_CHECK_KERNEL
+  compute_single_potential(
+    *potentials[potential_index],
+    box,
+    position_per_atom,
+    type,
+    group,
+    potential_per_atom,
+    force_per_atom,
+    virial_per_atom);
 }
 
 void Force::compute_potentials(

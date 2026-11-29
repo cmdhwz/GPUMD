@@ -2,15 +2,15 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #pragma once
@@ -56,7 +56,8 @@ public:
   void initialize(
     const float alpha_input,
     const bool need_peratom_virial_input,
-    const bool need_peratom_virial_every_batch_input);
+    const bool need_peratom_virial_every_batch_input,
+    const double mesh_spacing_input);
   void set_mesh_spacing(const double value)
   {
     mesh_spacing = value;
@@ -158,8 +159,8 @@ public:
     float two_pi_over_K[3]; // 2 * pi ./ K
   };
 private:
+  Para para = {};
   double mesh_spacing = 1.0;
-  Para para;
   GPU_Vector<float> kx;
   GPU_Vector<float> ky;
   GPU_Vector<float> kz;
@@ -239,9 +240,10 @@ private:
   gpufftHandle plan_batch = 0;
   gpufftHandle plan_inverse_batch = 0;
   int batch_capacity = 0;
+  void destroy_plans();
   void allocate_memory();
   void allocate_virial_memory();
-  void allocate_batch_memory(const int number_of_beads);
+  void allocate_batch_memory(const int number_of_beads, const bool peratom_virial);
   void find_para(const int N, const Box& box);
   bool current_force_mesh_matches(
     const int N,
@@ -264,6 +266,7 @@ private:
     const GPU_Vector<double>& position,
     const GPU_Vector<float>& D_real,
     const int pppm_call_index);
+  void print_mesh(const int N1, const int N2, const Box& box, const float* charge);
 
   bool need_peratom_virial = false;
   bool need_peratom_virial_every_batch = false;

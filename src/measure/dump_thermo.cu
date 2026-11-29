@@ -2,15 +2,15 @@
     Copyright 2017 Zheyong Fan and GPUMD development team
     This file is part of GPUMD.
     GPUMD is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
+    it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
     GPUMD is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-    You should have received a copy of the GNU General Public License
-    along with GPUMD.  If not, see <http://www.gnu.org/licenses/>.
+    GNU Lesser General Public License for more details.
+    You should have received a copy of the GNU Lesser General Public License
+    along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /*-----------------------------------------------------------------------------------------------100
@@ -53,6 +53,59 @@ void Dump_Thermo::parse(const std::vector<std::string>& tokens)
     rp_energy_ = true;
   }
   printf("Dump thermo every %d steps.\n", dump_interval_);
+}
+
+double write_thermo_row(
+  FILE* fid,
+  GPU_Vector<double>& gpu_thermo,
+  const bool thermo_holds_kinetic_energy,
+  const double temperature_target,
+  const int number_of_atoms_for_temperature,
+  const Box& box,
+  const bool end_row)
+{
+  double thermo[8];
+  gpu_thermo.copy_to_host(thermo, 8);
+  double energy_kin, temperature;
+  if (thermo_holds_kinetic_energy) {
+    energy_kin = thermo[0];
+    temperature = temperature_target;
+  } else {
+    energy_kin = 1.5 * number_of_atoms_for_temperature * K_B * thermo[0];
+    temperature = thermo[0];
+  }
+
+  // stress components are in Voigt notation: xx, yy, zz, yz, xz, xy
+  fprintf(
+    fid,
+    "%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e",
+    temperature,
+    energy_kin,
+    thermo[1],
+    thermo[2] * PRESSURE_UNIT_CONVERSION,
+    thermo[3] * PRESSURE_UNIT_CONVERSION,
+    thermo[4] * PRESSURE_UNIT_CONVERSION,
+    thermo[7] * PRESSURE_UNIT_CONVERSION,
+    thermo[6] * PRESSURE_UNIT_CONVERSION,
+    thermo[5] * PRESSURE_UNIT_CONVERSION);
+
+  fprintf(
+    fid,
+    "%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e",
+    box.cpu_h[0],
+    box.cpu_h[3],
+    box.cpu_h[6],
+    box.cpu_h[1],
+    box.cpu_h[4],
+    box.cpu_h[7],
+    box.cpu_h[2],
+    box.cpu_h[5],
+    box.cpu_h[8]);
+  if (end_row) {
+    fprintf(fid, "\n");
+    fflush(fid);
+  }
+  return thermo[1];
 }
 
 void Dump_Thermo::pre_run(
@@ -132,23 +185,13 @@ void Dump_Thermo::end_of_step(
   if ((step + 1) % dump_interval_ != 0)
     return;
 
-  int number_of_atoms_fixed =
-    (fixed_group < 0)
-      ? 0
-      : group[integrate.get_fixed_grouping_method()].cpu_size[fixed_group];
-
-  double thermo[8];
-  gpu_thermo.copy_to_host(thermo, 8);
-  double energy_kin, temperature;
-  if (is_pimd(integrate.get_type())) {
-    energy_kin = thermo[0];
-    temperature = temperature_target;
-  } else {
-    const int number_of_atoms_moving = atom.number_of_atoms - number_of_atoms_fixed;
-    energy_kin = 1.5 * number_of_atoms_moving * K_B * thermo[0];
-    temperature = thermo[0];
-  }
-
+  const double potential_energy = write_thermo_row(
+    fid_,
+    gpu_thermo,
+    is_pimd(integrate.get_type()),
+    integrate.get_target_temperature_of_step(),
+    integrate.get_number_of_atoms_for_temperature(atom.number_of_atoms, group),
+    box, false);
   double ke_rp = 0.0;
   double pe_rp = 0.0;
   double e_spring = 0.0;
@@ -158,7 +201,7 @@ void Dump_Thermo::end_of_step(
   double d_h_conserved = 0.0;
   if (rp_energy_) {
     rp_ensemble_->get_ring_polymer_energy(atom.mass, ke_rp, e_spring, w_nonham);
-    pe_rp = thermo[1];
+    pe_rp = potential_energy;
     h_rp = ke_rp + pe_rp + e_spring;
     h_conserved = h_rp - w_nonham;
     if (!conserved_reference_set_) {
@@ -169,32 +212,7 @@ void Dump_Thermo::end_of_step(
       1000.0 * (h_conserved - h_conserved_reference_) / atom.number_of_atoms;
   }
 
-  // stress components are in Voigt notation: xx, yy, zz, yz, xz, xy
-  fprintf(
-    fid_,
-    "%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e",
-    temperature,
-    energy_kin,
-    thermo[1],
-    thermo[2] * PRESSURE_UNIT_CONVERSION,
-    thermo[3] * PRESSURE_UNIT_CONVERSION,
-    thermo[4] * PRESSURE_UNIT_CONVERSION,
-    thermo[7] * PRESSURE_UNIT_CONVERSION,
-    thermo[6] * PRESSURE_UNIT_CONVERSION,
-    thermo[5] * PRESSURE_UNIT_CONVERSION);
 
-  fprintf(
-    fid_,
-    "%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e",
-    box.cpu_h[0],
-    box.cpu_h[3],
-    box.cpu_h[6],
-    box.cpu_h[1],
-    box.cpu_h[4],
-    box.cpu_h[7],
-    box.cpu_h[2],
-    box.cpu_h[5],
-    box.cpu_h[8]);
   if (rp_energy_) {
     fprintf(
       fid_,

@@ -5,9 +5,11 @@
 :attr:`pppm_mesh_spacing`
 =========================
 
-This keyword sets the target PPPM mesh spacing in Angstrom. The default is
-``1.0``. The mesh size in each box direction is still rounded up using the
-existing internal FFT-friendly rule.
+This keyword sets the target PPPM mesh spacing in Angstrom. If it is omitted,
+the spacing comes from :attr:`kspace`, whose default is
+:math:`\min(1, r_c^R/6)` Angstrom. An explicit ``pppm_mesh_spacing`` overrides
+the spacing selected by ``kspace``. The mesh size in each box direction is
+rounded up using the internal FFT-friendly rule and does not shrink.
 
 Syntax
 ------
