@@ -30,7 +30,7 @@ def test_dump_restart_backup_directory_preserves_latest_root_restart():
     assert "std::string backup_directory_;" in header
     assert "num_param != 2 && num_param != 3" in parse
     assert "is_valid_backup_directory_name" in parse
-    assert "backup_directory_ = tokens[2]" in parse
+    assert "backup_directory_ = param[2]" in parse
     assert "make_restart_backup_directory(backup_directory_)" in pre_run
     assert 'filename = "restart.xyz"' in end_of_step
     assert 'backup_filename << backup_directory_ << "/restart_step_"' in end_of_step

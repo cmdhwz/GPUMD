@@ -45,7 +45,6 @@ IGNORED_STDOUT_LINES = (
     re.compile(rb"^\*\s+version \d+(?:\.\d+)*(?:[-+][A-Za-z0-9_.-]+)?\s+\*$"),
     re.compile(rb"^\s*Time used(?: for this run)?\s*=.*$"),
     re.compile(rb"^\s*Time used for (?:initialization|training|predicting)\s*=.*$"),
-    re.compile(rb"^Total wall time including dynamics and postprocess = [-+0-9.eE]+ second\.$"),
     re.compile(rb"^\s*Speed of this run\s*=.*$"),
 )
 IGNORED_STDERR_LINES = (

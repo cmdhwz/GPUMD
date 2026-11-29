@@ -184,10 +184,8 @@ class RelationRunnerTests(unittest.TestCase):
             b"kept line\n"
             b"Time used for training = 1.234 s.\n"
             b"Time used for predicting = 2.345 s.\n"
-            b"Total wall time including dynamics and postprocess = 1.2e-05 second.\n"
-            b"Total wall time including dynamics and postprocess = invalid second.\n"
         )
-        self.assertEqual(runner.normalize_stdout(data), b"kept line\nTotal wall time including dynamics and postprocess = invalid second.\n")
+        self.assertEqual(runner.normalize_stdout(data), b"kept line\n")
 
     def test_nep_program_stages_input_as_nep_in(self):
         source_dir = self.invocation_root / "sources" / "nep_input"

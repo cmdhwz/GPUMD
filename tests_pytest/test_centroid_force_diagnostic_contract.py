@@ -18,8 +18,8 @@ def test_centroid_force_diagnostic_reuses_immediate_centroid_hac_data():
     )
 
     assert '#include "measure/centroid_force_diagnostic.cuh"' in run_source
-    assert 'tokens[0] == "centroid_force_diagnostic"' in measure_source
-    assert "new Centroid_Force_Diagnostic" in measure_source
+    assert 'strcmp(param[0], "centroid_force_diagnostic")' in run_source
+    assert "new Centroid_Force_Diagnostic" in run_source
     assert "centroid_force_diagnostic->set_hac(centroid_force_hac)" in run_source
     assert "centroid_force_ready" in hac_header
     assert "centroid_force_per_atom" in hac_header
@@ -36,8 +36,8 @@ def test_centroid_force_diagnostic_reuses_immediate_centroid_hac_data():
     assert "force.compute(" not in diagnostic_source
     assert "TIME_UNIT_CONVERSION" in diagnostic_source
     assert "# columns step time_fs" in diagnostic_source
-    assert 'action->action_name == "compute_hnemd"' in run_source
-    assert 'action->action_name == "compute_hnemdec"' in run_source
+    assert "force.compute_hnemd_" in diagnostic_source
+    assert "force.compute_hnemdec_" in diagnostic_source
     assert "num_target_pressure_components" in diagnostic_source
     assert "use_scr_barostat" in diagnostic_source
     assert "const double delta_max = std::isfinite(delta_rms)" in diagnostic_source
@@ -63,7 +63,7 @@ def test_centroid_force_diagnostic_reuses_immediate_centroid_hac_data():
         assert species in diagnostic_source
 
     end_of_step = measure_source[measure_source.index("void Measure::end_of_step") :]
-    action_loop = end_of_step.index("for (auto& action : actions_)")
+    action_loop = end_of_step.index("for (auto& action : actions)")
     property_loop = end_of_step.index("for (auto& property : properties)", action_loop)
     assert property_loop > action_loop
 
