@@ -120,7 +120,7 @@ static bool parse_initial_replicate(
   return false;
 }
 
-Run::Run(const RunInput& run_input)
+Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<int>& batch_steps, double batch_temperature, const std::string& reference_file)
 {
   print_line_1();
   printf("Started initializing positions and related parameters.\n");
@@ -129,13 +129,15 @@ Run::Run(const RunInput& run_input)
 
   has_replicate_ = parse_initial_replicate(run_input, replicate_size_);
 
-  initialize_position(
-    run_input,
-    has_velocity_in_xyz,
-    number_of_types,
-    box,
-    group,
-    atom);
+  if (batch_files.empty()) {
+    initialize_position(run_input, has_velocity_in_xyz, number_of_types, box, group, atom);
+  } else {
+    initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
+    box.batch_mode = true;
+    box.batch_count = batch_files.size();
+    atom.batch_steps = batch_steps;
+    integrate.set_batch_temperature(batch_temperature);
+  }
   first_potential_filename_ = get_first_potential_filename(run_input);
 
   if (has_replicate_) {
@@ -149,7 +151,9 @@ Run::Run(const RunInput& run_input)
   velocity.initialize_cpu(
     has_velocity_in_xyz, 300, atom, false, 123);
 
-  if (has_velocity_in_xyz) {
+  if (box.batch_mode) {
+    printf("Initialized %d trajectories with their restart positions and velocities.\n", box.batch_count);
+  } else if (has_velocity_in_xyz) {
     printf("Initialized velocities with data in model.xyz.\n");
   } else {
     printf("Initialized velocities with default T = 300 K.\n");
@@ -235,6 +239,7 @@ void Run::perform_a_run(const int number_of_steps)
   integrate.initialize(time_step, atom, box, group);
   measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
+  if (box.batch_mode) box.batch_sample_virial = false;
   // setup force for the first integrate step
   compute_force();
   atom.update_unwrapped_position(box);
@@ -242,8 +247,10 @@ void Run::perform_a_run(const int number_of_steps)
 
   double initial_time_step = time_step;
 
+  if (box.batch_mode) CHECK(gpuDeviceSynchronize());
   const auto time_begin = std::chrono::high_resolution_clock::now();
 
+  const int batch_hac_interval = box.batch_mode ? measure.hac_sample_interval() : 0;
   for (int step = 0; step < number_of_steps; ++step) {
 
     velocity.correct_velocity(step, group, atom);
@@ -258,6 +265,9 @@ void Run::perform_a_run(const int number_of_steps)
 
     force.advance_temperature();
 
+    if (box.batch_mode) {
+      box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
+    }
     measure.pre_force(step, time_step, integrate, group, atom, box, force);
     compute_force();
 
@@ -289,6 +299,7 @@ void Run::perform_a_run(const int number_of_steps)
   }
 
   print_line_1();
+  if (box.batch_mode) CHECK(gpuDeviceSynchronize());
   const auto time_finish = std::chrono::high_resolution_clock::now();
   const std::chrono::duration<double> time_used = time_finish - time_begin;
 

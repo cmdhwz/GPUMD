@@ -27,6 +27,7 @@ public:
     const int N1,
     const int N2,
     const double* box,
+    const int batch_count,
     const GPU_Vector<float>& charge,
     const GPU_Vector<double>& position_per_atom,
     GPU_Vector<float>& D_real,

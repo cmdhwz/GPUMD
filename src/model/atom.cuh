@@ -24,6 +24,7 @@ class Atom
 {
 public:
   int number_of_atoms = 0;
+  std::vector<int> batch_steps;
   std::vector<int> cpu_type;
   std::vector<int> cpu_type_size;
   std::vector<double> cpu_mass;

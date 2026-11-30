@@ -61,6 +61,7 @@ Below you can find a listing of keywords for the ``run.in`` input file.
    compute_dpdt
    compute_elastic
    compute_gkma
+   nve_batch
    compute_hac
    compute_hnema
    compute_hnemd

@@ -20,6 +20,7 @@ Combining high accuracy and low cost in atomistic simulations and application to
 heat transport, Phys. Rev. B. 104, 104309 (2021).
 ------------------------------------------------------------------------------*/
 
+#include "neighbor_capacity.cuh"
 #include "neighbor.cuh"
 #include "nep.cuh"
 #include "nep_small_box.cuh"
@@ -330,6 +331,7 @@ NEP::NEP(const char* file_potential, const int num_atoms, const RunInput& run_in
     zbl.num_types = paramb.num_types;
   }
 
+  check_nep_index_range(num_atoms, annmb.dim, paramb);
   nep_data.f12x.resize(num_atoms * paramb.MN_angular);
   nep_data.f12y.resize(num_atoms * paramb.MN_angular);
   nep_data.f12z.resize(num_atoms * paramb.MN_angular);
@@ -411,9 +413,11 @@ static __global__ void find_neighbor_list_large_box(
     if (d12_square >= rc_radial * rc_radial) {
       continue;
     }
+    check_neighbor_capacity(count_radial, paramb.MN_radial);
     g_NL_radial[static_cast<size_t>(N) * count_radial++ + n1] = n2;
     if (d12_square < rc_angular * rc_angular) {
-      g_NL_angular[count_angular++ * N + n1] = n2;
+      check_neighbor_capacity(count_angular, paramb.MN_angular);
+      g_NL_angular[static_cast<size_t>(count_angular++) * N + n1] = n2;
     }
   }
 
@@ -1019,8 +1023,7 @@ void NEP::compute_small_box(
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
-  const int big_neighbor_size = 2000;
-  const int size_x12 = type.size() * big_neighbor_size;
+  const size_t size_x12 = small_box_data.NL_radial.size();
 
   find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
@@ -1029,6 +1032,7 @@ void NEP::compute_small_box(
     N2,
     box,
     ebox,
+    small_box_data.NL_radial.size() / N,
     type.data(),
     position_per_atom.data(),
     position_per_atom.data() + N,
@@ -1224,18 +1228,7 @@ void NEP::compute(
 {
   const bool is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
   if (is_small_box) {
-    // update small_box_data
-    const int current_num_atoms = type.size();
-    if (small_box_data.NN_radial.size() != current_num_atoms) {
-        const int big_neighbor_size = 2000;
-        const int size_x12 = current_num_atoms * big_neighbor_size;
-
-        small_box_data.NN_radial.resize(current_num_atoms);
-        small_box_data.NL_radial.resize(size_x12);
-        small_box_data.NN_angular.resize(current_num_atoms);
-        small_box_data.NL_angular.resize(size_x12);
-        small_box_data.r12.resize(size_x12 * 6);
-    }
+    allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
 
     compute_small_box(
       box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
@@ -1530,8 +1523,7 @@ void NEP::compute_small_box(
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
-  const int big_neighbor_size = 2000;
-  const int size_x12 = type.size() * big_neighbor_size;
+  const size_t size_x12 = small_box_data.NL_radial.size();
 
   find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
@@ -1540,6 +1532,7 @@ void NEP::compute_small_box(
     N2,
     box,
     ebox,
+    small_box_data.NL_radial.size() / N,
     type.data(),
     position_per_atom.data(),
     position_per_atom.data() + N,
@@ -1677,18 +1670,7 @@ void NEP::compute(
   const bool is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
 
   if (is_small_box) {
-    // update small_box_data
-    const int current_num_atoms = type.size();
-    if (small_box_data.NN_radial.size() != current_num_atoms) {
-        const int big_neighbor_size = 2000;
-        const int size_x12 = current_num_atoms * big_neighbor_size;
-
-        small_box_data.NN_radial.resize(current_num_atoms);
-        small_box_data.NL_radial.resize(size_x12);
-        small_box_data.NN_angular.resize(current_num_atoms);
-        small_box_data.NL_angular.resize(size_x12);
-        small_box_data.r12.resize(size_x12 * 6);
-    }
+    allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
 
     compute_small_box(
       temperature,

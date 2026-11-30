@@ -20,6 +20,7 @@ Combining high accuracy and low cost in atomistic simulations and application to
 heat transport, Phys. Rev. B. 104, 104309 (2021).
 ------------------------------------------------------------------------------*/
 
+#include "neighbor_capacity.cuh"
 #include "neighbor.cuh"
 #include "nep_charge.cuh"
 #include "nep_charge_small_box.cuh"
@@ -426,6 +427,7 @@ NEP_Charge::NEP_Charge(
   charge_para.A = erfc(float(PI)) / (paramb.rc_radial * paramb.rc_radial);
   charge_para.A += charge_para.two_alpha_over_sqrt_pi * exp(-float(PI * PI)) / paramb.rc_radial;
   charge_para.B = - erfc(float(PI)) / paramb.rc_radial - charge_para.A * paramb.rc_radial;
+  check_nep_index_range(num_atoms, annmb.dim, paramb);
   nep_data.D_real.resize(num_atoms);
   nep_data.charge.resize(num_atoms);
   nep_data.charge_derivative.resize(num_atoms * annmb.dim);
@@ -504,7 +506,7 @@ static __global__ void find_neighbor_list_large_box(
   int count_angular = 0;
 
   for (int i1 = 0; i1 < g_NN_global[n1]; ++i1) {
-    int n2 = g_NL_global[n1 + N * i1];
+    int n2 = g_NL_global[n1 + size_t(N) * i1];
     float x12 = g_x[n2] - x1;
     float y12 = g_y[n2] - y1;
     float z12 = g_z[n2] - z1;
@@ -515,9 +517,11 @@ static __global__ void find_neighbor_list_large_box(
     if (d12_square >= rc_radial * rc_radial) {
       continue;
     }
-    g_NL_radial[count_radial++ * N + n1] = n2;
+    check_neighbor_capacity(count_radial, paramb.MN_radial);
+    g_NL_radial[static_cast<size_t>(count_radial++) * N + n1] = n2;
     if (d12_square < rc_angular * rc_angular) {
-      g_NL_angular[count_angular++ * N + n1] = n2;
+      check_neighbor_capacity(count_angular, paramb.MN_angular);
+      g_NL_angular[static_cast<size_t>(count_angular++) * N + n1] = n2;
     }
   }
 
@@ -655,6 +659,7 @@ static __global__ void find_descriptor(
 static __global__ void zero_total_charge(const int N, float* g_charge)
 {
   int tid = threadIdx.x;
+  g_charge += blockIdx.x * N;
   int number_of_batches = (N - 1) / 1024 + 1;
   __shared__ float s_charge[1024];
   float charge = 0.0f;
@@ -689,6 +694,7 @@ static __global__ void zero_total_charge(const int N, float* g_charge)
 static __global__ void zero_mean_D_real(const int N, float* g_D_real)
 {
   int tid = threadIdx.x;
+  g_D_real += blockIdx.x * N;
   int number_of_batches = (N - 1) / 1024 + 1;
   __shared__ double s_sum[1024];
   double sum = 0.0;
@@ -1437,7 +1443,7 @@ void NEP_Charge::compute_large_box(
   GPU_CHECK_KERNEL
 
   // enforce charge neutrality
-  zero_total_charge<<<1, 1024>>>(N, nep_data.charge.data());
+  zero_total_charge<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.charge.data());
   GPU_CHECK_KERNEL
 
   if (need_bec) {
@@ -1511,6 +1517,7 @@ void NEP_Charge::compute_large_box(
       N1,
       N2,
       box.cpu_h,
+      box.batch_count,
       nep_data.charge,
       position_per_atom,
       nep_data.D_real,
@@ -1542,7 +1549,7 @@ void NEP_Charge::compute_large_box(
   }
 
   // Chain rule correction: D_real -= mean(D_real)
-  zero_mean_D_real<<<1, 1024>>>(N, nep_data.D_real.data());
+  zero_mean_D_real<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.D_real.data());
   GPU_CHECK_KERNEL
 
   find_force_radial<<<grid_size, BLOCK_SIZE>>>(
@@ -1637,8 +1644,7 @@ void NEP_Charge::compute_small_box(
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
-  const int big_neighbor_size = 2000;
-  const int size_x12 = type.size() * big_neighbor_size;
+  const size_t size_x12 = small_box_data.NL_radial.size();
 
   find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
@@ -1647,6 +1653,7 @@ void NEP_Charge::compute_small_box(
     N2,
     box,
     ebox,
+    small_box_data.NL_radial.size() / N,
     type.data(),
     position_per_atom.data(),
     position_per_atom.data() + N,
@@ -1713,7 +1720,7 @@ void NEP_Charge::compute_small_box(
   GPU_CHECK_KERNEL
 
   // enforce charge neutrality
-  zero_total_charge<<<1, 1024>>>(N, nep_data.charge.data());
+  zero_total_charge<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.charge.data());
   GPU_CHECK_KERNEL
 
   if (need_bec) {
@@ -1785,6 +1792,7 @@ void NEP_Charge::compute_small_box(
       N1,
       N2,
       box.cpu_h,
+      box.batch_count,
       nep_data.charge,
       position_per_atom,
       nep_data.D_real,
@@ -1816,7 +1824,7 @@ void NEP_Charge::compute_small_box(
   }
 
   // Chain rule correction: D_real -= mean(D_real)
-  zero_mean_D_real<<<1, 1024>>>(N, nep_data.D_real.data());
+  zero_mean_D_real<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.D_real.data());
   GPU_CHECK_KERNEL
 
   find_force_radial_small_box<<<grid_size, BLOCK_SIZE>>>(
@@ -1959,18 +1967,7 @@ void NEP_Charge::compute(
 
   const bool is_small_box = get_expanded_box(paramb.rc_radial, box, ebox);
   if (is_small_box) {
-    // update small_box_data
-    const int current_num_atoms = type.size();
-    if (small_box_data.NN_radial.size() != current_num_atoms) {
-      const int big_neighbor_size = 2000;
-      const int size_x12 = current_num_atoms * big_neighbor_size;
-
-      small_box_data.NN_radial.resize(current_num_atoms);
-      small_box_data.NL_radial.resize(size_x12);
-      small_box_data.NN_angular.resize(current_num_atoms);
-      small_box_data.NL_angular.resize(size_x12);
-      small_box_data.r12.resize(size_x12 * 6);
-    }
+    allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
     compute_small_box(
       box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
   } else {

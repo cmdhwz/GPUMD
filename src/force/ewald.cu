@@ -145,6 +145,7 @@ static __global__ void find_structure_factor(
   const int num_kpoints,
   const int N1,
   const int N2,
+  const int batch_count,
   const float* g_charge,
   const double* g_x,
   const double* g_y,
@@ -159,7 +160,9 @@ static __global__ void find_structure_factor(
   if (nk < num_kpoints) {
     float S_real = 0.0f;
     float S_imag = 0.0f;
-    for (int n = N1; n < N2; ++n) {
+    const int lane_size = (N2 - N1) / batch_count;
+    const int lane = blockIdx.y;
+    for (int n = N1 + lane * lane_size; n < N1 + (lane + 1) * lane_size; ++n) {
       float kr = g_kx[nk] * float(g_x[n]) + g_ky[nk] * float(g_y[n]) + g_kz[nk] * float(g_z[n]);
       const float charge = g_charge[n];
       float sin_kr = sin(kr);
@@ -167,8 +170,8 @@ static __global__ void find_structure_factor(
       S_real += charge * cos_kr;
       S_imag -= charge * sin_kr;
     }
-    g_S_real[nk] = S_real;
-    g_S_imag[nk] = S_imag;
+    g_S_real[size_t(lane) * num_kpoints + nk] = S_real;
+    g_S_imag[size_t(lane) * num_kpoints + nk] = S_imag;
   }
 }
 
@@ -177,6 +180,7 @@ static __global__ void find_force_charge_reciprocal_space(
   const int N1,
   const int N2,
   const int num_kpoints,
+  const int batch_count,
   const float alpha_factor,
   const float* g_charge,
   const double* g_x,
@@ -198,6 +202,7 @@ static __global__ void find_force_charge_reciprocal_space(
   int n = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n < N2) {
     const float q = g_charge[n];
+    const int lane = (n - N1) / ((N2 - N1) / batch_count);
     float temp_energy_sum = 0.0f;
     float temp_virial_sum[6] = {0.0f};
     float temp_force_sum[3] = {0.0f};
@@ -208,8 +213,8 @@ static __global__ void find_force_charge_reciprocal_space(
       const float kz = g_kz[nk];
       const float kr = kx * g_x[n] + ky * g_y[n] + kz * g_z[n];
       const float G = g_G[nk];
-      const float S_real = g_S_real[nk];
-      const float S_imag = g_S_imag[nk];
+      const float S_real = g_S_real[size_t(lane) * num_kpoints + nk];
+      const float S_imag = g_S_imag[size_t(lane) * num_kpoints + nk];
       float sin_kr = sin(kr);
       float cos_kr = cos(kr);
       const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
@@ -251,6 +256,7 @@ void Ewald::find_force(
   const int N1,
   const int N2,
   const double* box,
+  const int batch_count,
   const GPU_Vector<float>& charge,
   const GPU_Vector<double>& position_per_atom,
   GPU_Vector<float>& D_real,
@@ -259,10 +265,15 @@ void Ewald::find_force(
   GPU_Vector<double>& potential_per_atom)
 {
   find_k_and_G(box);
-  find_structure_factor<<<(num_kpoints - 1) / 64 + 1, 64>>>(
+  if (S_real.size() < size_t(num_kpoints) * batch_count) {
+    S_real.resize(size_t(num_kpoints) * batch_count);
+    S_imag.resize(size_t(num_kpoints) * batch_count);
+  }
+  find_structure_factor<<<dim3((num_kpoints - 1) / 64 + 1, batch_count), 64>>>(
     num_kpoints,
     N1,
     N2,
+    batch_count,
     charge.data(),
     position_per_atom.data(),
     position_per_atom.data() + N,
@@ -279,6 +290,7 @@ void Ewald::find_force(
     N1,
     N2,
     num_kpoints,
+    batch_count,
     alpha_factor,
     charge.data(),
     position_per_atom.data(),

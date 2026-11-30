@@ -10,9 +10,9 @@ Write a restart file.
 Syntax
 ------
 
-This keyword only requires a single parameter, which is the output interval (number of steps) of updating the restart file::
+Specify the output interval in steps and optionally a directory for numbered backups::
 
-  dump_restart <interval>
+  dump_restart <interval> [directory]
 
 Example
 -------
@@ -28,3 +28,11 @@ Caveats
 -------
 This keyword is not propagating.
 That means, its effect will not be passed from one run to the next.
+
+An optional single directory name enables numbered backups, for example::
+
+  dump_restart 100000 restart_backups
+
+Each output is saved as ``restart_backups/restart_step_XXXXXXXXXX.xyz`` and
+also copied to ``restart.xyz``. Step numbers restart from one in each run;
+reusing a directory may overwrite files with matching names.

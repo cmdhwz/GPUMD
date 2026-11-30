@@ -70,6 +70,16 @@ The driver class dealing with measurement.
 #include <utility>
 #include <vector>
 
+int Measure::hac_sample_interval() const
+{
+  for (const auto& action : actions_) {
+    if (action->action_name == "compute_hac") {
+      return static_cast<const HAC*>(action.get())->sample_interval;
+    }
+  }
+  return 0;
+}
+
 bool Measure::parse_action(
   const std::vector<std::string>& tokens,
   const int number_of_types,

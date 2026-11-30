@@ -51,6 +51,7 @@ private:
   int number_of_beads;
 
 public:
+  void set_batch_temperature(double value) { temperature1 = temperature2 = temperature = value; }
   bool has_ensemble() const;
   EnsembleType get_type() const;
   int get_fixed_group() const;

@@ -18,11 +18,13 @@ neighbor list.
 ------------------------------------------------------------------------------*/
 
 #include "neighbor.cuh"
+#include "neighbor_capacity.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
 #include <cstring>
+#include <climits>
 
 static __device__ void find_cell_id(
   const Box& box,
@@ -55,6 +57,7 @@ static __global__ void find_cell_counts(
   if (n1 < N) {
     int cell_id;
     find_cell_id(box, x[n1], y[n1], z[n1], rc_inv, nx, ny, nz, cell_id);
+    if (box.batch_count > 1) cell_id += (n1 / (N / box.batch_count)) * nx * ny * nz;
     atomicAdd(&cell_count[cell_id], 1);
   }
 }
@@ -77,6 +80,7 @@ static __global__ void find_cell_contents(
   if (n1 < N) {
     int cell_id;
     find_cell_id(box, x[n1], y[n1], z[n1], rc_inv, nx, ny, nz, cell_id);
+    if (box.batch_count > 1) cell_id += (n1 / (N / box.batch_count)) * nx * ny * nz;
     const int ind = atomicAdd(&cell_count[cell_id], 1);
     cell_contents[cell_count_sum[cell_id] + ind] = n1;
   }
@@ -85,6 +89,8 @@ static __global__ void find_cell_contents(
 static __global__ void gpu_find_neighbor_ON1(
   const Box box,
   const int N,
+  const int capacity,
+  const int* rebuild_lane,
   const int N1,
   const int N2,
   const int* __restrict__ type,
@@ -103,6 +109,7 @@ static __global__ void gpu_find_neighbor_ON1(
   const float cutoff_square)
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
+  if (n1 < N2 && rebuild_lane && !rebuild_lane[n1 / (N / box.batch_count)]) return;
   int count = 0;
   if (n1 < N2) {
     const double x1 = x[n1];
@@ -113,6 +120,7 @@ static __global__ void gpu_find_neighbor_ON1(
     int cell_id_y;
     int cell_id_z;
     find_cell_id(box, x1, y1, z1, rc_inv, nx, ny, nz, cell_id_x, cell_id_y, cell_id_z, cell_id);
+    if (box.batch_count > 1) cell_id += (n1 / (N / box.batch_count)) * nx * ny * nz;
 
     int z_begin, z_end;
     int y_begin, y_end;
@@ -153,6 +161,7 @@ static __global__ void gpu_find_neighbor_ON1(
               const float d2 = x12 * x12 + y12 * y12 + z12 * z12;
 
               if (d2 < cutoff_square) {
+                check_neighbor_capacity(count, capacity);
                 NL[static_cast<size_t>(N) * count++ + n1] = n2;
               }
             }
@@ -180,7 +189,13 @@ void find_cell_list(
   const double* x = position_per_atom.data();
   const double* y = position_per_atom.data() + N;
   const double* z = position_per_atom.data() + N * 2;
-  const int N_cells = num_bins[0] * num_bins[1] * num_bins[2];
+  int N_cells = box.batch_count;
+  for (int d = 0; d < 3; ++d) {
+    if (num_bins[d] <= 0 || N_cells > INT_MAX / num_bins[d]) {
+      PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+    }
+    N_cells *= num_bins[d];
+  }
 
   // number of cells is allowed to be larger than the number of atoms
   if (N_cells > cell_count.size()) {
@@ -308,7 +323,8 @@ void find_neighbor(
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
-  GPU_Vector<int>& NL)
+  GPU_Vector<int>& NL,
+  const int* rebuild_lane)
 {
   const int N = NN.size();
   const int block_size = 256;
@@ -328,6 +344,8 @@ void find_neighbor(
   gpu_find_neighbor_ON1<<<grid_size, block_size>>>(
     box,
     N,
+    NL.size() / N,
+    rebuild_lane,
     N1,
     N2,
     type.data(),
@@ -347,7 +365,8 @@ void find_neighbor(
   GPU_CHECK_KERNEL
 
   const int MN = NL.size() / NN.size();
-  gpu_sort_neighbor_list<<<N, min(1024, MN), MN * sizeof(int)>>>(N, NN.data(), NL.data());
+  gpu_sort_neighbor_list<<<N, min(1024, MN), MN * sizeof(int)>>>(
+    N, NN.data(), NL.data(), rebuild_lane, N / box.batch_count);
   GPU_CHECK_KERNEL
 }
 
@@ -663,6 +682,7 @@ __global__ void gpu_check_atom_distance(
   const double* x_new,
   const double* y_new,
   const double* z_new,
+  int* rebuild_lane,
   int* g_sum)
 {
   int tid = threadIdx.x;
@@ -677,6 +697,7 @@ __global__ void gpu_check_atom_distance(
     apply_mic(box, dx, dy, dz);
     if ((dx * dx + dy * dy + dz * dz) > d2) {
       s_sum[tid] = 1;
+      if (rebuild_lane) atomicExch(&rebuild_lane[n / (N / box.batch_count)], 1);
     }
   }
   __syncthreads();
@@ -696,10 +717,11 @@ __global__ void gpu_check_atom_distance(
 __device__ int static_s2[1];
 
 __global__ void
-gpu_update_xyz0(int N, const double* x, const double* y, const double* z, double* x0, double* y0, double* z0)
+gpu_update_xyz0(int N, const double* x, const double* y, const double* z, double* x0, double* y0,
+                double* z0, const int* rebuild_lane, int lane_size)
 {
   int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < N) {
+  if (n < N && (!rebuild_lane || rebuild_lane[n / lane_size])) {
     x0[n] = x[n];
     y0[n] = y[n];
     z0[n] = z[n];
@@ -756,8 +778,10 @@ int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, co
   CHECK(gpuGetSymbolAddress((void**)&gpu_s2, static_s2));
   int cpu_s2[1] = {0};
   CHECK(gpuMemcpy(gpu_s2, cpu_s2, sizeof(int), gpuMemcpyHostToDevice));
+  if (box.batch_count > 1) rebuild_lane.fill(0);
   gpu_check_atom_distance<<<(N - 1) / 128 + 1, 128>>>(
-    box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z, gpu_s2);
+    box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z,
+    box.batch_count > 1 ? rebuild_lane.data() : nullptr, gpu_s2);
   GPU_CHECK_KERNEL
   CHECK(gpuMemcpy(cpu_s2, gpu_s2, sizeof(int), gpuMemcpyDeviceToHost));
   return cpu_s2[0];
@@ -781,9 +805,11 @@ void Neighbor::find_neighbor_global(
     x0.resize(N);
     y0.resize(N);
     z0.resize(N);
+    if (box.batch_count > 1) rebuild_lane.resize(box.batch_count);
   }
 
   if (is_first_time || check_atom_distance(box, x, y, z)) {
+    const int* flags = is_first_time || box.batch_count == 1 ? nullptr : rebuild_lane.data();
     find_neighbor(
       0,
       N,
@@ -795,7 +821,8 @@ void Neighbor::find_neighbor_global(
       cell_count_sum,
       cell_contents,
       NN,
-      NL);
+      NL,
+      flags);
 
     gpu_update_xyz0<<<(N - 1) / 128 + 1, 128>>>(
       N, 
@@ -804,7 +831,7 @@ void Neighbor::find_neighbor_global(
       z, 
       x0.data(), 
       y0.data(), 
-      z0.data());
+      z0.data(), flags, N / box.batch_count);
     GPU_CHECK_KERNEL
   }
 }

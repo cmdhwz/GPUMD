@@ -23,6 +23,7 @@ Calculate the heat current autocorrelation (HAC) function.
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
 #include <vector>
+#include <cstdio>
 
 #define NUM_OF_HEAT_COMPONENTS 5
 #define FILE_NAME_LENGTH 200
@@ -40,30 +41,34 @@ void HAC::pre_run(
 {
   if (compute) {
     int number_of_frames = number_of_steps / sample_interval;
+    if (box.batch_mode && output_interval > Nc) {
+      PRINT_INPUT_ERROR("Batch HAC output_interval must not exceed Nc.");
+    }
     if (Nc > number_of_frames) {
       PRINT_INPUT_ERROR(
         "The number of HAC correlation steps should not exceed the number of sampled frames.\n");
     }
-    heat_all.resize(NUM_OF_HEAT_COMPONENTS * number_of_frames);
-    atom.heat_per_atom.resize(atom.number_of_atoms * 5);
+    heat_all.resize(size_t(box.batch_count) * NUM_OF_HEAT_COMPONENTS * number_of_frames);
+    atom.heat_per_atom.resize(size_t(atom.number_of_atoms) * NUM_OF_HEAT_COMPONENTS);
   }
 }
 
 // sum up the per-atom heat current to get the total heat current
 static __global__ void
-gpu_sum_heat(const int N, const int Nd, const int nd, const double* g_heat, double* g_heat_all)
+gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const double* g_heat, double* g_heat_all)
 {
-  // <<<NUM_OF_HEAT_COMPONENTS, 1024>>>
   const int tid = threadIdx.x;
-  const int number_of_batches = (N - 1) / 1024 + 1;
+  const int lane_size = N / lanes;
+  const int lane = blockIdx.y;
+  const int number_of_batches = (lane_size - 1) / 1024 + 1;
 
   __shared__ double s_data[1024];
   s_data[tid] = 0.0;
 
   for (int batch = 0; batch < number_of_batches; ++batch) {
     const int n = tid + batch * 1024;
-    if (n < N) {
-      s_data[tid] += g_heat[n + N * blockIdx.x];
+    if (n < lane_size) {
+      s_data[tid] += g_heat[n + lane * lane_size + N * blockIdx.x];
     }
   }
 
@@ -76,7 +81,8 @@ gpu_sum_heat(const int N, const int Nd, const int nd, const double* g_heat, doub
     __syncthreads();
   }
   if (tid == 0) {
-    g_heat_all[nd + Nd * blockIdx.x] = s_data[0];
+    const size_t component = size_t(lane) * NUM_OF_HEAT_COMPONENTS + blockIdx.x;
+    g_heat_all[component * Nd + nd] = s_data[0];
   }
 }
 
@@ -106,14 +112,16 @@ void HAC::end_of_step(
 
   int nd = (step + 1) / sample_interval - 1;
   int Nd = number_of_steps / sample_interval;
-  gpu_sum_heat<<<NUM_OF_HEAT_COMPONENTS, 1024>>>(N, Nd, nd, atom.heat_per_atom.data(), heat_all.data());
+  gpu_sum_heat<<<dim3(NUM_OF_HEAT_COMPONENTS, box.batch_count), 1024>>>(
+    N, box.batch_count, Nd, nd, atom.heat_per_atom.data(), heat_all.data());
   GPU_CHECK_KERNEL
 }
 
 // Calculate the Heat current Auto-Correlation function (HAC)
 static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_heat, double* g_hac)
 {
-  //<<<Nc, 128>>>
+  g_heat += size_t(blockIdx.y) * NUM_OF_HEAT_COMPONENTS * Nd;
+  g_hac += size_t(blockIdx.y) * NUM_OF_HEAT_COMPONENTS * Nc;
 
   __shared__ double s_hac_xi[128];
   __shared__ double s_hac_xo[128];
@@ -199,50 +207,56 @@ void HAC::post_run(
   const double dt = time_step * sample_interval;
   const double dt_in_ps = dt * TIME_UNIT_CONVERSION / 1000.0; // ps
 
-  // major data
-  std::vector<double> rtc(Nc * NUM_OF_HEAT_COMPONENTS, 0.0);
-  GPU_Vector<double> hac_gpu(Nc * NUM_OF_HEAT_COMPONENTS);
-  std::vector<double> hac_cpu(Nc * NUM_OF_HEAT_COMPONENTS);
-
-  // Here, the block size is fixed to 128, which is a good choice
-  gpu_find_hac<<<Nc, 128>>>(Nc, Nd, heat_all.data(), hac_gpu.data());
+  const size_t stride = size_t(Nc) * NUM_OF_HEAT_COMPONENTS;
+  GPU_Vector<double> hac_gpu(stride * box.batch_count);
+  std::vector<double> correlations(hac_gpu.size());
+  std::vector<double> rtc(stride, 0.0);
+  gpu_find_hac<<<dim3(Nc, box.batch_count), 128>>>(Nc, Nd, heat_all.data(), hac_gpu.data());
   GPU_CHECK_KERNEL
+  hac_gpu.copy_to_host(correlations.data());
 
-  hac_gpu.copy_to_host(hac_cpu.data());
+  const double factor = dt * 0.5 * KAPPA_UNIT_CONVERSION /
+    (K_B * temperature * temperature * box.get_volume());
+  for (int lane = 0; lane < box.batch_count; ++lane) {
+    const double* hac_cpu = correlations.data() + lane * stride;
+    find_rtc(Nc, factor, hac_cpu, rtc.data());
 
-  double factor = dt * 0.5 / (K_B * temperature * temperature * box.get_volume());
-  factor *= KAPPA_UNIT_CONVERSION;
-
-  find_rtc(Nc, factor, hac_cpu.data(), rtc.data());
-
-  FILE* fid = fopen("hac.out", "a");
-  const int number_of_output_data = Nc / output_interval;
-  for (int nd = 0; nd < number_of_output_data; nd++) {
-    const int nc = nd * output_interval;
-    double hac_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
-    double rtc_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
-    for (int k = 0; k < NUM_OF_HEAT_COMPONENTS; k++) {
-      for (int m = 0; m < output_interval; m++) {
-        const int count = Nc * k + nc + m;
-        hac_ave[k] += hac_cpu[count];
-        rtc_ave[k] += rtc[count];
+    char filename[FILE_NAME_LENGTH];
+    if (atom.batch_steps.empty()) {
+      std::snprintf(filename, sizeof(filename), "hac.out");
+    } else {
+      std::snprintf(filename, sizeof(filename), "hac_step_%010d.out", atom.batch_steps[lane]);
+    }
+    FILE* fid = my_fopen(filename, atom.batch_steps.empty() ? "a" : "w");
+    const int number_of_output_data = Nc / output_interval;
+    for (int nd = 0; nd < number_of_output_data; nd++) {
+      const int nc = nd * output_interval;
+      double hac_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
+      double rtc_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
+      for (int k = 0; k < NUM_OF_HEAT_COMPONENTS; k++) {
+        for (int m = 0; m < output_interval; m++) {
+          const int count = Nc * k + nc + m;
+          hac_ave[k] += hac_cpu[count];
+          rtc_ave[k] += rtc[count];
+        }
       }
+      for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
+        hac_ave[m] /= output_interval;
+        rtc_ave[m] /= output_interval;
+      }
+      fprintf(fid, "%25.15e", (nc + output_interval * 0.5) * dt_in_ps);
+      for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
+        fprintf(fid, "%25.15e", hac_ave[m]);
+      }
+      for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
+        fprintf(fid, "%25.15e", rtc_ave[m]);
+      }
+      fprintf(fid, "\n");
     }
-    for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
-      hac_ave[m] /= output_interval;
-      rtc_ave[m] /= output_interval;
+    if (ferror(fid) || fclose(fid) != 0) {
+      PRINT_INPUT_ERROR("Failed to write HAC output.");
     }
-    fprintf(fid, "%25.15e", (nc + output_interval * 0.5) * dt_in_ps);
-    for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
-      fprintf(fid, "%25.15e", hac_ave[m]);
-    }
-    for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
-      fprintf(fid, "%25.15e", rtc_ave[m]);
-    }
-    fprintf(fid, "\n");
   }
-  fflush(fid);
-  fclose(fid);
 
   printf("HAC and related quantities are calculated.\n");
   print_line_2();

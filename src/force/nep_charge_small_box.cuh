@@ -14,6 +14,7 @@
 */
 
 #include "model/box.cuh"
+#include "neighbor_capacity.cuh"
 #include "nep_charge.cuh"
 #include "utilities/common.cuh"
 #include "utilities/gpu_macro.cuh"
@@ -60,6 +61,7 @@ static __global__ void find_neighbor_list_small_box(
   const int N2,
   const Box box,
   const NEP_Charge::ExpandedBox ebox,
+  const int capacity,
   const int* g_type,
   const double* __restrict__ g_x,
   const double* __restrict__ g_y,
@@ -82,7 +84,9 @@ static __global__ void find_neighbor_list_small_box(
     float z1 = g_z[n1];
     int count_radial = 0;
     int count_angular = 0;
-    for (int n2 = N1; n2 < N2; ++n2) {
+    const int lane_size = box.batch_count > 1 ? N / box.batch_count : N;
+    const int lane_begin = box.batch_count > 1 ? (n1 / lane_size) * lane_size : 0;
+    for (int n2 = max(N1, lane_begin); n2 < min(N2, lane_begin + lane_size); ++n2) {
       for (int ia = 0; ia < ebox.num_cells[0]; ++ia) {
         for (int ib = 0; ib < ebox.num_cells[1]; ++ib) {
           for (int ic = 0; ic < ebox.num_cells[2]; ++ic) {
@@ -107,17 +111,19 @@ static __global__ void find_neighbor_list_small_box(
             float rc_angular = paramb.rc_angular;
 
             if (distance_square < rc_radial * rc_radial) {
-              g_NL_radial[count_radial * N + n1] = n2;
-              g_x12_radial[count_radial * N + n1] = x12;
-              g_y12_radial[count_radial * N + n1] = y12;
-              g_z12_radial[count_radial * N + n1] = z12;
+              check_neighbor_capacity(count_radial, capacity);
+              g_NL_radial[static_cast<size_t>(count_radial) * N + n1] = n2;
+              g_x12_radial[static_cast<size_t>(count_radial) * N + n1] = x12;
+              g_y12_radial[static_cast<size_t>(count_radial) * N + n1] = y12;
+              g_z12_radial[static_cast<size_t>(count_radial) * N + n1] = z12;
               count_radial++;
             }
             if (distance_square < rc_angular * rc_angular) {
-              g_NL_angular[count_angular * N + n1] = n2;
-              g_x12_angular[count_angular * N + n1] = x12;
-              g_y12_angular[count_angular * N + n1] = y12;
-              g_z12_angular[count_angular * N + n1] = z12;
+              check_neighbor_capacity(count_angular, capacity);
+              g_NL_angular[static_cast<size_t>(count_angular) * N + n1] = n2;
+              g_x12_angular[static_cast<size_t>(count_angular) * N + n1] = x12;
+              g_y12_angular[static_cast<size_t>(count_angular) * N + n1] = y12;
+              g_z12_angular[static_cast<size_t>(count_angular) * N + n1] = z12;
               count_angular++;
             }
           }
@@ -160,7 +166,7 @@ static __global__ void find_descriptor_small_box(
 
     // get radial descriptors
     for (int i1 = 0; i1 < g_NN_radial[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL_radial[index];
       float r12[3] = {g_x12_radial[index], g_y12_radial[index], g_z12_radial[index]};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
@@ -186,7 +192,7 @@ static __global__ void find_descriptor_small_box(
     for (int n = 0; n <= paramb.n_max_angular; ++n) {
       float s[NUM_OF_ABC] = {0.0f};
       for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
-        int index = i1 * N + n1;
+        size_t index = static_cast<size_t>(i1) * N + n1;
         int n2 = g_NL_angular[index];
         float r12[3] = {g_x12_angular[index], g_y12_angular[index], g_z12_angular[index]};
         float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
@@ -288,7 +294,7 @@ static __global__ void find_force_charge_real_space_small_box(
     float D_real = -q1 * charge_para.two_alpha_over_sqrt_pi; // self energy part
 
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL[index];
       float q2 = g_charge[n2];
       float qq = q1 * q2;
@@ -374,7 +380,7 @@ static __global__ void find_force_vdw_static_small_box(
     const float R6 = 729.0f; // 3^6
 
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL[index];
       float q2 = g_charge[n2];
       float qq = q1 * q1 * q2 * q2;
@@ -444,7 +450,7 @@ static __global__ void find_force_radial_small_box(
   if (n1 < N2) {
     int t1 = g_type[n1];
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL[index];
       int t2 = g_type[n2];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
@@ -554,8 +560,8 @@ static __global__ void find_force_angular_small_box(
     int t1 = g_type[n1];
 
     for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
-      int index = i1 * N + n1;
-      int n2 = g_NL_angular[n1 + N * i1];
+      size_t index = static_cast<size_t>(i1) * N + n1;
+      int n2 = g_NL_angular[n1 + static_cast<size_t>(N) * i1];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float f12[3] = {0.0f};
@@ -656,7 +662,7 @@ static __global__ void find_bec_radial_small_box(
   if (n1 < N2) {
     int t1 = g_type[n1];
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL[index];
       int t2 = g_type[n2];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
@@ -749,7 +755,7 @@ static __global__ void find_bec_angular_small_box(
 
     int t1 = g_type[n1];
     for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL_angular[index];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
@@ -850,7 +856,7 @@ static __global__ void find_force_ZBL_small_box(
     int zi = zbl.atomic_numbers[type1];
     float pow_zi = pow(float(zi), 0.23f);
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int index = i1 * N + n1;
+      size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL[index];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);

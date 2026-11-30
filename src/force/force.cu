@@ -26,6 +26,7 @@ The driver class calculating force and related quantities.
 #include "eam_alloy.cuh"
 #include "fcp.cuh"
 #include "force.cuh"
+#include <climits>
 #ifdef GPUMD_WPE_ENABLED
 #include "wpe_adapter.cuh"
 #endif
@@ -81,6 +82,10 @@ std::unique_ptr<Potential> Force::create_potential(
 {
   const int num_param = tokens.size();
   std::unique_ptr<Potential> potential;
+  if (box.batch_mode && strncmp(potential_name, "nep4", 4) != 0)
+    PRINT_INPUT_ERROR("nve_batch supports only NEP or qNEP potentials.");
+  if (box.batch_mode && strstr(potential_name, "_temperature"))
+    PRINT_INPUT_ERROR("nve_batch requires a temperature-independent potential.");
 
   if (strcmp(potential_name, "tersoff_1989") == 0) {
     potential.reset(new Tersoff1989(fid_potential, num_types, number_of_atoms));
@@ -124,7 +129,7 @@ std::unique_ptr<Potential> Force::create_potential(
 #ifdef ZHEYONG
     num_gpus = 3;
 #endif
-    if (num_gpus == 1) {
+    if (num_gpus == 1 || box.batch_mode) {
       potential.reset(new NEP(tokens[1].c_str(), number_of_atoms, run_input));
     } else {
       int partition_direction = -1;
@@ -301,6 +306,32 @@ void Force::finalize()
   multiple_potentials_mode_ = "observe";
 }
 
+static __device__ void invalid_position(const char* reason)
+{
+  printf("%s\n", reason);
+#ifdef USE_HIP
+  __builtin_trap();
+#else
+  asm volatile("trap;");
+#endif
+}
+
+static __device__ double wrap_fractional(double s, int* image)
+{
+  if (s >= 0.0 && s < 1.0) return s;
+  const double crossings = floor(s);
+  if (image != nullptr) {
+    const double updated = static_cast<double>(*image) + crossings;
+    if (updated < INT_MIN || updated > INT_MAX) {
+      invalid_position("Position image overflow.");
+      return 0.0;
+    }
+    *image = static_cast<int>(updated);
+  }
+  const double wrapped = s - crossings;
+  return wrapped < 1.0 ? wrapped : nextafter(1.0, 0.0);
+}
+
 static __global__ void gpu_apply_pbc(
   int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image)
 {
@@ -312,39 +343,13 @@ static __global__ void gpu_apply_pbc(
     double sx = box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z;
     double sy = box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z;
     double sz = box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z;
-    if (box.pbc_x == 1) {
-      if (sx < 0.0) {
-        sx += 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n]--;
-      } else if (sx > 1.0) {
-        sx -= 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n]++;
-      }
+    if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz)) {
+      invalid_position("Non-finite fractional position.");
+      return;
     }
-    if (box.pbc_y == 1) {
-      if (sy < 0.0) {
-        sy += 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N]--;
-      } else if (sy > 1.0) {
-        sy -= 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N]++;
-      }
-    }
-    if (box.pbc_z == 1) {
-      if (sz < 0.0) {
-        sz += 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N * 2]--;
-      } else if (sz > 1.0) {
-        sz -= 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N * 2]++;
-      }
-    }
+    if (box.pbc_x == 1) sx = wrap_fractional(sx, g_position_image ? g_position_image + n : nullptr);
+    if (box.pbc_y == 1) sy = wrap_fractional(sy, g_position_image ? g_position_image + n + N : nullptr);
+    if (box.pbc_z == 1) sz = wrap_fractional(sz, g_position_image ? g_position_image + n + N * 2 : nullptr);
     g_x[n] = box.cpu_h[0] * sx + box.cpu_h[1] * sy + box.cpu_h[2] * sz;
     g_y[n] = box.cpu_h[3] * sx + box.cpu_h[4] * sy + box.cpu_h[5] * sz;
     g_z[n] = box.cpu_h[6] * sx + box.cpu_h[7] * sy + box.cpu_h[8] * sz;

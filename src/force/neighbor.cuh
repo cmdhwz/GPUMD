@@ -38,7 +38,8 @@ void find_neighbor(
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
-  GPU_Vector<int>& NL);
+  GPU_Vector<int>& NL,
+  const int* rebuild_lane = nullptr);
 
 // For ILP
 void find_neighbor_ilp(
@@ -123,9 +124,11 @@ static __device__ void find_cell_id(
 }
 
 // The rank-based sort requires unique atom indices in each neighbor list.
-static __global__ void gpu_sort_neighbor_list(const int N, const int* NN, int* NL)
+static __global__ void gpu_sort_neighbor_list(
+  const int N, const int* NN, int* NL, const int* rebuild_lane = nullptr, int lane_size = 0)
 {
   int bid = blockIdx.x;
+  if (rebuild_lane && !rebuild_lane[bid / lane_size]) return;
   int tid = threadIdx.x;
   int neighbor_number = NN[bid];
   extern __shared__ int atom_index_copy[];
@@ -168,6 +171,7 @@ public:
 
 private:
   double skin = 1.0;              // skin distance
+  GPU_Vector<int> rebuild_lane;
   GPU_Vector<int> cell_count;     // for cell list
   GPU_Vector<int> cell_count_sum; // for cell list
   GPU_Vector<int> cell_contents;  // for cell list

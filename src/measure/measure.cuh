@@ -29,6 +29,8 @@ class Ensemble;
 class Measure
 {
 public:
+  int hac_sample_interval() const;
+
   bool parse_action(
     const std::vector<std::string>& tokens,
     const int number_of_types,

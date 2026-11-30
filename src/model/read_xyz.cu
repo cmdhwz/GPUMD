@@ -27,6 +27,7 @@ The class defining the simulation model.
 #include "utilities/run_input.cuh"
 #include "utilities/gpu_macro.cuh"
 #include <algorithm>
+#include <climits>
 #include <cctype>
 #include <cstring>
 #include <fstream>
@@ -477,49 +478,32 @@ std::vector<std::string> get_atom_symbols(std::string& filename_potential)
   return atom_symbols;
 }
 
+static void read_one_xyz(const std::string& filename, std::vector<std::string>& atom_symbols,
+  int& has_velocity, int& number_of_types, Box& box, std::vector<Group>& group, Atom& atom)
+{
+  std::ifstream input(filename);
+  if (!input.is_open()) {
+    fprintf(stderr, "Cannot open xyz file: %s\n", filename.c_str());
+    PRINT_INPUT_ERROR("Failed to open xyz file.");
+  }
+  read_xyz_line_1(input, atom.number_of_atoms);
+  int offsets[6] = {0, 0, 0, 0, 0, 0};
+  int columns = 0;
+  bool has_mass = true, has_charge = true;
+  read_xyz_line_2(input, box, has_velocity, has_mass, has_charge, columns, offsets, group);
+  read_xyz_in_line_3(input, atom.number_of_atoms, has_velocity, has_mass, has_charge, columns,
+    offsets, number_of_types, atom_symbols, atom.cpu_atom_symbol,
+    atom.cpu_type, atom.cpu_mass, atom.cpu_charge, atom.cpu_position_per_atom,
+    atom.cpu_velocity_per_atom, group);
+}
+
 void initialize_position(
   const RunInput& run_input,
   int& has_velocity_in_xyz, int& number_of_types, Box& box, std::vector<Group>& group, Atom& atom)
 {
-  std::string filename("model.xyz");
-  std::ifstream input(filename);
-
-  if (!input.is_open()) {
-    PRINT_INPUT_ERROR("Failed to open model.xyz.");
-  }
-
-  std::vector<std::string> atom_symbols;
   auto filename_potential = get_filename_potential(run_input);
-  atom_symbols = get_atom_symbols(filename_potential);
-
-  read_xyz_line_1(input, atom.number_of_atoms);
-  int property_offset[6] = {0, 0, 0, 0, 0, 0}; // species,pos,mass,vel,group
-  int num_columns = 0;
-  bool has_mass = true;
-  bool has_charge = true;
-  read_xyz_line_2(
-    input, box, has_velocity_in_xyz, has_mass, has_charge, num_columns, property_offset, group);
-
-  read_xyz_in_line_3(
-    input,
-    atom.number_of_atoms,
-    has_velocity_in_xyz,
-    has_mass,
-    has_charge,
-    num_columns,
-    property_offset,
-    number_of_types,
-    atom_symbols,
-    atom.cpu_atom_symbol,
-    atom.cpu_type,
-    atom.cpu_mass,
-    atom.cpu_charge,
-    atom.cpu_position_per_atom,
-    atom.cpu_velocity_per_atom,
-    group);
-
-  input.close();
-
+  std::vector<std::string> atom_symbols = get_atom_symbols(filename_potential);
+  read_one_xyz("model.xyz", atom_symbols, has_velocity_in_xyz, number_of_types, box, group, atom);
   prepare_compact_nep_files(atom.cpu_atom_symbol, run_input);
   const std::vector<std::string>& compact_species = get_compact_nep_species();
   if (compact_species.size() > 0 && compact_species.size() < atom_symbols.size()) {
@@ -565,4 +549,70 @@ void allocate_memory_gpu(std::vector<Group>& group, Atom& atom, GPU_Vector<doubl
   atom.virial_per_atom.resize(N * 9);
   atom.potential_per_atom.resize(N);
   thermo.resize(12);
+}
+
+void initialize_batch_position(
+  const RunInput& run_input, const std::vector<std::string>& filenames, const std::string& reference_file,
+  int& has_velocity, int& number_of_types, Box& box, std::vector<Group>& group, Atom& atom)
+{
+  std::string potential = get_filename_potential(run_input);
+  std::vector<std::string> symbols = get_atom_symbols(potential);
+  Atom reference;
+  Box reference_box{};
+  std::vector<Group> reference_group;
+  int reference_velocity = 0, reference_types = 0;
+  printf("Reading batch restart %s.\n", reference_file.c_str());
+  read_one_xyz(reference_file, symbols, reference_velocity, reference_types, reference_box, reference_group, reference);
+  if (!reference_velocity) PRINT_INPUT_ERROR("Every batch restart must contain velocities.");
+  const int N = reference.number_of_atoms;
+  if (N < 2 || filenames.size() > static_cast<size_t>(INT_MAX / 9 / N))
+    PRINT_INPUT_ERROR("Invalid total number of batch atoms.");
+  const int total = N * filenames.size();
+  atom.number_of_atoms = total;
+  atom.cpu_atom_symbol.resize(total); atom.cpu_type.resize(total); atom.cpu_mass.resize(total);
+  atom.cpu_charge.resize(total); atom.cpu_position_per_atom.resize(3 * total);
+  atom.cpu_velocity_per_atom.resize(3 * total);
+  for (size_t b = 0; b < filenames.size(); ++b) {
+    Atom frame_storage;
+    Box frame_box{};
+    std::vector<Group> frame_group;
+    int frame_velocity = 0, frame_types = 0;
+    const Atom* frame = &reference;
+    if (filenames[b] != reference_file) {
+      printf("Reading batch restart %s.\n", filenames[b].c_str());
+      read_one_xyz(filenames[b], symbols, frame_velocity, frame_types, frame_box, frame_group, frame_storage);
+      frame = &frame_storage;
+      bool same_groups = frame_group.size() == reference_group.size();
+      for (size_t g = 0; same_groups && g < frame_group.size(); ++g)
+        same_groups = frame_group[g].cpu_label == reference_group[g].cpu_label;
+      if (!frame_velocity || frame->cpu_atom_symbol != reference.cpu_atom_symbol ||
+          frame->cpu_mass != reference.cpu_mass || frame->cpu_charge != reference.cpu_charge ||
+          frame_box.pbc_x != reference_box.pbc_x || frame_box.pbc_y != reference_box.pbc_y ||
+          frame_box.pbc_z != reference_box.pbc_z ||
+          !std::equal(frame_box.cpu_h, frame_box.cpu_h + 9, reference_box.cpu_h) || !same_groups) {
+        fprintf(stderr, "Inconsistent batch restart: %s\n", filenames[b].c_str());
+        PRINT_INPUT_ERROR("Batch restarts must have identical species, masses, charges, groups, cell and PBC, and contain velocities.");
+      }
+    }
+    const size_t offset = b * N;
+    std::copy(frame->cpu_atom_symbol.begin(), frame->cpu_atom_symbol.end(), atom.cpu_atom_symbol.begin() + offset);
+    std::copy(frame->cpu_type.begin(), frame->cpu_type.end(), atom.cpu_type.begin() + offset);
+    std::copy(frame->cpu_mass.begin(), frame->cpu_mass.end(), atom.cpu_mass.begin() + offset);
+    std::copy(frame->cpu_charge.begin(), frame->cpu_charge.end(), atom.cpu_charge.begin() + offset);
+    for (int d = 0; d < 3; ++d) {
+      std::copy_n(frame->cpu_position_per_atom.begin() + d * N, N, atom.cpu_position_per_atom.begin() + d * total + offset);
+      std::copy_n(frame->cpu_velocity_per_atom.begin() + d * N, N, atom.cpu_velocity_per_atom.begin() + d * total + offset);
+    }
+  }
+  box = reference_box;
+  has_velocity = 1;
+  number_of_types = reference_types;
+  group.clear();
+  prepare_compact_nep_files(atom.cpu_atom_symbol, run_input);
+  const auto& compact_species = get_compact_nep_species();
+  if (!compact_species.empty() && compact_species.size() < symbols.size()) {
+    number_of_types = compact_species.size();
+    for (int i = 0; i < total; ++i) atom.cpu_type[i] = get_compact_nep_type(atom.cpu_atom_symbol[i]);
+  }
+  find_type_size(total, number_of_types, atom.cpu_type, atom.cpu_type_size);
 }

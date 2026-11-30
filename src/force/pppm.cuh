@@ -60,10 +60,9 @@ private:
   GPU_Vector<float> kz;
   GPU_Vector<float> G;
   GPU_Vector<gpufftComplex> mesh;
-  GPU_Vector<gpufftComplex> mesh_G;
-  GPU_Vector<gpufftComplex> mesh_x;
-  GPU_Vector<gpufftComplex> mesh_y;
-  GPU_Vector<gpufftComplex> mesh_z;
+  GPU_Vector<gpufftComplex> mesh_fields;
+  gpufftHandle plan_fields;
+  int batch_count = 1;
   gpufftHandle plan;
   bool plan_initialized = false;
   bool plan_virial_initialized = false;
