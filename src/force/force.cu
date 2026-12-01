@@ -30,6 +30,8 @@ The driver class calculating force and related quantities.
 #ifdef GPUMD_WPE_ENABLED
 #include "wpe_adapter.cuh"
 #include <cmath>
+#include <algorithm>
+#include <array>
 #endif
 #include "ilp_nep.cuh"
 #include "ilp_tmd_sw.cuh"
@@ -221,8 +223,21 @@ void Force::parse_potential(
         kind != "nep4_zbl_charge1" && kind != "nep4_zbl_charge2" && kind != "nep4_zbl_charge3")
       PRINT_INPUT_ERROR("WPE nve_batch requires a temperature-independent NEP4 or qNEP model.");
   }
+  if (nvt_batch_boxes_.size() > 1) {
+    for (size_t b = 1; b < nvt_batch_boxes_.size(); ++b) {
+      const Box& a = nvt_batch_boxes_[0];
+      const Box& c = nvt_batch_boxes_[b];
+      if (a.pbc_x != c.pbc_x || a.pbc_y != c.pbc_y || a.pbc_z != c.pbc_z ||
+          !std::equal(a.cpu_h, a.cpu_h + 9, c.cpu_h)) nvt_packed_ = true;
+    }
+    if (nvt_packed_) prepare_nvt_packed(tokens[1], number_of_atoms / box.batch_count);
+  }
   std::unique_ptr<Potential> wpe_potential(new WpePotential(
-    tokens[1].c_str(), box.batch_mode ? number_of_atoms / box.batch_count : number_of_atoms));
+    tokens[1].c_str(), nvt_packed_ ? nvt_packed_atoms_ :
+    (box.batch_mode ? number_of_atoms / box.batch_count : number_of_atoms)));
+  if (nvt_packed_ && (!std::isfinite(wpe_potential->rc) ||
+      wpe_potential->rc > nvt_packed_cutoff_ * (1.0 + 1e-6)))
+    PRINT_INPUT_ERROR("WPE reports a cutoff larger than the packed nvt_batch halo supports.");
   if (!nvt_batch_boxes_.empty()) nvt_model_file_ = tokens[1];
   potentials.push_back(std::move(wpe_potential));
   return;
@@ -288,13 +303,20 @@ void Force::wpe_process_command(
         fprintf(stderr, "WPE nve_batch received %d trajectories; the maximum is 128.\n", box.batch_count);
         PRINT_INPUT_ERROR("WPE nve_batch supports at most 128 trajectories.");
       }
-      const bool queued = box.batch_count > 1;
+      const bool queued = box.batch_count > 1 && !nvt_packed_;
       wpe_batch_request_count_ = queued ? box.batch_count + box.batch_count % 2 : 1;
       if (queued) stage.ensemble_name = "pimd";
       else if (nvt_batch_boxes_.empty()) stage.ensemble_name = "nve";
       stage.pimd_beads = queued ? wpe_batch_request_count_ : 0;
       stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
-      if (!nvt_batch_boxes_.empty() && queued)
+      if (nvt_packed_) {
+        if (stage.dftd3_enabled)
+          PRINT_INPUT_ERROR("Packed WPE nvt_batch does not support DFT-D3.");
+        stage.ensemble_name = "nvt_lan";
+        stage.number_of_atoms = nvt_packed_atoms_;
+        printf("Experimental WPE nvt_batch: packed NEP, %d trajectories, %d expanded atoms.\n",
+               box.batch_count, nvt_packed_atoms_);
+      } else if (!nvt_batch_boxes_.empty() && queued)
         printf("Experimental WPE nvt_batch: %d independent NVT trajectories requesting %d WPE PIMD force lanes.\n",
                box.batch_count, wpe_batch_request_count_);
       else if (!nvt_batch_boxes_.empty())
@@ -547,6 +569,167 @@ void Force::compute_one_potential(
 }
 
 #ifdef GPUMD_WPE_ENABLED
+void Force::prepare_nvt_packed(const std::string& model_file, const int n)
+{
+  std::ifstream model(model_file);
+  const auto header = get_tokens(model);
+  if (header.empty() || (header[0] != "nep4" && header[0] != "nep4_zbl"))
+    PRINT_INPUT_ERROR("WPE nvt_batch with different cells supports only finite-cutoff nep4 or nep4_zbl, not qNEP.");
+  if (header.size() < 2) PRINT_INPUT_ERROR("Invalid NEP model header.");
+  const int types = get_int_from_token(header[1], __FILE__, __LINE__);
+  double rc = 0;
+  if (header[0] == "nep4_zbl") {
+    const auto zbl = get_tokens(model);
+    if ((zbl.size() != 3 && zbl.size() != 4) || zbl[0] != "zbl")
+      PRINT_INPUT_ERROR("Invalid NEP ZBL line for packed nvt_batch.");
+    const double inner = get_double_from_token(zbl[1], __FILE__, __LINE__);
+    rc = get_double_from_token(zbl[2], __FILE__, __LINE__);
+    if (!std::isfinite(inner) || !std::isfinite(rc) || inner < 0 || rc <= 0 || inner >= rc)
+      PRINT_INPUT_ERROR("Packed nvt_batch does not support flexible or invalid ZBL cutoffs.");
+  }
+  const auto cutoff = get_tokens(model);
+  if (types <= 0 || types > (INT_MAX - 3) / 2 || cutoff.empty() || cutoff[0] != "cutoff" ||
+      (cutoff.size() != 5 && cutoff.size() != static_cast<size_t>(2 * types + 3)))
+    PRINT_INPUT_ERROR("Invalid NEP cutoff line for packed nvt_batch.");
+  const int pairs = cutoff.size() == 5 ? 1 : types;
+  for (int i = 0; i < pairs * 2; ++i) {
+    const double value = get_double_from_token(cutoff[1 + i], __FILE__, __LINE__);
+    if (!std::isfinite(value) || value <= 0)
+      PRINT_INPUT_ERROR("Invalid NEP cutoff for packed nvt_batch.");
+    rc = std::max(rc, value);
+  }
+  if (!std::isfinite(rc) || rc <= 0 || n <= 0)
+    PRINT_INPUT_ERROR("Invalid cutoff or atom count for packed nvt_batch.");
+  nvt_packed_cutoff_ = rc;
+
+  const int count = static_cast<int>(nvt_batch_boxes_.size());
+  const int grid = static_cast<int>(std::ceil(std::cbrt(static_cast<double>(count))));
+  std::vector<std::array<int, 3>> layers(count);
+  std::vector<std::array<double, 3>> lower(count), extent(count);
+  double spacing[3] = {0, 0, 0};
+  long long images = 0;
+  for (int b = 0; b < count; ++b) {
+    const Box& cell = nvt_batch_boxes_[b];
+    if (cell.pbc_x != 1 || cell.pbc_y != 1 || cell.pbc_z != 1)
+      PRINT_INPUT_ERROR("Packed WPE nvt_batch requires fully periodic cells.");
+    const double volume = cell.get_volume();
+    long long copies = 1;
+    for (int d = 0; d < 3; ++d) {
+      const double height = volume / cell.get_area(d);
+      const double k = std::ceil(2 * rc / height);
+      if (!std::isfinite(k) || k < 1 || k > (INT_MAX - 1) / 2)
+        PRINT_INPUT_ERROR("Invalid or excessively thin cell in packed nvt_batch.");
+      layers[b][d] = static_cast<int>(k);
+      if (copies > INT_MAX / (2 * layers[b][d] + 1))
+        PRINT_INPUT_ERROR("Too many periodic images in packed nvt_batch.");
+      copies *= 2 * layers[b][d] + 1;
+    }
+    images += copies;
+    if (images > INT_MAX / 9 / n)
+      PRINT_INPUT_ERROR("Packed nvt_batch atom count exceeds the supported integer range.");
+    for (int d = 0; d < 3; ++d) {
+      lower[b][d] = 0;
+      double upper = 0;
+      for (int j = 0; j < 3; ++j) {
+        const double h = cell.cpu_h[3 * d + j];
+        const double x = -layers[b][j] * h;
+        const double y = (layers[b][j] + 1) * h;
+        lower[b][d] += std::min(x, y);
+        upper += std::max(x, y);
+      }
+      extent[b][d] = upper - lower[b][d];
+      spacing[d] = std::max(spacing[d], extent[b][d] + 4 * rc);
+      if (!std::isfinite(spacing[d])) PRINT_INPUT_ERROR("Invalid packed cell dimensions.");
+    }
+  }
+  nvt_packed_atoms_ = static_cast<int>(images * n);
+  size_t free_bytes = 0, total_bytes = 0;
+#ifdef USE_HIP
+  CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+#else
+  CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+#endif
+  // This bounds GPUMD's buffers only; WPE also allocates its own workspace.
+  if (static_cast<size_t>(nvt_packed_atoms_) > free_bytes / (16 * sizeof(double) + sizeof(int)))
+    PRINT_INPUT_ERROR("Insufficient GPU memory for packed nvt_batch buffers.");
+  std::fill(nvt_packed_box_.cpu_h, nvt_packed_box_.cpu_h + 18, 0.0);
+  double bins = 1;
+  for (int d = 0; d < 3; ++d) {
+    const double length = spacing[d] * grid;
+    if (!std::isfinite(length) || length <= 0)
+      PRINT_INPUT_ERROR("Invalid packed nvt_batch box dimensions.");
+    nvt_packed_box_.cpu_h[d * 3 + d] = length;
+    bins *= std::max(1.0, std::ceil(length / rc));
+  }
+  if (!std::isfinite(bins) || bins > INT_MAX || bins > free_bytes / (4 * sizeof(int)))
+    PRINT_INPUT_ERROR("Packed nvt_batch box requires too many spatial bins.");
+  nvt_packed_box_.get_inverse();
+  nvt_packed_box_.set_is_orthogonal();
+  nvt_centers_host_.resize(count);
+  for (int b = 0; b < count; ++b) {
+    const Box& cell = nvt_batch_boxes_[b];
+    const int slot[3] = {b % grid, (b / grid) % grid, b / (grid * grid)};
+    for (int x = -layers[b][0]; x <= layers[b][0]; ++x)
+      for (int y = -layers[b][1]; y <= layers[b][1]; ++y)
+        for (int z = -layers[b][2]; z <= layers[b][2]; ++z) {
+          WpePackedImage image{};
+          image.lane = b;
+          for (int d = 0; d < 3; ++d)
+            image.shift[d] = slot[d] * spacing[d] + 2 * rc - lower[b][d] +
+              cell.cpu_h[3 * d] * x + cell.cpu_h[3 * d + 1] * y + cell.cpu_h[3 * d + 2] * z;
+          if (x == 0 && y == 0 && z == 0)
+            nvt_centers_host_[b] = static_cast<int>(nvt_images_host_.size()) * n;
+          nvt_images_host_.push_back(image);
+        }
+  }
+}
+
+static __global__ void wpe_pack_images(
+  int n, int total, int expanded, const WpePackedImage* images,
+  const double* position, const int* type, double* packed_position, int* packed_type,
+  double* pe, double* force, double* virial)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= expanded) return;
+  const WpePackedImage image = images[i / n];
+  const int source = image.lane * n + i % n;
+  packed_type[i] = type[source];
+  pe[i] = 0;
+  for (int d = 0; d < 3; ++d) {
+    packed_position[d * expanded + i] = position[d * total + source] + image.shift[d];
+    force[d * expanded + i] = 0;
+  }
+  for (int d = 0; d < 9; ++d) virial[d * expanded + i] = 0;
+}
+
+static __global__ void wpe_unpack_images(
+  int n, int expanded, const int* centers, const WpeBatchPointers* lanes,
+  const double* pe, const double* force, const double* virial)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int j = centers[blockIdx.y] + i;
+  const WpeBatchPointers lane = lanes[blockIdx.y];
+  lane.potential[i] = pe[j];
+  for (int d = 0; d < 3; ++d) lane.force[d * n + i] = force[d * expanded + j];
+  for (int d = 0; d < 9; ++d) lane.virial[d * n + i] = virial[d * expanded + j];
+}
+
+static __global__ void wpe_gather_images(
+  int n, int total, int expanded, const int* centers, bool sample_virial,
+  const double* packed_pe, const double* packed_force, const double* packed_virial,
+  double* pe, double* force, double* virial)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int source = centers[blockIdx.y] + i;
+  const int target = blockIdx.y * n + i;
+  pe[target] = packed_pe[source];
+  for (int d = 0; d < 3; ++d) force[d * total + target] = packed_force[d * expanded + source];
+  if (sample_virial)
+    for (int d = 0; d < 9; ++d) virial[d * total + target] = packed_virial[d * expanded + source];
+}
+
 static __global__ void wpe_batch_pack(
   int n, int total, int real_lanes, const double* position, const WpeBatchPointers* lanes)
 {
@@ -578,9 +761,8 @@ static __global__ void wpe_batch_unpack(
   }
 }
 
-// Check the first queued force evaluation before any thermostat or Verlet update.
-// WPE owns the queue and its periodic neighbor and reciprocal-space caches.
-void Force::check_nvt_batch_start(const int real_lanes, const int n)
+// Compare the batch with each original periodic cell before integration.
+void Force::check_nvt_batch_start(WpeBatchBuffers& buffers, const int real_lanes, const int n)
 {
   auto compare = [n](const char* quantity, int lane, GPU_Vector<double>& batched,
                      GPU_Vector<double>& single) {
@@ -591,19 +773,19 @@ void Force::check_nvt_batch_start(const int real_lanes, const int n)
       const double tolerance = 1e-3 + 1e-4 * std::abs(expected[i]);
       if (!std::isfinite(actual[i]) || !std::isfinite(expected[i]) ||
           std::abs(actual[i] - expected[i]) > tolerance) {
-        fprintf(stderr, "nvt_batch lane %d, atom %zu, %s component %zu: queued %.10g, single %.10g\n",
+        fprintf(stderr, "nvt_batch lane %d, atom %zu, %s component %zu: batched %.10g, single %.10g\n",
           lane + 1, i % n + 1, quantity, i / n, actual[i], expected[i]);
-        PRINT_INPUT_ERROR("WPE queued and single-cell evaluations disagree at the initial geometry.");
+        PRINT_INPUT_ERROR("WPE batch and single-cell evaluations disagree at the initial geometry.");
       }
     }
   };
   for (int b = 0; b < real_lanes; ++b) {
-    auto& lane = *wpe_batch_lanes_[b];
+    auto& lane = *buffers.lanes[b];
     GPU_Vector<double> pe(n, 0.0), force(3 * n, 0.0), virial(9 * n, 0.0);
     WpePotential single(nvt_model_file_.c_str(), n);
     single.activate_wpe_stage(nvt_reference_stage_);
     CHECK(gpuDeviceSynchronize());
-    single.compute(lane.box, nvt_shared_type_ ? wpe_batch_type_ : lane.type, lane.position, pe, force, virial);
+    single.compute(lane.box, nvt_shared_type_ ? buffers.shared_type : lane.type, lane.position, pe, force, virial);
     CHECK(gpuDeviceSynchronize());
     compare("force", b, lane.force, force);
     compare("potential", b, lane.potential, pe);
@@ -622,12 +804,16 @@ void Force::compute_wpe_batch(
     potentials[0]->compute(lane_box, type, position, pe, force, virial);
     return;
   }
-  const bool first_evaluation = wpe_batch_lanes_.empty();
+  // Packed forces need lane buffers only for the initial single-cell comparisons.
+  WpeBatchBuffers reference_buffers;
+  auto& buffers = nvt_packed_ ? reference_buffers : wpe_queue_buffers_;
+  const bool first_evaluation = nvt_packed_ ? nvt_centers_.size() == 0 : buffers.lanes.empty();
   if (first_evaluation) {
     std::vector<WpeBatchPointers> pointers;
-    wpe_batch_type_.resize(n);
-    wpe_batch_type_.copy_from_device(type.data(), n);
-    for (int b = 0; b < wpe_batch_request_count_; ++b) {
+    buffers.shared_type.resize(n);
+    buffers.shared_type.copy_from_device(type.data(), n);
+    const int lane_count = nvt_packed_ ? box.batch_count : wpe_batch_request_count_;
+    for (int b = 0; b < lane_count; ++b) {
       std::unique_ptr<WpeBatchLane> lane(new WpeBatchLane);
       lane->position.resize(3 * n);
       lane->potential.resize(n);
@@ -643,29 +829,65 @@ void Force::compute_wpe_batch(
       }
       pointers.push_back({lane->position.data(), lane->potential.data(),
                           lane->force.data(), lane->virial.data()});
-      wpe_batch_lanes_.push_back(std::move(lane));
+      buffers.lanes.push_back(std::move(lane));
     }
-    wpe_batch_pointers_.resize(wpe_batch_request_count_);
-    wpe_batch_pointers_.copy_from_host(pointers.data());
+    buffers.pointers.resize(lane_count);
+    buffers.pointers.copy_from_host(pointers.data());
+    if (nvt_packed_) {
+      nvt_images_.resize(nvt_images_host_.size());
+      nvt_images_.copy_from_host(nvt_images_host_.data());
+      nvt_centers_.resize(nvt_centers_host_.size());
+      nvt_centers_.copy_from_host(nvt_centers_host_.data());
+      nvt_packed_type_.resize(nvt_packed_atoms_);
+      nvt_packed_position_.resize(3 * nvt_packed_atoms_);
+      nvt_packed_pe_.resize(nvt_packed_atoms_);
+      nvt_packed_force_.resize(3 * nvt_packed_atoms_);
+      nvt_packed_virial_.resize(9 * nvt_packed_atoms_);
+    }
   }
-  wpe_batch_pack<<<dim3((n + 127) / 128, wpe_batch_request_count_), 128>>>(
-    n, total, box.batch_count, position.data(), wpe_batch_pointers_.data());
+  const int lane_count = nvt_packed_ ? box.batch_count : wpe_batch_request_count_;
+  if (!nvt_packed_ || first_evaluation)
+    wpe_batch_pack<<<dim3((n + 127) / 128, lane_count), 128>>>(
+      n, total, box.batch_count, position.data(), buffers.pointers.data());
+  if (nvt_packed_)
+    wpe_pack_images<<<(nvt_packed_atoms_ + 127) / 128, 128>>>(
+      n, total, nvt_packed_atoms_, nvt_images_.data(), position.data(), type.data(),
+      nvt_packed_position_.data(), nvt_packed_type_.data(), nvt_packed_pe_.data(),
+      nvt_packed_force_.data(), nvt_packed_virial_.data());
   GPU_CHECK_KERNEL
   // The WPE ABI does not expose its streams; synchronize only at batch boundaries.
   CHECK(gpuDeviceSynchronize());
-  for (int b = 0; b < wpe_batch_request_count_; ++b) {
-    auto& lane = *wpe_batch_lanes_[b];
-    if (nvt_batch_boxes_.empty())
-      potentials[0]->compute(box, wpe_batch_type_, lane.position, lane.potential, lane.force, lane.virial);
-    else
-      potentials[0]->compute(lane.box, nvt_shared_type_ ? wpe_batch_type_ : lane.type, lane.position, lane.potential, lane.force, lane.virial);
+  if (nvt_packed_) {
+    potentials[0]->compute(nvt_packed_box_, nvt_packed_type_, nvt_packed_position_,
+      nvt_packed_pe_, nvt_packed_force_, nvt_packed_virial_);
+  } else {
+    for (int b = 0; b < wpe_batch_request_count_; ++b) {
+      auto& lane = *buffers.lanes[b];
+      if (nvt_batch_boxes_.empty())
+        potentials[0]->compute(box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
+      else
+        potentials[0]->compute(lane.box, nvt_shared_type_ ? buffers.shared_type : lane.type, lane.position, lane.potential, lane.force, lane.virial);
+    }
   }
   CHECK(gpuDeviceSynchronize());
+  if (nvt_packed_ && first_evaluation) {
+    wpe_unpack_images<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
+      n, nvt_packed_atoms_, nvt_centers_.data(), buffers.pointers.data(),
+      nvt_packed_pe_.data(), nvt_packed_force_.data(), nvt_packed_virial_.data());
+    GPU_CHECK_KERNEL
+    CHECK(gpuDeviceSynchronize());
+  }
   if (first_evaluation && !nvt_batch_boxes_.empty())
-    check_nvt_batch_start(box.batch_count, n);
-  wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
-    n, total, wpe_batch_pointers_.data(), box.batch_sample_virial,
-    pe.data(), force.data(), virial.data());
+    check_nvt_batch_start(buffers, box.batch_count, n);
+  if (nvt_packed_)
+    wpe_gather_images<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
+      n, total, nvt_packed_atoms_, nvt_centers_.data(), box.batch_sample_virial,
+      nvt_packed_pe_.data(), nvt_packed_force_.data(), nvt_packed_virial_.data(),
+      pe.data(), force.data(), virial.data());
+  else
+    wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
+      n, total, buffers.pointers.data(), box.batch_sample_virial,
+      pe.data(), force.data(), virial.data());
   GPU_CHECK_KERNEL
 }
 #endif

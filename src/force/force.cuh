@@ -30,6 +30,10 @@
 class RunInput;
 
 #ifdef GPUMD_WPE_ENABLED
+struct WpePackedImage {
+  int lane;
+  double shift[3];
+};
 struct WpeBatchPointers {
   double *position, *potential, *force, *virial;
 };
@@ -115,10 +119,22 @@ private:
   GPU_Vector<Box> nvt_batch_boxes_gpu_;
   std::string nvt_model_file_;
   WpeStageInfo nvt_reference_stage_{};
-  void check_nvt_batch_start(int real_lanes, int atoms_per_lane);
-  std::vector<std::unique_ptr<WpeBatchLane>> wpe_batch_lanes_;
-  GPU_Vector<int> wpe_batch_type_;
-  GPU_Vector<WpeBatchPointers> wpe_batch_pointers_;
+  bool nvt_packed_ = false;
+  int nvt_packed_atoms_ = 0;
+  double nvt_packed_cutoff_ = 0;
+  Box nvt_packed_box_;
+  std::vector<WpePackedImage> nvt_images_host_;
+  std::vector<int> nvt_centers_host_;
+  GPU_Vector<WpePackedImage> nvt_images_;
+  GPU_Vector<int> nvt_centers_, nvt_packed_type_;
+  GPU_Vector<double> nvt_packed_position_, nvt_packed_pe_, nvt_packed_force_, nvt_packed_virial_;
+  void prepare_nvt_packed(const std::string&, int);
+  struct WpeBatchBuffers {
+    std::vector<std::unique_ptr<WpeBatchLane>> lanes;
+    GPU_Vector<int> shared_type;
+    GPU_Vector<WpeBatchPointers> pointers;
+  } wpe_queue_buffers_;
+  void check_nvt_batch_start(WpeBatchBuffers& buffers, int real_lanes, int atoms_per_lane);
   void compute_wpe_batch(Box&, GPU_Vector<double>&, GPU_Vector<int>&,
     GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&);
 #endif
