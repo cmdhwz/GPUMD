@@ -32,7 +32,7 @@ public:
 
   double get_temperature1() const;
   double get_temperature2() const;
-  void set_batch_rng(unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory);
+  void set_batch_rng(unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory, GPU_Vector<gpurandState>* states);
 
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
@@ -63,6 +63,7 @@ protected:
   double sink_region[6];
   double c1, c2, c2_source, c2_sink;
   GPU_Vector<gpurandState> curand_states;
+  GPU_Vector<double> batch_momentum_;
   GPU_Vector<gpurandState> curand_states_source;
   GPU_Vector<gpurandState> curand_states_sink;
 
@@ -101,4 +102,5 @@ private:
   unsigned long long batch_seed_ = 0;
   std::vector<int> batch_trajectory_ids_;
   int batch_atoms_ = 0;
+  GPU_Vector<gpurandState>* batch_states_ = nullptr;
 };

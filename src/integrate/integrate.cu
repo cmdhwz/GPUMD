@@ -59,7 +59,7 @@ void Integrate::set_batch_rng(
 {
   Ensemble_LAN* lan = dynamic_cast<Ensemble_LAN*>(ensemble_.get());
   if (!lan) PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
-  lan->set_batch_rng(seed, trajectory_ids, atoms_per_trajectory);
+  lan->set_batch_rng(seed, trajectory_ids, atoms_per_trajectory, &batch_lan_states_);
 }
 
 EnsembleType Integrate::get_type() const

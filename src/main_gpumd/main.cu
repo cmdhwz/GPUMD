@@ -76,7 +76,7 @@ static std::string batch_output_name(std::string name)
 
 struct BatchOutputName { std::string name; int interval; };
 
-static bool batch_output_names_overlap(const BatchOutputName& left, const BatchOutputName& right, int steps)
+static bool batch_output_names_overlap(const BatchOutputName& left, int left_steps, const BatchOutputName& right, int right_steps)
 {
   const std::string& a = left.name;
   const std::string& b = right.name;
@@ -84,7 +84,7 @@ static bool batch_output_names_overlap(const BatchOutputName& left, const BatchO
   const bool bw = right.interval > 0 && !b.empty() && b.back() == '*';
   const std::string ap = aw ? a.substr(0, a.size() - 1) : a;
   const std::string bp = bw ? b.substr(0, b.size() - 1) : b;
-  auto matches = [steps](const std::string& prefix, const std::string& name, int interval) {
+  auto matches = [](const std::string& prefix, const std::string& name, int interval, int steps) {
     if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0 || name[prefix.size()] == '0') return false;
     long long value = 0;
     for (size_t i = prefix.size(); i < name.size(); ++i) {
@@ -95,14 +95,20 @@ static bool batch_output_names_overlap(const BatchOutputName& left, const BatchO
     return value > 0 && value % interval == 0;
   };
   if (!aw && !bw) return ap == bp;
-  if (!aw) return matches(bp, ap, right.interval);
-  if (!bw) return matches(ap, bp, left.interval);
-  if (ap == bp) return true;
+  if (!aw) return matches(bp, ap, right.interval, right_steps);
+  if (!bw) return matches(ap, bp, left.interval, left_steps);
+  if (ap == bp) {
+    long long a = left.interval, b = right.interval;
+    while (b) { const long long r = a % b; a = b; b = r; }
+    return (static_cast<long long>(left.interval) / a) * right.interval <= std::min(left_steps, right_steps);
+  }
   const bool a_short = ap.size() < bp.size();
   const std::string& shorter = a_short ? ap : bp;
   const std::string& longer = a_short ? bp : ap;
   const int short_interval = a_short ? left.interval : right.interval;
   const int long_interval = a_short ? right.interval : left.interval;
+  const int short_steps = a_short ? left_steps : right_steps;
+  const int long_steps = a_short ? right_steps : left_steps;
   if (longer.compare(0, shorter.size(), shorter) != 0) return false;
   const std::string digits = longer.substr(shorter.size());
   if (digits.empty() || digits[0] == '0' || digits.size() > 10) return false;
@@ -110,13 +116,13 @@ static bool batch_output_names_overlap(const BatchOutputName& left, const BatchO
   for (char c : digits) {
     if (!std::isdigit(static_cast<unsigned char>(c))) return false;
     prefix = prefix * 10 + c - '0';
-    if (prefix > steps) return false;
+    if (prefix > short_steps) return false;
   }
   // The longer template writes m, while the shorter writes prefix*10^k+m.
   for (long long power = 10, lower = 1; power <= 10000000000LL; lower = power, power *= 10) {
-    if (prefix > steps / power) break;
+    if (prefix > short_steps / power) break;
     const long long offset = prefix * power;
-    const long long upper = std::min(power - 1, static_cast<long long>(steps) - offset);
+    const long long upper = std::min(std::min(power - 1, static_cast<long long>(short_steps) - offset), static_cast<long long>(long_steps));
     if (upper < lower) continue;
     const bool stride_is_short = short_interval >= long_interval;
     const long long stride = stride_is_short ? short_interval : long_interval;
@@ -171,26 +177,53 @@ static bool execute_nvt_batch(const RunInput& input)
       break;
     }
   }
-  int maximum = 0;
-  if (command->tokens.size() != 3 || !is_valid_int(command->tokens[1], &maximum) || maximum < 1 || maximum > 128)
-    PRINT_INPUT_ERROR("Use nvt_batch <batch size 1..128> <parent directory or multiframe.xyz>.");
+  size_t maximum = WPE_MAX_QUEUE_LANES;
+  if (command->tokens.size() == 3) {
+    const char* value = command->tokens[1].c_str();
+    char* end;
+    errno = 0;
+    const long requested = std::strtol(value, &end, 0);
+    if (errno || end == value || *end || requested < 1)
+      PRINT_INPUT_ERROR("nvt_batch size must be a positive integer.");
+    maximum = std::min<long>(requested, WPE_MAX_QUEUE_LANES);
+  } else if (command->tokens.size() != 2) {
+    PRINT_INPUT_ERROR("Use nvt_batch [batch size] <parent directory or multiframe.xyz>.");
+  }
   std::vector<std::string> lines;
   int potentials = 0, ensembles = 0, runs = 0;
   int chosen_seed = 0;
   bool thermo_seen = false, restart_seen = false;
+  bool velocity_seen = false, pending = false;
   int run_steps = 0;
   std::string backup_directory;
+  std::set<std::string> backup_directories;
+  std::vector<std::pair<BatchOutputName, int>> previous_outputs;
   std::vector<BatchOutputName> output_names = {{"model.xyz", 0}, {"restart.xyz", 0}, {"thermo.out", 0}};
   double initial_temperature = 300.0;
   for (const auto& line : input.lines()) {
     if (line.tokens.empty() || &line == command) continue;
     const auto& t = line.tokens;
-    if (runs) PRINT_INPUT_ERROR("run must be the last nvt_batch command.");
+    pending = true;
     if (t[0] == "dump_thermo" || t[0] == "dump_restart") {
+      int interval = 0;
+      if ((t[0] == "dump_thermo" && t.size() != 2) ||
+          (t[0] == "dump_restart" && t.size() != 2 && t.size() != 3) ||
+          !is_valid_int(t[1], &interval) || interval <= 0)
+        PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
       bool& seen = t[0] == "dump_thermo" ? thermo_seen : restart_seen;
       if (seen) PRINT_INPUT_ERROR("Duplicate nvt_batch output command.");
       seen = true;
-      if (t[0] == "dump_restart" && t.size() == 3) backup_directory = batch_output_name(t[2]);
+      if (t[0] == "dump_restart" && t.size() == 3) {
+        backup_directory = batch_output_name(t[2]);
+        if (backup_directory.empty() || backup_directory == "." || backup_directory == ".." ||
+            backup_directory.find_first_of("/\\:") != std::string::npos ||
+            backup_directory.back() == '.' || backup_directory.back() == ' ')
+          PRINT_INPUT_ERROR("Invalid nvt_batch restart backup directory.");
+        for (unsigned char c : backup_directory) if (c < 32)
+          PRINT_INPUT_ERROR("Invalid nvt_batch restart backup directory.");
+        if (!backup_directories.insert(backup_directory).second)
+          PRINT_INPUT_ERROR("nvt_batch restart backup directory must differ between runs.");
+      }
     } else if (t[0] == "dump_xyz") {
       if (t.size() < 3 || t[2].empty() || t[2].find_first_of("/\\:") != std::string::npos || t[2].back() == '.' || t[2].back() == ' ')
         PRINT_INPUT_ERROR("nvt_batch dump_xyz requires a filename without a directory.");
@@ -201,19 +234,45 @@ static bool execute_nvt_batch(const RunInput& input)
     }
     if (t[0] == "potential") {
       ++potentials;
-      if (t.size() != 2) PRINT_INPUT_ERROR("nvt_batch requires one potential file.");
+      if (t.size() != 2 || potentials != 1 || runs) PRINT_INPUT_ERROR("nvt_batch requires one potential file before the first run.");
     } else if (t[0] == "ensemble") {
       ++ensembles;
       if (t.size() != 5 || t[1] != "nvt_lan") PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
+      if (ensembles != 1) PRINT_INPUT_ERROR("nvt_batch requires one ensemble per run.");
+      for (int i = 2; i < 5; ++i) {
+        double value = 0;
+        if (!is_valid_real(t[i], &value) || !std::isfinite(value) || value <= 0 || (i == 4 && value < 1))
+          PRINT_INPUT_ERROR("Invalid nvt_batch ensemble parameters.");
+      }
     } else if (t[0] == "run") {
       ++runs;
       if (t.size() != 2 || !is_valid_int(t[1], &run_steps) || run_steps <= 0)
         PRINT_INPUT_ERROR("Invalid nvt_batch run length.");
+      if (potentials != 1 || ensembles != 1) PRINT_INPUT_ERROR("nvt_batch requires a potential and ensemble before each run.");
+      if (!backup_directory.empty()) output_names.push_back({backup_directory, 0});
+      for (size_t i = 3; i < output_names.size(); ++i) {
+        for (size_t j = 0; j < i; ++j)
+          if (batch_output_names_overlap(output_names[i], run_steps, output_names[j], run_steps))
+            PRINT_INPUT_ERROR("Conflicting nvt_batch output filenames.");
+        for (const auto& old : previous_outputs)
+          if ((output_names[i].name != old.first.name || output_names[i].interval == 0 ||
+               old.first.interval == 0 || output_names[i].name.back() == '*') &&
+              batch_output_names_overlap(output_names[i], run_steps, old.first, old.second))
+            PRINT_INPUT_ERROR("Conflicting nvt_batch output filenames across runs.");
+        previous_outputs.push_back({output_names[i], run_steps});
+      }
+      output_names.resize(3);
+      backup_directory.clear();
+      thermo_seen = restart_seen = false;
+      ensembles = 0;
+      pending = false;
     } else if (t[0] == "time_step") {
       double dt = 0;
       if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
         PRINT_INPUT_ERROR("nvt_batch requires a fixed positive time_step.");
     } else if (t[0] == "velocity") {
+      if (runs || velocity_seen) PRINT_INPUT_ERROR("nvt_batch velocity must occur at most once before the first run.");
+      velocity_seen = true;
       if ((t.size() != 2 && t.size() != 4) || !is_valid_real(t[1], &initial_temperature) ||
           !std::isfinite(initial_temperature) || initial_temperature <= 0)
         PRINT_INPUT_ERROR("Invalid nvt_batch velocity command.");
@@ -225,20 +284,18 @@ static bool execute_nvt_batch(const RunInput& input)
     }
     lines.push_back(line.raw_line);
   }
-  if (potentials != 1 || ensembles != 1 || runs != 1)
-    PRINT_INPUT_ERROR("nvt_batch requires one potential, ensemble nvt_lan and run.");
-  if (!backup_directory.empty()) output_names.push_back({backup_directory, 0});
-  for (size_t i = 3; i < output_names.size(); ++i)
-    for (size_t j = 0; j < i; ++j)
-      if (batch_output_names_overlap(output_names[i], output_names[j], run_steps))
-        PRINT_INPUT_ERROR("Conflicting nvt_batch output filenames.");
+  if (potentials != 1 || !runs || pending)
+    PRINT_INPUT_ERROR("nvt_batch requires a potential and complete ensemble/run segments.");
   RunInput batch_input(lines);
-  const auto inputs = discover_batch_inputs(command->tokens[2]);
-  if (inputs.front().xyz_path == command->tokens[2]) {
-    ensure_batch_directory(command->tokens[2] + ".frames");
+  const auto& source = command->tokens.back();
+  const auto inputs = discover_batch_inputs(source);
+  if (inputs.front().xyz_path == source) {
+    ensure_batch_directory(source + ".frames");
     for (const auto& frame : inputs) ensure_batch_directory(frame.output_dir);
   }
   check_batch_output_directories(inputs);
+  printf("nvt_batch: %zu structures, up to %zu trajectories per GPU batch.\n",
+         inputs.size(), std::min(maximum, inputs.size()));
   const unsigned long long base_seed = chosen_seed ? chosen_seed :
     (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
   std::map<int, std::vector<int>> groups;
@@ -343,19 +400,55 @@ static bool execute_nve_batch(const RunInput& input)
     if (S_ISREG(info.st_mode)) names.push_back(name);
   }
 #endif
-  std::sort(names.begin(), names.end());
   if (names.empty()) PRINT_INPUT_ERROR(("No .xyz files in restart directory: " + directory).c_str());
-  const std::regex pattern("^restart_step_([0-9]{10})\\.xyz$");
+  const std::regex pattern("^restart_step_([0-9]+)\\.xyz$");
+  std::sort(names.begin(), names.end(), [&pattern](const std::string& a, const std::string& b) {
+    std::smatch am, bm;
+    const bool a_step = std::regex_match(a, am, pattern), b_step = std::regex_match(b, bm, pattern);
+    if (a_step != b_step) return a_step;
+    if (a_step) {
+      const std::string ad = am[1].str(), bd = bm[1].str();
+      const size_t ai = ad.find_first_not_of('0'), bi = bd.find_first_not_of('0');
+      const std::string av = ai == std::string::npos ? "0" : ad.substr(ai);
+      const std::string bv = bi == std::string::npos ? "0" : bd.substr(bi);
+      if (av.size() != bv.size()) return av.size() < bv.size();
+      if (av != bv) return av < bv;
+    }
+    return a < b;
+  });
   std::vector<std::string> files, outputs;
+#ifdef _WIN32
+  auto output_less = [](const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+  };
+  std::set<std::wstring, decltype(output_less)> used_outputs(output_less);
+#else
+  std::set<std::string> used_outputs;
+#endif
+  const std::regex output_pattern("^restart_step_([0-9]{10})\\.xyz$");
   for (const auto& name : names) {
     const std::string path = directory + "/" + name;
     std::ifstream backup(path, std::ios::binary);
     if (!backup) PRINT_INPUT_ERROR(("Unreadable restart file: " + path).c_str());
     std::smatch match;
-    std::string output = std::regex_match(name, match, pattern)
+    std::string output = std::regex_match(name, match, output_pattern)
       ? "hac_step_" + match[1].str() + ".out"
       : "hac_file_" + name.substr(0, name.size() - 4) + ".out";
-    if (output.size() > 255) output = "hac_index_" + std::to_string(files.size()) + ".out";
+    bool duplicate = false;
+    if (output.size() <= 255) {
+#ifdef _WIN32
+      const int length = MultiByteToWideChar(CP_ACP, 0, output.c_str(), -1, nullptr, 0);
+      if (!length) PRINT_INPUT_ERROR("Cannot convert nve_batch output filename.");
+      std::wstring wide_output(length, L'\0');
+      if (!MultiByteToWideChar(CP_ACP, 0, output.c_str(), -1, &wide_output[0], length))
+        PRINT_INPUT_ERROR("Cannot convert nve_batch output filename.");
+      duplicate = !used_outputs.insert(wide_output).second;
+#else
+      duplicate = !used_outputs.insert(output).second;
+#endif
+    }
+    if (output.size() > 255 || duplicate)
+      output = "hac_index_" + std::to_string(files.size()) + ".out";
     printf("nve_batch: %s -> %s\n", path.c_str(), output.c_str());
     outputs.push_back(output);
     files.push_back(path);

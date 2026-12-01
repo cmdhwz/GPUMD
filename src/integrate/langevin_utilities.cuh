@@ -59,8 +59,14 @@ __device__ double device_momentum[4];
 
 // get the total momentum in each direction
 static __global__ void gpu_find_momentum(
-  const int N, const double* g_mass, const double* g_vx, const double* g_vy, const double* g_vz)
+  const int N, const double* g_mass, const double* g_vx, const double* g_vy, const double* g_vz,
+  double* batch_momentum = nullptr)
 {
+  const int start = blockIdx.y * N;
+  g_mass += start;
+  g_vx += start;
+  g_vy += start;
+  g_vz += start;
   int tid = threadIdx.x;
   int bid = blockIdx.x;
   int number_of_rounds = (N - 1) / 1024 + 1;
@@ -108,19 +114,23 @@ static __global__ void gpu_find_momentum(
   }
 
   if (tid == 0) {
-    device_momentum[bid] = s_momentum[0];
+    double* sums = batch_momentum ? batch_momentum + 4 * blockIdx.y : device_momentum;
+    sums[bid] = s_momentum[0];
   }
 }
 
 // correct the momentum
-static __global__ void gpu_correct_momentum(const int N, double* g_vx, double* g_vy, double* g_vz)
+static __global__ void gpu_correct_momentum(
+  const int N, double* g_vx, double* g_vy, double* g_vz, const double* batch_momentum = nullptr)
 {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < N) {
-    double inverse_of_total_mass = 1.0 / device_momentum[3];
-    g_vx[i] -= device_momentum[0] * inverse_of_total_mass;
-    g_vy[i] -= device_momentum[1] * inverse_of_total_mass;
-    g_vz[i] -= device_momentum[2] * inverse_of_total_mass;
+    const double* sums = batch_momentum ? batch_momentum + 4 * blockIdx.y : device_momentum;
+    i += blockIdx.y * N;
+    double inverse_of_total_mass = 1.0 / sums[3];
+    g_vx[i] -= sums[0] * inverse_of_total_mass;
+    g_vy[i] -= sums[1] * inverse_of_total_mass;
+    g_vz[i] -= sums[2] * inverse_of_total_mass;
   }
 }
 

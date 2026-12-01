@@ -16,6 +16,7 @@
 #pragma once
 
 #include "ensemble.cuh"
+#include "ensemble_lan.cuh"
 #include "model/box.cuh"
 #include "model/group.cuh"
 #include <memory>
@@ -28,6 +29,7 @@ class Integrate
 {
 private:
   std::unique_ptr<Ensemble> ensemble_;
+  GPU_Vector<gpurandState> batch_lan_states_;
 
   EnsembleType type = EnsembleType::UNKNOWN;
   int fixed_group = -1; // ID of the group in which the atoms will be fixed

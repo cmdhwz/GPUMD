@@ -30,6 +30,7 @@ Run simulation according to the inputs in the run.in file.
 #include "run.cuh"
 #include "utilities/error.cuh"
 #include "utilities/compact_nep.cuh"
+#include "utilities/common.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
 #include "utilities/run_input.cuh"
@@ -37,6 +38,36 @@ Run simulation according to the inputs in the run.in file.
 #include <chrono>
 #include <algorithm>
 #include <climits>
+#include <cmath>
+
+static __global__ void gpu_batch_energy(
+  int n, int total, const double* mass, const double* velocity,
+  const double* potential, double* result)
+{
+  const int lane = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ double ke[256], pe[256];
+  ke[tid] = 0.0;
+  pe[tid] = 0.0;
+  for (int i = tid; i < n; i += blockDim.x) {
+    const int j = lane * n + i;
+    const double vx = velocity[j], vy = velocity[total + j], vz = velocity[2 * total + j];
+    ke[tid] += 0.5 * mass[j] * (vx * vx + vy * vy + vz * vz);
+    pe[tid] += potential[j];
+  }
+  __syncthreads();
+  for (int offset = blockDim.x / 2; offset > 0; offset /= 2) {
+    if (tid < offset) {
+      ke[tid] += ke[tid + offset];
+      pe[tid] += pe[tid + offset];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    result[2 * lane] = ke[0];
+    result[2 * lane + 1] = pe[0];
+  }
+}
 
 static __global__ void gpu_find_largest_v2(
   int N, int number_of_rounds, double* g_vx, double* g_vy, double* g_vz, double* g_v2_max)
@@ -126,19 +157,6 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
          unsigned long long seed, double initial_temperature)
   : nvt_batch_(true), nvt_ids_(ids), nvt_seed_(seed)
 {
-  for (const auto& line : run_input.lines()) {
-    const auto& t = line.tokens;
-    if (t.empty()) continue;
-    if (t[0] == "dump_xyz" || t[0] == "dump_thermo" || t[0] == "dump_restart") {
-      nvt_output_commands_.push_back(t);
-      if (t[0] != "dump_restart") {
-        int interval = 0;
-        if (t.size() < 2 || !is_valid_int(t[1], &interval) || interval <= 0)
-          PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
-        nvt_virial_intervals_.push_back(interval);
-      }
-    }
-  }
   const int n = inputs.front().number_of_atoms;
   if (n < 2 || inputs.size() > static_cast<size_t>(INT_MAX / 9 / n)) PRINT_INPUT_ERROR("Invalid nvt_batch atom count.");
   const int total = n * inputs.size();
@@ -259,7 +277,17 @@ void Run::execute_run_in(const RunInput& run_input)
         continue;
       }
       first_effective_command = false;
-      if (nvt_batch_ && (tokens[0] == "velocity" || tokens[0] == "dump_xyz" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) continue;
+      if (nvt_batch_ && tokens[0] == "velocity") continue;
+      if (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) {
+        nvt_output_commands_.push_back(tokens);
+        if (tokens[0] != "dump_restart") {
+          int interval = 0;
+          if (!is_valid_int(tokens[1], &interval) || interval <= 0)
+            PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
+          nvt_virial_intervals_.push_back(interval);
+        }
+        continue;
+      }
       parse_one_keyword(tokens, run_input);
     }
   }
@@ -330,6 +358,34 @@ void Run::perform_a_run(const int number_of_steps)
     measure.setup_force(time_step, integrate, group, atom, box, force);
   }
 
+  const bool nve_batch = box.batch_mode && !nvt_batch_;
+  GPU_Vector<double> batch_energy;
+  std::vector<double> energy_values, initial_energy;
+  if (nve_batch) {
+    batch_energy.resize(2 * box.batch_count);
+    energy_values.resize(2 * box.batch_count);
+    initial_energy.resize(box.batch_count);
+  }
+  auto report_batch_energy = [&](int step) {
+    const int n = atom.number_of_atoms / box.batch_count;
+    gpu_batch_energy<<<box.batch_count, 256>>>(n, atom.number_of_atoms, atom.mass.data(),
+      atom.velocity_per_atom.data(), atom.potential_per_atom.data(), batch_energy.data());
+    GPU_CHECK_KERNEL
+    batch_energy.copy_to_host(energy_values.data());
+    for (int b = 0; b < box.batch_count; ++b) {
+      const double ke = energy_values[2 * b], pe = energy_values[2 * b + 1];
+      const double total = ke + pe;
+      if (step == 0) initial_energy[b] = total;
+      const double delta = total - initial_energy[b];
+      printf("nve_batch step %d lane %d (%s): T=%.10g K KE=%.12g eV PE=%.12g eV E_tot=%.12g eV delta_E=%.12g eV",
+        step, b + 1, atom.batch_outputs[b].c_str(), 2 * ke / (3 * n * K_B), ke, pe, total, delta);
+      if (initial_energy[b] != 0.0) printf(" relative_delta_E=%.12g\n", delta / std::abs(initial_energy[b]));
+      else printf(" relative_delta_E=undefined (initial E_tot is zero)\n");
+    }
+    fflush(stdout);
+  };
+  if (nve_batch) report_batch_energy(0);
+
   double initial_time_step = time_step;
 
   const auto time_begin = std::chrono::high_resolution_clock::now();
@@ -366,6 +422,9 @@ void Run::perform_a_run(const int number_of_steps)
 
     integrate.compute2(time_step, step, number_of_steps, group, box, atom, thermo, force);
     if (!nvt_batch_) atom.update_unwrapped_position(box);
+
+    if (nve_batch && (10LL * (step + 1) / number_of_steps > 10LL * step / number_of_steps))
+      report_batch_energy(step + 1);
 
     if (nvt_batch_) {
       for (int b = 0; b < box.batch_count; ++b)
@@ -408,6 +467,10 @@ void Run::perform_a_run(const int number_of_steps)
     atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
 
   integrate.finalize(atom, box);
+  if (nvt_batch_) {
+    nvt_output_commands_.clear();
+    nvt_virial_intervals_.clear();
+  }
   velocity.finalize();
   force.finalize();
   max_distance_per_step = 0.0;

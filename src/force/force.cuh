@@ -29,6 +29,9 @@
 
 class RunInput;
 
+// The WPE PIMD interface accepts at most this many bindings per force queue.
+constexpr int WPE_MAX_QUEUE_LANES = 128;
+
 #ifdef GPUMD_WPE_ENABLED
 struct WpePackedImage {
   int lane;
@@ -109,6 +112,8 @@ private:
 #ifdef GPUMD_WPE_ENABLED
   WpeGpumdStageState wpe_stage_state_;
   int wpe_batch_request_count_ = 0;
+  unsigned long long wpe_batch_evaluations_ = 0;
+  unsigned long long wpe_batch_check_interval_ = 1000;
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
     GPU_Vector<int> type;
@@ -117,8 +122,8 @@ private:
   std::vector<Box> nvt_batch_boxes_;
   bool nvt_shared_type_ = false;
   GPU_Vector<Box> nvt_batch_boxes_gpu_;
-  std::string nvt_model_file_;
-  WpeStageInfo nvt_reference_stage_{};
+  std::string batch_model_file_;
+  WpeStageInfo batch_reference_stage_{};
   bool nvt_packed_ = false;
   int nvt_packed_atoms_ = 0;
   double nvt_packed_cutoff_ = 0;
@@ -134,7 +139,7 @@ private:
     GPU_Vector<int> shared_type;
     GPU_Vector<WpeBatchPointers> pointers;
   } wpe_queue_buffers_;
-  void check_nvt_batch_start(WpeBatchBuffers& buffers, int real_lanes, int atoms_per_lane);
+  void check_wpe_batch(WpeBatchBuffers& buffers, int real_lanes, int atoms_per_lane);
   void compute_wpe_batch(Box&, GPU_Vector<double>&, GPU_Vector<int>&,
     GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&);
 #endif
