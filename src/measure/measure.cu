@@ -72,12 +72,12 @@ The driver class dealing with measurement.
 
 Batch_Output::Batch_Output(
   const std::vector<std::vector<std::string>>& commands, const std::string& directory,
-  const Atom& batch_atom, int trajectory_index, int atoms_per_trajectory,
+  const Atom& batch_atom, int atom_offset, int atoms_in_trajectory,
   std::vector<Group>& frame_group)
-  : group_(frame_group), trajectory_index_(trajectory_index), batch_size_(batch_atom.number_of_atoms)
+  : group_(frame_group), atom_offset_(atom_offset), batch_size_(batch_atom.number_of_atoms)
 {
-  const int n = atoms_per_trajectory;
-  const int offset = trajectory_index * n;
+  const int n = atoms_in_trajectory;
+  const int offset = atom_offset_;
   if (n <= 0 || offset < 0 || offset + n > batch_size_)
     PRINT_INPUT_ERROR("Invalid nvt_batch output layout.");
   atom_.number_of_atoms = n;
@@ -141,7 +141,7 @@ void Batch_Output::end_of_step(int steps, int step, double global_time, Integrat
   }
   if (!sample) return;
   const int n = atom_.number_of_atoms;
-  const int offset = trajectory_index_ * n;
+  const int offset = atom_offset_;
   const size_t row_bytes = sizeof(double) * n;
   auto copy_lane = [&](const GPU_Vector<double>& source, GPU_Vector<double>& target, int components) {
     CHECK(gpuMemcpy2D(target.data(), row_bytes, source.data() + offset,

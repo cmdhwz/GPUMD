@@ -55,11 +55,14 @@ bool Integrate::has_ensemble() const
 }
 
 void Integrate::set_batch_rng(
-  unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory)
+  unsigned long long seed,
+  const std::vector<int>& trajectory_ids,
+  const std::vector<int>& lane_offsets,
+  const int* lane_offsets_gpu)
 {
   Ensemble_LAN* lan = dynamic_cast<Ensemble_LAN*>(ensemble_.get());
   if (!lan) PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
-  lan->set_batch_rng(seed, trajectory_ids, atoms_per_trajectory, &batch_lan_states_);
+  lan->set_batch_rng(seed, trajectory_ids, lane_offsets, lane_offsets_gpu, &batch_lan_states_);
 }
 
 EnsembleType Integrate::get_type() const

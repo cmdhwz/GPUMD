@@ -21,6 +21,11 @@ public:
   bool batch_mode = false;         // also true for a one-trajectory tail batch
   int batch_count = 1;             // equal-sized trajectories sharing this cell geometry
   bool batch_sample_virial = true; // request per-atom PPPM virial on this step
+  const Box* batch_boxes_host = nullptr;          // host array[batch_count] (each with batch_mode=false, batch_count=1)
+  const Box* batch_boxes_device = nullptr;        // device array[batch_count]
+  const int* batch_atom_lane = nullptr;           // device array[N_total]: lane index b in [0, batch_count)
+  const int* batch_lane_offsets_host = nullptr;   // host array[batch_count + 1]
+  const int* batch_lane_offsets_device = nullptr; // device array[batch_count + 1]
   int pbc_x = 1;                      // pbc_x = 1 means periodic in the x-direction
   int pbc_y = 1;                      // pbc_y = 1 means periodic in the y-direction
   int pbc_z = 1;                      // pbc_z = 1 means periodic in the z-direction
@@ -129,4 +134,64 @@ inline __host__ __device__ void apply_mic(const Box& box, float& x12, float& y12
     y12 = box.float_h[3] * sx12 + box.float_h[4] * sy12 + box.float_h[5] * sz12;
     z12 = box.float_h[6] * sx12 + box.float_h[7] * sy12 + box.float_h[8] * sz12;
   }
+}
+
+__device__ inline int get_batch_lane(
+  const Box& box, const int atom_index, const int total_atoms)
+{
+  if (box.batch_count <= 1) {
+    return 0;
+  }
+  if (box.batch_atom_lane != nullptr) {
+    return box.batch_atom_lane[atom_index];
+  }
+  return atom_index / (total_atoms / box.batch_count);
+}
+
+__device__ inline const Box& get_atom_box(
+  const Box& box, const int atom_index, const int total_atoms)
+{
+  if (box.batch_boxes_device != nullptr) {
+    return box.batch_boxes_device[get_batch_lane(box, atom_index, total_atoms)];
+  }
+  return box;
+}
+
+__device__ inline int get_lane_begin(
+  const Box& box, const int lane, const int total_atoms)
+{
+  if (box.batch_lane_offsets_device != nullptr) {
+    return box.batch_lane_offsets_device[lane];
+  }
+  return box.batch_count > 1 ? lane * (total_atoms / box.batch_count) : 0;
+}
+
+__device__ inline int get_lane_end(
+  const Box& box, const int lane, const int total_atoms)
+{
+  if (box.batch_lane_offsets_device != nullptr) {
+    return box.batch_lane_offsets_device[lane + 1];
+  }
+  return box.batch_count > 1 ? (lane + 1) * (total_atoms / box.batch_count) : total_atoms;
+}
+
+inline const Box& get_lane_box_host(const Box& box, const int lane)
+{
+  return box.batch_boxes_host != nullptr ? box.batch_boxes_host[lane] : box;
+}
+
+inline int get_lane_begin_host(const Box& box, const int lane, const int total_atoms)
+{
+  if (box.batch_lane_offsets_host != nullptr) {
+    return box.batch_lane_offsets_host[lane];
+  }
+  return box.batch_count > 1 ? lane * (total_atoms / box.batch_count) : 0;
+}
+
+inline int get_lane_size_host(const Box& box, const int lane, const int total_atoms)
+{
+  if (box.batch_lane_offsets_host != nullptr) {
+    return box.batch_lane_offsets_host[lane + 1] - box.batch_lane_offsets_host[lane];
+  }
+  return box.batch_count > 1 ? (total_atoms / box.batch_count) : total_atoms;
 }

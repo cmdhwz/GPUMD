@@ -3,8 +3,8 @@
 :attr:`nvt_batch`
 =================
 
-Use this command on the first effective line of ``run.in`` in the experimental
-``gpumd-wpe`` NVT mode::
+Use this command on the first effective line of ``run.in`` in either standard
+``gpumd`` or ``gpumd-wpe``::
 
   nvt_batch 41 .
   potential nep.txt
@@ -16,12 +16,15 @@ Use this command on the first effective line of ``run.in`` in the experimental
   dump_restart 20000
   run 20000
 
-The first argument is the maximum number of physical trajectories per batch
-(1 through 128). All trajectories use one potential file. GPUMD groups
-structures by atom count, uses each structure's own fixed lattice and periodic
-boundaries, and evolves the trajectories with separate Langevin random streams.
-An odd force queue is padded with a copy of the last configuration. The padding
-has its own force buffers and contributes no trajectory or output.
+The first argument is optional and sets the maximum number of physical
+trajectories per batch (1 through 65535; default 128). All trajectories use one
+potential file. The native backend supports ``nep4``, ``nep4_zbl``,
+``nep4_charge1/2``, and ``nep4_zbl_charge1/2``. Trajectories may have
+different cells (including triclinic lattices), species orders, and atom counts.
+Each has its own lattice, neighbor list, and Langevin random stream. qNEP
+trajectories also have separate charge-neutrality constraints and PPPM/Ewald
+electrostatics, and require periodic boundaries in all three directions.
+Non-charge NEP trajectories may have different periodic boundaries.
 
 With a directory as the second argument, GPUMD reads ``model.xyz`` in each
 direct child directory that contains one, in filename order. The example writes
@@ -49,11 +52,19 @@ The batch output supports ordinary wrapped positions, masses, velocities,
 forces, energies, virials and GPUMD group labels. Charge, BEC and unwrapped
 positions are currently unsupported in batch XYZ output.
 
-GPUMD requests WPE's PIMD force queue on one GPU and supplies a separate
-geometry and output buffers for each lane. At the initial geometry of each
-queued batch it also requests individual WPE evaluations and compares the
-per-atom force, potential energy and virial components. A component difference
-larger than ``0.001 + 0.0001 * abs(single)`` (eV/angstrom for force, eV for energy
-and virial) stops the run. This checks the initial geometry. The execution
-policy and throughput for a given set of cells depend on the WPE library and
-model and can be measured using a GPU profiler.
+In ``gpumd-wpe``, homogeneous batches (at most 128 trajectories with identical
+atom counts, cells, periodic boundaries, and per-atom type order) use WPE's
+PIMD force queue with single-cell cross-checks at evaluations 1, 2, 11, 101,
+and every ``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations (default 1000). A single
+trajectory uses an ordinary WPE force evaluation.
+
+Standard ``gpumd`` uses the native batch backend. In ``gpumd-wpe``, batches
+incompatible with the WPE queue, including batches differing in cell, periodic
+boundaries, atom count or species order, or larger than 128 lanes, use the
+native backend at 1x physical atom count without 27x halo packing. Native model
+restrictions also apply to this fallback, so charge3 is not supported there.
+For ``qNEP`` models with ``kspace pppm``,
+trajectories with matching PPPM mesh dimensions share batched FFTs while
+distinct mesh dimensions execute concurrently on separate GPU streams; with
+``kspace ewald``, each trajectory uses its own independent reciprocal-space
+vectors and structure factors.

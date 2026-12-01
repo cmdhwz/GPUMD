@@ -16,6 +16,8 @@
 #pragma once
 #include "utilities/gpu_vector.cuh"
 #include "model/box.cuh"
+#include <memory>
+#include <vector>
 #ifdef USE_HIP
   #include <hipfft/hipfft.h>
 #else
@@ -67,11 +69,60 @@ private:
   bool plan_initialized = false;
   bool plan_virial_initialized = false;
   void destroy_plans();
-  void allocate_memory();
+  void allocate_memory(const bool batch_mode);
   void find_para(const int N, const Box& box);
   void print_mesh(const int N1, const int N2, const Box& box, const GPU_Vector<float>& charge);
 
   bool need_peratom_virial = false;
   GPU_Vector<gpufftComplex> mesh_virial;
   gpufftHandle plan_virial;
+
+  struct HeterogeneousGroup {
+    int K[3] = {0, 0, 0};
+    int K0K1 = 0;
+    int K0K1K2 = 0;
+    int count = 0;
+    int max_atoms_in_lane = 0;
+    GPU_Vector<Para> paras;
+    GPU_Vector<Box> boxes;
+    GPU_Vector<int> atom_starts;
+    GPU_Vector<int> atom_counts;
+    GPU_Vector<float> kx;
+    GPU_Vector<float> ky;
+    GPU_Vector<float> kz;
+    GPU_Vector<float> G;
+    GPU_Vector<gpufftComplex> mesh;
+    GPU_Vector<gpufftComplex> mesh_fields;
+    GPU_Vector<gpufftComplex> mesh_virial;
+    gpuStream_t stream{};
+    gpuEvent_t done_event{};
+    gpufftHandle plan{};
+    gpufftHandle plan_fields{};
+    gpufftHandle plan_virial{};
+    bool plan_initialized = false;
+    bool plan_virial_initialized = false;
+    bool stream_initialized = false;
+    bool event_initialized = false;
+  };
+  std::vector<std::unique_ptr<HeterogeneousGroup>> het_groups_;
+  gpuEvent_t het_start_event_{};
+  bool het_start_event_initialized_ = false;
+  bool het_initialized_ = false;
+  void destroy_heterogeneous_groups();
+  void setup_heterogeneous(
+    const int N1,
+    const int N2,
+    const Box& box,
+    const GPU_Vector<float>& charge);
+  void find_force_heterogeneous(
+    const int N,
+    const int N1,
+    const int N2,
+    const Box& box,
+    const GPU_Vector<float>& charge,
+    const GPU_Vector<double>& position_per_atom,
+    GPU_Vector<float>& D_real,
+    GPU_Vector<double>& force_per_atom,
+    GPU_Vector<double>& virial_per_atom,
+    GPU_Vector<double>& potential_per_atom);
 };

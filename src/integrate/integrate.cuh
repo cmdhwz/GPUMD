@@ -54,7 +54,11 @@ private:
 
 public:
   void set_batch_temperature(double value) { temperature1 = temperature2 = temperature = value; }
-  void set_batch_rng(unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory);
+  void set_batch_rng(
+    unsigned long long seed,
+    const std::vector<int>& trajectory_ids,
+    const std::vector<int>& lane_offsets,
+    const int* lane_offsets_gpu);
   bool has_ensemble() const;
   EnsembleType get_type() const;
   int get_fixed_group() const;

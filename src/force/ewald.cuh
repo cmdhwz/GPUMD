@@ -14,6 +14,7 @@
 */
 
 #pragma once
+#include "model/box.cuh"
 #include "utilities/gpu_vector.cuh"
 
 class Ewald
@@ -26,8 +27,7 @@ public:
     const int N,
     const int N1,
     const int N2,
-    const double* box,
-    const int batch_count,
+    const Box& box,
     const GPU_Vector<float>& charge,
     const GPU_Vector<double>& position_per_atom,
     GPU_Vector<float>& D_real,
@@ -45,5 +45,10 @@ private:
     GPU_Vector<float> G;
     GPU_Vector<float> S_real;
     GPU_Vector<float> S_imag;
+    bool het_initialized_ = false;
+    int het_total_kpoints_ = 0;
+    GPU_Vector<int> het_kpoint_offsets_;
+    GPU_Vector<int> het_kpoint_lane_;
     void find_k_and_G(const double* box);
+    void setup_heterogeneous(const Box& box);
 };

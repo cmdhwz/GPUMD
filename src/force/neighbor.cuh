@@ -18,6 +18,14 @@
 #include "model/group.cuh"
 #include "utilities/gpu_vector.cuh"
 
+struct BatchCellInfo
+{
+  int nx;
+  int ny;
+  int nz;
+  int cell_offset;
+};
+
 void find_cell_list(
   const double rc,
   const int* num_bins,
@@ -25,7 +33,8 @@ void find_cell_list(
   const GPU_Vector<double>& position_per_atom,
   GPU_Vector<int>& cell_count,
   GPU_Vector<int>& cell_count_sum,
-  GPU_Vector<int>& cell_contents);
+  GPU_Vector<int>& cell_contents,
+  GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr);
 
 void find_neighbor(
   const int N1,
@@ -39,7 +48,8 @@ void find_neighbor(
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
   GPU_Vector<int>& NL,
-  const int* rebuild_lane = nullptr);
+  const int* rebuild_lane = nullptr,
+  GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr);
 
 // For ILP
 void find_neighbor_ilp(
@@ -125,10 +135,18 @@ static __device__ void find_cell_id(
 
 // The rank-based sort requires unique atom indices in each neighbor list.
 static __global__ void gpu_sort_neighbor_list(
-  const int N, const int* NN, int* NL, const int* rebuild_lane = nullptr, int lane_size = 0)
+  const int N,
+  const int* NN,
+  int* NL,
+  const int* rebuild_lane = nullptr,
+  int lane_size = 0,
+  const int* atom_lane = nullptr)
 {
   int bid = blockIdx.x;
-  if (rebuild_lane && !rebuild_lane[bid / lane_size]) return;
+  if (rebuild_lane) {
+    const int lane = atom_lane ? atom_lane[bid] : (bid / lane_size);
+    if (!rebuild_lane[lane]) return;
+  }
   int tid = threadIdx.x;
   int neighbor_number = NN[bid];
   extern __shared__ int atom_index_copy[];
@@ -172,6 +190,7 @@ public:
 private:
   double skin = 1.0;              // skin distance
   GPU_Vector<int> rebuild_lane;
+  GPU_Vector<BatchCellInfo> lane_cell_info;
   GPU_Vector<int> cell_count;     // for cell list
   GPU_Vector<int> cell_count_sum; // for cell list
   GPU_Vector<int> cell_contents;  // for cell list

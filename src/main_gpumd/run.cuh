@@ -72,6 +72,10 @@ private:
   std::vector<Group> group;
   bool nvt_batch_ = false;
   std::vector<Box> nvt_boxes_;
+  std::vector<int> nvt_lane_offsets_;
+  GPU_Vector<Box> nvt_boxes_gpu_;
+  GPU_Vector<int> nvt_atom_lane_gpu_;
+  GPU_Vector<int> nvt_lane_offsets_gpu_;
   std::vector<int> nvt_ids_;
   unsigned long long nvt_seed_ = 0;
   std::vector<std::vector<Group>> nvt_groups_;

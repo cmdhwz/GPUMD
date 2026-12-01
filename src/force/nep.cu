@@ -393,6 +393,7 @@ static __global__ void find_neighbor_list_large_box(
     return;
   }
 
+  const Box& atom_box = get_atom_box(box, n1, N);
   double x1 = g_x[n1];
   double y1 = g_y[n1];
   double z1 = g_z[n1];
@@ -405,7 +406,7 @@ static __global__ void find_neighbor_list_large_box(
     float x12 = g_x[n2] - x1;
     float y12 = g_y[n2] - y1;
     float z12 = g_z[n2] - z1;
-    apply_mic(box, x12, y12, z12);
+    apply_mic(atom_box, x12, y12, z12);
     float d12_square = x12 * x12 + y12 * y12 + z12 * z12;
     int t2 = g_type[n2];
     float rc_radial = (paramb.rc_radial[t1] + paramb.rc_radial[t2]) * 0.5f;
@@ -447,6 +448,7 @@ static __global__ void find_descriptor(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -459,7 +461,7 @@ static __global__ void find_descriptor(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
       float fc12;
       int t2 = g_type[n2];
@@ -488,7 +490,7 @@ static __global__ void find_descriptor(
         float x12 = g_x[n2] - x1;
         float y12 = g_y[n2] - y1;
         float z12 = g_z[n2] - z1;
-        apply_mic(box, x12, y12, z12);
+        apply_mic(atom_box, x12, y12, z12);
         float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
         float fc12;
         int t2 = g_type[n2];
@@ -565,6 +567,7 @@ static __global__ void find_force_radial(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     float s_fx = 0.0f;
     float s_fy = 0.0f;
@@ -587,7 +590,7 @@ static __global__ void find_force_radial(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float d12inv = 1.0f / d12;
@@ -684,6 +687,7 @@ static __global__ void find_partial_force_angular(
       }
     }
 
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -694,7 +698,7 @@ static __global__ void find_partial_force_angular(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float f12[3] = {0.0f};
@@ -779,6 +783,7 @@ static __global__ void find_force_ZBL(
     double x1 = g_x[n1];
     double y1 = g_y[n1];
     double z1 = g_z[n1];
+    const Box& atom_box = get_atom_box(box, n1, N);
     int type1 = g_type[n1];
     int zi = zbl.atomic_numbers[type1];
     float pow_zi = pow(float(zi), 0.23f);
@@ -787,7 +792,7 @@ static __global__ void find_force_ZBL(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float d12inv = 1.0f / d12;
@@ -892,7 +897,6 @@ void NEP::compute_large_box(
     nep_data.NL_angular.data());
   GPU_CHECK_KERNEL
 
-  static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
     nep_data.NN_radial.copy_to_host(nep_data.cpu_NN_radial.data());
     nep_data.NN_angular.copy_to_host(nep_data.cpu_NN_angular.data());
@@ -1046,10 +1050,10 @@ void NEP::compute_small_box(
     small_box_data.r12.data() + size_x12 * 2,
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
-    small_box_data.r12.data() + size_x12 * 5);
+    small_box_data.r12.data() + size_x12 * 5,
+    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr);
   GPU_CHECK_KERNEL
 
-  static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
     std::vector<int> cpu_NN_radial(type.size());
     std::vector<int> cpu_NN_angular(type.size());
@@ -1218,6 +1222,20 @@ static bool get_expanded_box(const double rc, const Box& box, NEP::ExpandedBox& 
   return is_small_box;
 }
 
+static bool fill_expanded_box_always(const double rc, const Box& box, NEP::ExpandedBox& ebox)
+{
+  const bool is_small_box = get_expanded_box(rc, box, ebox);
+  if (!is_small_box) {
+    ebox.num_cells[0] = 1;
+    ebox.num_cells[1] = 1;
+    ebox.num_cells[2] = 1;
+    for (int i = 0; i < 18; ++i) {
+      ebox.h[i] = box.float_h[i];
+    }
+  }
+  return is_small_box;
+}
+
 void NEP::compute(
   Box& box,
   const GPU_Vector<int>& type,
@@ -1226,10 +1244,28 @@ void NEP::compute(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  const bool is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
+  bool is_small_box = false;
+  if (box.batch_boxes_host != nullptr) {
+    std::vector<ExpandedBox> host_eboxes(box.batch_count);
+    for (int b = 0; b < box.batch_count; ++b) {
+      if (fill_expanded_box_always(paramb.rc_radial_max, box.batch_boxes_host[b], host_eboxes[b])) {
+        is_small_box = true;
+      }
+    }
+    if (is_small_box) {
+      if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count)) {
+        small_box_data.batch_eboxes.resize(box.batch_count);
+      }
+      small_box_data.batch_eboxes.copy_from_host(host_eboxes.data());
+      allocate_small_box_neighbors_het(small_box_data, type.size(), box, host_eboxes.data());
+    }
+  } else {
+    is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
+    if (is_small_box) {
+      allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
+    }
+  }
   if (is_small_box) {
-    allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
-
     compute_small_box(
       box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
   } else {
@@ -1265,6 +1301,7 @@ static __global__ void find_descriptor(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -1277,7 +1314,7 @@ static __global__ void find_descriptor(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
       float fc12;
       int t2 = g_type[n2];
@@ -1305,7 +1342,7 @@ static __global__ void find_descriptor(
         float x12 = g_x[n2] - x1;
         float y12 = g_y[n2] - y1;
         float z12 = g_z[n2] - z1;
-        apply_mic(box, x12, y12, z12);
+        apply_mic(atom_box, x12, y12, z12);
         float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
         float fc12;
         int t2 = g_type[n2];
@@ -1390,7 +1427,6 @@ void NEP::compute_large_box(
     nep_data.NL_angular.data());
   GPU_CHECK_KERNEL
 
-  static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
     nep_data.NN_radial.copy_to_host(nep_data.cpu_NN_radial.data());
     nep_data.NN_angular.copy_to_host(nep_data.cpu_NN_angular.data());
@@ -1546,10 +1582,10 @@ void NEP::compute_small_box(
     small_box_data.r12.data() + size_x12 * 2,
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
-    small_box_data.r12.data() + size_x12 * 5);
+    small_box_data.r12.data() + size_x12 * 5,
+    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr);
   GPU_CHECK_KERNEL
 
-  static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
     std::vector<int> cpu_NN_radial(type.size());
     std::vector<int> cpu_NN_angular(type.size());
@@ -1667,11 +1703,29 @@ void NEP::compute(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  const bool is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
+  bool is_small_box = false;
+  if (box.batch_boxes_host != nullptr) {
+    std::vector<ExpandedBox> host_eboxes(box.batch_count);
+    for (int b = 0; b < box.batch_count; ++b) {
+      if (fill_expanded_box_always(paramb.rc_radial_max, box.batch_boxes_host[b], host_eboxes[b])) {
+        is_small_box = true;
+      }
+    }
+    if (is_small_box) {
+      if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count)) {
+        small_box_data.batch_eboxes.resize(box.batch_count);
+      }
+      small_box_data.batch_eboxes.copy_from_host(host_eboxes.data());
+      allocate_small_box_neighbors_het(small_box_data, type.size(), box, host_eboxes.data());
+    }
+  } else {
+    is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
+    if (is_small_box) {
+      allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
+    }
+  }
 
   if (is_small_box) {
-    allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
-
     compute_small_box(
       temperature,
       box,

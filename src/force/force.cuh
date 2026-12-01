@@ -33,10 +33,6 @@ class RunInput;
 constexpr int WPE_MAX_QUEUE_LANES = 128;
 
 #ifdef GPUMD_WPE_ENABLED
-struct WpePackedImage {
-  int lane;
-  double shift[3];
-};
 struct WpeBatchPointers {
   double *position, *potential, *force, *virial;
 };
@@ -90,11 +86,11 @@ public:
   void wpe_process_command(
     const std::vector<std::string>& tokens,
     int current_number_of_atoms, const Box& box);
-  void set_nvt_batch_boxes(const std::vector<Box>& boxes, bool shared_type) {
+  void set_nvt_batch_info(const std::vector<Box>& boxes, bool wpe_queue_compatible) {
     nvt_batch_boxes_ = boxes;
-    nvt_shared_type_ = shared_type;
-    nvt_batch_boxes_gpu_.resize(boxes.size());
-    nvt_batch_boxes_gpu_.copy_from_host(boxes.data());
+    use_native_batch_ =
+      boxes.size() > 1 &&
+      (!wpe_queue_compatible || boxes.size() > static_cast<size_t>(WPE_MAX_QUEUE_LANES));
   }
 #endif
 
@@ -116,24 +112,12 @@ private:
   unsigned long long wpe_batch_check_interval_ = 1000;
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
-    GPU_Vector<int> type;
     Box box;
   };
   std::vector<Box> nvt_batch_boxes_;
-  bool nvt_shared_type_ = false;
-  GPU_Vector<Box> nvt_batch_boxes_gpu_;
+  bool use_native_batch_ = false;
   std::string batch_model_file_;
   WpeStageInfo batch_reference_stage_{};
-  bool nvt_packed_ = false;
-  int nvt_packed_atoms_ = 0;
-  double nvt_packed_cutoff_ = 0;
-  Box nvt_packed_box_;
-  std::vector<WpePackedImage> nvt_images_host_;
-  std::vector<int> nvt_centers_host_;
-  GPU_Vector<WpePackedImage> nvt_images_;
-  GPU_Vector<int> nvt_centers_, nvt_packed_type_;
-  GPU_Vector<double> nvt_packed_position_, nvt_packed_pe_, nvt_packed_force_, nvt_packed_virial_;
-  void prepare_nvt_packed(const std::string&, int);
   struct WpeBatchBuffers {
     std::vector<std::unique_ptr<WpeBatchLane>> lanes;
     GPU_Vector<int> shared_type;

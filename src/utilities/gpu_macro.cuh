@@ -52,7 +52,15 @@
 // stream
 #define gpuStream_t hipStream_t
 #define gpuStreamCreate hipStreamCreate
+#define gpuStreamCreateWithFlags hipStreamCreateWithFlags
+#define gpuStreamNonBlocking hipStreamNonBlocking
 #define gpuStreamDestroy hipStreamDestroy
+#define gpuEvent_t hipEvent_t
+#define gpuEventCreateWithFlags hipEventCreateWithFlags
+#define gpuEventDisableTiming hipEventDisableTiming
+#define gpuEventDestroy hipEventDestroy
+#define gpuEventRecord hipEventRecord
+#define gpuStreamWaitEvent hipStreamWaitEvent
 
 // random numbers
 #define gpurandState hiprandState
@@ -100,6 +108,7 @@
 #define gpufftExecC2C hipfftExecC2C
 #define gpufftPlan3d hipfftPlan3d 
 #define gpufftPlanMany hipfftPlanMany
+#define gpufftSetStream hipfftSetStream
 #define gpufftDestroy hipfftDestroy
 #define GPUFFT_SUCCESS HIPFFT_SUCCESS
 #define GPUFFT_C2C HIPFFT_C2C
@@ -141,7 +150,15 @@
 // stream
 #define gpuStream_t cudaStream_t
 #define gpuStreamCreate cudaStreamCreate
+#define gpuStreamCreateWithFlags cudaStreamCreateWithFlags
+#define gpuStreamNonBlocking cudaStreamNonBlocking
 #define gpuStreamDestroy cudaStreamDestroy
+#define gpuEvent_t cudaEvent_t
+#define gpuEventCreateWithFlags cudaEventCreateWithFlags
+#define gpuEventDisableTiming cudaEventDisableTiming
+#define gpuEventDestroy cudaEventDestroy
+#define gpuEventRecord cudaEventRecord
+#define gpuStreamWaitEvent cudaStreamWaitEvent
 
 // random numbers
 #define gpurandState curandState
@@ -192,6 +209,7 @@
 #define gpufftExecC2C cufftExecC2C
 #define gpufftPlan3d cufftPlan3d 
 #define gpufftPlanMany cufftPlanMany
+#define gpufftSetStream cufftSetStream
 #define gpufftDestroy cufftDestroy
 #define GPUFFT_SUCCESS CUFFT_SUCCESS
 #define GPUFFT_C2C CUFFT_C2C

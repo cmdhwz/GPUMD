@@ -60,16 +60,17 @@ __device__ double device_momentum[4];
 // get the total momentum in each direction
 static __global__ void gpu_find_momentum(
   const int N, const double* g_mass, const double* g_vx, const double* g_vy, const double* g_vz,
-  double* batch_momentum = nullptr)
+  double* batch_momentum = nullptr, const int* lane_offsets = nullptr)
 {
-  const int start = blockIdx.y * N;
+  const int start = lane_offsets ? lane_offsets[blockIdx.y] : blockIdx.y * N;
+  const int count = lane_offsets ? (lane_offsets[blockIdx.y + 1] - start) : N;
   g_mass += start;
   g_vx += start;
   g_vy += start;
   g_vz += start;
   int tid = threadIdx.x;
   int bid = blockIdx.x;
-  int number_of_rounds = (N - 1) / 1024 + 1;
+  int number_of_rounds = (count - 1) / 1024 + 1;
   __shared__ double s_momentum[1024];
   double momentum = 0.0;
 
@@ -77,30 +78,32 @@ static __global__ void gpu_find_momentum(
     case 0:
       for (int round = 0; round < number_of_rounds; ++round) {
         int n = tid + round * 1024;
-        if (n < N)
+        if (n < count)
           momentum += g_mass[n] * g_vx[n];
       }
       break;
     case 1:
       for (int round = 0; round < number_of_rounds; ++round) {
         int n = tid + round * 1024;
-        if (n < N)
+        if (n < count)
           momentum += g_mass[n] * g_vy[n];
       }
       break;
     case 2:
       for (int round = 0; round < number_of_rounds; ++round) {
         int n = tid + round * 1024;
-        if (n < N)
+        if (n < count)
           momentum += g_mass[n] * g_vz[n];
       }
       break;
     case 3:
       for (int round = 0; round < number_of_rounds; ++round) {
         int n = tid + round * 1024;
-        if (n < N)
+        if (n < count)
           momentum += g_mass[n];
       }
+      break;
+    default:
       break;
   }
   s_momentum[tid] = momentum;
@@ -121,12 +124,15 @@ static __global__ void gpu_find_momentum(
 
 // correct the momentum
 static __global__ void gpu_correct_momentum(
-  const int N, double* g_vx, double* g_vy, double* g_vz, const double* batch_momentum = nullptr)
+  const int N, double* g_vx, double* g_vy, double* g_vz, const double* batch_momentum = nullptr,
+  const int* lane_offsets = nullptr)
 {
+  const int start = lane_offsets ? lane_offsets[blockIdx.y] : blockIdx.y * N;
+  const int count = lane_offsets ? (lane_offsets[blockIdx.y + 1] - start) : N;
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < N) {
+  if (i < count) {
     const double* sums = batch_momentum ? batch_momentum + 4 * blockIdx.y : device_momentum;
-    i += blockIdx.y * N;
+    i += start;
     double inverse_of_total_mass = 1.0 / sums[3];
     g_vx[i] -= sums[0] * inverse_of_total_mass;
     g_vy[i] -= sums[1] * inverse_of_total_mass;

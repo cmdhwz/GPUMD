@@ -121,6 +121,7 @@ public:
     GPU_Vector<int> NN_angular;
     GPU_Vector<int> NL_angular;
     GPU_Vector<float> r12;
+    GPU_Vector<ExpandedBox> batch_eboxes;
   } small_box_data;
 
   struct Charge_Para {
@@ -150,10 +151,11 @@ public:
   GPU_Vector<float>& get_bec_reference();
 
 private:
+  unsigned long long num_calls = 0;
   ParaMB paramb;
   ANN annmb;
   ZBL zbl;
-  ExpandedBox ebox;
+  ExpandedBox ebox{};
   DFTD3 dftd3;
   Charge_Para charge_para;
   Ewald ewald;

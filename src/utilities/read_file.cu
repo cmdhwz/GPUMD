@@ -21,6 +21,7 @@ Some functions for dealing with text files. Written by Mikko Ervasti.
 #include "read_file.cuh"
 #include <ctype.h>
 #include <errno.h>
+#include <climits>
 #include <cstring>
 
 int is_valid_int(const char* s, int* result)
@@ -32,10 +33,11 @@ int is_valid_int(const char* s, int* result)
   }
   char* p;
   errno = 0;
-  *result = (int)strtol(s, &p, 0);
-  if (errno != 0 || s == p || *p != 0) {
+  const long value = strtol(s, &p, 0);
+  if (errno != 0 || s == p || *p != 0 || value < INT_MIN || value > INT_MAX) {
     return 0;
   } else {
+    *result = static_cast<int>(value);
     return 1;
   }
 }

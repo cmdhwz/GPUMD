@@ -221,13 +221,22 @@ double Ensemble_LAN::get_temperature2() const
 }
 
 void Ensemble_LAN::set_batch_rng(
-  unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory,
+  unsigned long long seed,
+  const std::vector<int>& trajectory_ids,
+  const std::vector<int>& lane_offsets,
+  const int* lane_offsets_gpu,
   GPU_Vector<gpurandState>* states)
 {
   batch_states_ = states;
   batch_seed_ = seed;
   batch_trajectory_ids_ = trajectory_ids;
-  batch_atoms_ = atoms_per_trajectory;
+  batch_lane_offsets_ = lane_offsets;
+  batch_lane_offsets_gpu_ = lane_offsets_gpu;
+  batch_max_atoms_ = 0;
+  for (size_t i = 0; i < trajectory_ids.size() && i + 1 < lane_offsets.size(); ++i) {
+    const int count = lane_offsets[i + 1] - lane_offsets[i];
+    if (count > batch_max_atoms_) batch_max_atoms_ = count;
+  }
 }
 
 void Ensemble_LAN::initialize_run(
@@ -247,14 +256,19 @@ void Ensemble_LAN::initialize_run(
       initialize_curand_states<<<grid_size, 128>>>(
         curand_states.data(), number_of_atoms, rand());
     } else {
-      if (batch_atoms_ <= 0 || batch_trajectory_ids_.size() * size_t(batch_atoms_) != size_t(number_of_atoms))
+      if (batch_max_atoms_ <= 0 ||
+          batch_lane_offsets_.size() != batch_trajectory_ids_.size() + 1 ||
+          batch_lane_offsets_.front() != 0 ||
+          batch_lane_offsets_.back() != number_of_atoms)
         PRINT_INPUT_ERROR("Invalid nvt_batch Langevin RNG layout.");
       if (batch_states_->size() == 0) {
         batch_states_->resize(number_of_atoms);
         for (size_t i = 0; i < batch_trajectory_ids_.size(); ++i) {
+          const int start = batch_lane_offsets_[i];
+          const int count = batch_lane_offsets_[i + 1] - start;
           const unsigned long long seed = batch_seed_ + static_cast<unsigned long long>(batch_trajectory_ids_[i]);
-          initialize_batch_lan_states<<<(batch_atoms_ - 1) / 128 + 1, 128>>>(
-            batch_states_->data() + i * batch_atoms_, batch_atoms_, seed);
+          initialize_batch_lan_states<<<(count - 1) / 128 + 1, 128>>>(
+            batch_states_->data() + start, count, seed);
         }
       }
     }
@@ -316,23 +330,24 @@ void Ensemble_LAN::integrate_nvt_lan_half(
   GPU_CHECK_KERNEL
 
   const int replicas = batch_trajectory_ids_.empty() ? 1 : static_cast<int>(batch_trajectory_ids_.size());
-  const int n = number_of_atoms / replicas;
+  const int n = batch_trajectory_ids_.empty() ? number_of_atoms : batch_max_atoms_;
   if (replicas > 1 && batch_momentum_.size() != 4 * replicas)
     batch_momentum_.resize(4 * replicas);
   double* sums = replicas > 1 ? batch_momentum_.data() : nullptr;
+  const int* offsets = replicas > 1 ? batch_lane_offsets_gpu_ : nullptr;
   gpu_find_momentum<<<dim3(4, replicas), 1024>>>(
     n,
     mass.data(),
     velocity_per_atom.data(),
     velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms, sums);
+    velocity_per_atom.data() + 2 * number_of_atoms, sums, offsets);
   GPU_CHECK_KERNEL
 
   gpu_correct_momentum<<<dim3((n - 1) / 128 + 1, replicas), 128>>>(
     n,
     velocity_per_atom.data(),
     velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms, sums);
+    velocity_per_atom.data() + 2 * number_of_atoms, sums, offsets);
   GPU_CHECK_KERNEL
 }
 

@@ -21,9 +21,12 @@ The k-space part of the PPPM method.
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <map>
 #include <vector>
 
 namespace{
@@ -543,6 +546,8 @@ void __global__ find_potential_and_virial(
           case 6:
           data += GSS; // potential
           break;
+          default:
+          break;
         }
       }
     }
@@ -590,6 +595,532 @@ void __global__ find_potential_and_virial(
         case 6:
           g_pe[n] += s_data[0] * para.potential_factor;
           break;
+        default:
+          break;
+      }
+    }
+  }
+}
+
+void __global__ find_k_and_G_opt_het(
+  const int K0K1K2,
+  const PPPM::Para* g_paras,
+  float* g_kx,
+  float* g_ky,
+  float* g_kz,
+  float* g_G)
+{
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < K0K1K2) {
+    const PPPM::Para para = g_paras[blockIdx.y];
+    const size_t offset = size_t(blockIdx.y) * K0K1K2 + n;
+    int nk[3];
+    nk[2] = n / para.K0K1;
+    nk[1] = (n - nk[2] * para.K0K1) / para.K[0];
+    nk[0] = n % para.K[0];
+
+    float denominator[3] = {0.0f};
+    for (int d = 0; d < 3; ++d) {
+      if (nk[d] >= para.K_half[d]) {
+        nk[d] -= para.K[d];
+      }
+      float t = sin(0.5f * para.two_pi_over_K[d] * nk[d]);
+      t *= t;
+      t = (((G_coeff[4] * t + G_coeff[3]) * t + G_coeff[2]) * t + G_coeff[1]) * t + G_coeff[0];
+      denominator[d] = t * t;
+    }
+    const float kx = nk[0] * para.b[0][0] + nk[1] * para.b[1][0] + nk[2] * para.b[2][0];
+    const float ky = nk[0] * para.b[0][1] + nk[1] * para.b[1][1] + nk[2] * para.b[2][1];
+    const float kz = nk[0] * para.b[0][2] + nk[1] * para.b[1][2] + nk[2] * para.b[2][2];
+    g_kx[offset] = kx;
+    g_ky[offset] = ky;
+    g_kz[offset] = kz;
+    const float ksq = kx * kx + ky * ky + kz * kz;
+
+    float numerator = sinc(0.5f * para.two_pi_over_K[0] * nk[0]);
+    numerator *= sinc(0.5f * para.two_pi_over_K[1] * nk[1]);
+    numerator *= sinc(0.5f * para.two_pi_over_K[2] * nk[2]);
+    numerator = numerator * numerator * numerator * numerator * numerator;
+    numerator *= numerator;
+
+    if (ksq == 0.0f) {
+      g_G[offset] = 0.0f;
+    } else {
+      float G_opt = numerator * para.two_pi_over_V / ksq * exp(-ksq * para.alpha_factor);
+      G_opt /= denominator[0] * denominator[1] * denominator[2];
+      g_G[offset] = G_opt;
+    }
+  }
+}
+
+void __global__ set_mesh_to_zero_het(const int K0K1K2, gpufftComplex* g_mesh)
+{
+  g_mesh += size_t(blockIdx.y) * K0K1K2;
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < K0K1K2) {
+    g_mesh[n].x = 0.0f;
+    g_mesh[n].y = 0.0f;
+  }
+}
+
+__global__ void find_mesh_het(
+  const PPPM::Para* g_paras,
+  const Box* g_boxes,
+  const int* g_atom_starts,
+  const int* g_atom_counts,
+  const float* g_charge,
+  const double* g_x,
+  const double* g_y,
+  const double* g_z,
+  gpufftComplex* g_mesh)
+{
+  const int local_n = blockIdx.x * blockDim.x + threadIdx.x;
+  const int count = g_atom_counts[blockIdx.y];
+  if (local_n < count) {
+    const PPPM::Para para = g_paras[blockIdx.y];
+    const Box& box = g_boxes[blockIdx.y];
+    const int n = g_atom_starts[blockIdx.y] + local_n;
+    g_mesh += size_t(blockIdx.y) * para.K0K1K2;
+
+    const double x = g_x[n];
+    const double y = g_y[n];
+    const double z = g_z[n];
+    const float q = g_charge[n];
+    const float sx = (box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z) * para.K[0];
+    const float sy = (box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z) * para.K[1];
+    const float sz = (box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z) * para.K[2];
+    const int ix = int(sx + 0.5f);
+    const int iy = int(sy + 0.5f);
+    const int iz = int(sz + 0.5f);
+    const float dx = sx - ix;
+    const float dy = sy - iy;
+    const float dz = sz - iz;
+    float Wx[5] = {0.0f};
+    float Wy[5] = {0.0f};
+    float Wz[5] = {0.0f};
+    for (int d = 0; d < 5; ++d) {
+      Wx[d] = (((W_coeff[d][4] * dx + W_coeff[d][3]) * dx + W_coeff[d][2]) * dx + W_coeff[d][1]) * dx + W_coeff[d][0];
+      Wy[d] = (((W_coeff[d][4] * dy + W_coeff[d][3]) * dy + W_coeff[d][2]) * dy + W_coeff[d][1]) * dy + W_coeff[d][0];
+      Wz[d] = (((W_coeff[d][4] * dz + W_coeff[d][3]) * dz + W_coeff[d][2]) * dz + W_coeff[d][1]) * dz + W_coeff[d][0];
+    }
+    for (int n0 = -2; n0 <= 2; ++n0) {
+      const int neighbor0 = get_index_within_mesh(para.K[0], ix + n0);
+      for (int n1 = -2; n1 <= 2; ++n1) {
+        const int neighbor1 = get_index_within_mesh(para.K[1], iy + n1);
+        for (int n2 = -2; n2 <= 2; ++n2) {
+          const int neighbor2 = get_index_within_mesh(para.K[2], iz + n2);
+          const int neighbor012 = neighbor0 + para.K[0] * (neighbor1 + para.K[1] * neighbor2);
+          const float W = Wx[n0 + 2] * Wy[n1 + 2] * Wz[n2 + 2];
+          atomicAdd(&g_mesh[neighbor012].x, q * W);
+        }
+      }
+    }
+  }
+}
+
+void __global__ ik_times_mesh_times_G_het(
+  const int K0K1K2,
+  const float* g_kx,
+  const float* g_ky,
+  const float* g_kz,
+  const float* g_G,
+  const gpufftComplex* g_mesh_fft,
+  gpufftComplex* g_mesh_fft_x,
+  gpufftComplex* g_mesh_fft_y,
+  gpufftComplex* g_mesh_fft_z)
+{
+  const size_t offset = size_t(blockIdx.y) * K0K1K2;
+  g_kx += offset;
+  g_ky += offset;
+  g_kz += offset;
+  g_G += offset;
+  g_mesh_fft += offset;
+  g_mesh_fft_x += offset;
+  g_mesh_fft_y += offset;
+  g_mesh_fft_z += offset;
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < K0K1K2) {
+    const float kx = g_kx[n];
+    const float ky = g_ky[n];
+    const float kz = g_kz[n];
+    const float G = g_G[n];
+    const gpufftComplex mesh_fft = g_mesh_fft[n];
+    g_mesh_fft_x[n] = {mesh_fft.y * kx * G, -mesh_fft.x * kx * G};
+    g_mesh_fft_y[n] = {mesh_fft.y * ky * G, -mesh_fft.x * ky * G};
+    g_mesh_fft_z[n] = {mesh_fft.y * kz * G, -mesh_fft.x * kz * G};
+  }
+}
+
+void __global__ find_mesh_G_het(
+  const int K0K1K2,
+  const float* g_G,
+  const gpufftComplex* g_mesh,
+  gpufftComplex* g_mesh_G)
+{
+  const size_t offset = size_t(blockIdx.y) * K0K1K2;
+  g_G += offset;
+  g_mesh += offset;
+  g_mesh_G += offset;
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < K0K1K2) {
+    const float G = g_G[n];
+    const gpufftComplex mesh = g_mesh[n];
+    g_mesh_G[n] = {mesh.x * G, mesh.y * G};
+  }
+}
+
+void __global__ find_mesh_virial_het(
+  const int K0K1K2,
+  const PPPM::Para* g_paras,
+  const float* g_kx,
+  const float* g_ky,
+  const float* g_kz,
+  const float* g_G,
+  const gpufftComplex* g_S,
+  gpufftComplex* g_mesh_virial_xx,
+  gpufftComplex* g_mesh_virial_yy,
+  gpufftComplex* g_mesh_virial_zz,
+  gpufftComplex* g_mesh_virial_xy,
+  gpufftComplex* g_mesh_virial_yz,
+  gpufftComplex* g_mesh_virial_zx)
+{
+  const size_t offset = size_t(blockIdx.y) * K0K1K2;
+  g_kx += offset;
+  g_ky += offset;
+  g_kz += offset;
+  g_G += offset;
+  g_S += offset;
+  g_mesh_virial_xx += offset;
+  g_mesh_virial_yy += offset;
+  g_mesh_virial_zz += offset;
+  g_mesh_virial_xy += offset;
+  g_mesh_virial_yz += offset;
+  g_mesh_virial_zx += offset;
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < K0K1K2) {
+    const PPPM::Para para = g_paras[blockIdx.y];
+    const float kx = g_kx[n];
+    const float ky = g_ky[n];
+    const float kz = g_kz[n];
+    const float ksq = kx * kx + ky * ky + kz * kz;
+    if (ksq != 0.0f) {
+      const float alpha_k_factor = 2.0f * para.alpha_factor + 2.0f / ksq;
+      const float G = g_G[n];
+      const gpufftComplex S = g_S[n];
+      const float GSx = G * S.x;
+      const float GSy = G * S.y;
+      float B = 1.0f - alpha_k_factor * kx * kx;
+      g_mesh_virial_xx[n] = {B * GSx, B * GSy};
+      B = 1.0f - alpha_k_factor * ky * ky;
+      g_mesh_virial_yy[n] = {B * GSx, B * GSy};
+      B = 1.0f - alpha_k_factor * kz * kz;
+      g_mesh_virial_zz[n] = {B * GSx, B * GSy};
+      B = -alpha_k_factor * kx * ky;
+      g_mesh_virial_xy[n] = {B * GSx, B * GSy};
+      B = -alpha_k_factor * ky * kz;
+      g_mesh_virial_yz[n] = {B * GSx, B * GSy};
+      B = -alpha_k_factor * kz * kx;
+      g_mesh_virial_zx[n] = {B * GSx, B * GSy};
+    } else {
+      g_mesh_virial_xx[n] = {0.0f, 0.0f};
+      g_mesh_virial_yy[n] = {0.0f, 0.0f};
+      g_mesh_virial_zz[n] = {0.0f, 0.0f};
+      g_mesh_virial_xy[n] = {0.0f, 0.0f};
+      g_mesh_virial_yz[n] = {0.0f, 0.0f};
+      g_mesh_virial_zx[n] = {0.0f, 0.0f};
+    }
+  }
+}
+
+__global__ void find_force_from_field_het(
+  const PPPM::Para* g_paras,
+  const Box* g_boxes,
+  const int* g_atom_starts,
+  const int* g_atom_counts,
+  const float* g_charge,
+  const double* g_x,
+  const double* g_y,
+  const double* g_z,
+  const gpufftComplex* g_mesh_G,
+  const gpufftComplex* g_mesh_fft_x_ifft,
+  const gpufftComplex* g_mesh_fft_y_ifft,
+  const gpufftComplex* g_mesh_fft_z_ifft,
+  float* g_D_real,
+  double* g_fx,
+  double* g_fy,
+  double* g_fz)
+{
+  const int local_n = blockIdx.x * blockDim.x + threadIdx.x;
+  const int count = g_atom_counts[blockIdx.y];
+  if (local_n < count) {
+    const PPPM::Para para = g_paras[blockIdx.y];
+    const Box& box = g_boxes[blockIdx.y];
+    const int n = g_atom_starts[blockIdx.y] + local_n;
+    const size_t offset = size_t(blockIdx.y) * para.K0K1K2;
+    g_mesh_G += offset;
+    g_mesh_fft_x_ifft += offset;
+    g_mesh_fft_y_ifft += offset;
+    g_mesh_fft_z_ifft += offset;
+
+    const double x = g_x[n];
+    const double y = g_y[n];
+    const double z = g_z[n];
+    const float q = K_C_SP * g_charge[n] * 2.0f;
+    const float sx = (box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z) * para.K[0];
+    const float sy = (box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z) * para.K[1];
+    const float sz = (box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z) * para.K[2];
+    const int ix = int(sx + 0.5f);
+    const int iy = int(sy + 0.5f);
+    const int iz = int(sz + 0.5f);
+    const float dx = sx - ix;
+    const float dy = sy - iy;
+    const float dz = sz - iz;
+    float Wx[5] = {0.0f};
+    float Wy[5] = {0.0f};
+    float Wz[5] = {0.0f};
+    for (int d = 0; d < 5; ++d) {
+      Wx[d] = (((W_coeff[d][4] * dx + W_coeff[d][3]) * dx + W_coeff[d][2]) * dx + W_coeff[d][1]) * dx + W_coeff[d][0];
+      Wy[d] = (((W_coeff[d][4] * dy + W_coeff[d][3]) * dy + W_coeff[d][2]) * dy + W_coeff[d][1]) * dy + W_coeff[d][0];
+      Wz[d] = (((W_coeff[d][4] * dz + W_coeff[d][3]) * dz + W_coeff[d][2]) * dz + W_coeff[d][1]) * dz + W_coeff[d][0];
+    }
+    float D_real = 0.0f;
+    float E[3] = {0.0f, 0.0f, 0.0f};
+    for (int n0 = -2; n0 <= 2; ++n0) {
+      const int neighbor0 = get_index_within_mesh(para.K[0], ix + n0);
+      for (int n1 = -2; n1 <= 2; ++n1) {
+        const int neighbor1 = get_index_within_mesh(para.K[1], iy + n1);
+        for (int n2 = -2; n2 <= 2; ++n2) {
+          const int neighbor2 = get_index_within_mesh(para.K[2], iz + n2);
+          const int neighbor012 = neighbor0 + para.K[0] * (neighbor1 + para.K[1] * neighbor2);
+          const float W = Wx[n0 + 2] * Wy[n1 + 2] * Wz[n2 + 2];
+          D_real += W * g_mesh_G[neighbor012].x;
+          E[0] += W * g_mesh_fft_x_ifft[neighbor012].x;
+          E[1] += W * g_mesh_fft_y_ifft[neighbor012].x;
+          E[2] += W * g_mesh_fft_z_ifft[neighbor012].x;
+        }
+      }
+    }
+    g_D_real[n] = 2.0f * K_C_SP * D_real;
+    g_fx[n] += q * E[0];
+    g_fy[n] += q * E[1];
+    g_fz[n] += q * E[2];
+  }
+}
+
+__global__ void find_force_virial_potential_from_field_het(
+  const int N,
+  const PPPM::Para* g_paras,
+  const Box* g_boxes,
+  const int* g_atom_starts,
+  const int* g_atom_counts,
+  const float* g_charge,
+  const double* g_x,
+  const double* g_y,
+  const double* g_z,
+  const gpufftComplex* g_mesh_G,
+  const gpufftComplex* g_mesh_fft_x_ifft,
+  const gpufftComplex* g_mesh_fft_y_ifft,
+  const gpufftComplex* g_mesh_fft_z_ifft,
+  const gpufftComplex* g_mesh_virial_xx,
+  const gpufftComplex* g_mesh_virial_yy,
+  const gpufftComplex* g_mesh_virial_zz,
+  const gpufftComplex* g_mesh_virial_xy,
+  const gpufftComplex* g_mesh_virial_yz,
+  const gpufftComplex* g_mesh_virial_zx,
+  float* g_D_real,
+  double* g_fx,
+  double* g_fy,
+  double* g_fz,
+  double* g_virial,
+  double* g_pe)
+{
+  const int local_n = blockIdx.x * blockDim.x + threadIdx.x;
+  const int count = g_atom_counts[blockIdx.y];
+  if (local_n < count) {
+    const PPPM::Para para = g_paras[blockIdx.y];
+    const Box& box = g_boxes[blockIdx.y];
+    const int n = g_atom_starts[blockIdx.y] + local_n;
+    const size_t offset = size_t(blockIdx.y) * para.K0K1K2;
+    g_mesh_G += offset;
+    g_mesh_fft_x_ifft += offset;
+    g_mesh_fft_y_ifft += offset;
+    g_mesh_fft_z_ifft += offset;
+    g_mesh_virial_xx += offset;
+    g_mesh_virial_yy += offset;
+    g_mesh_virial_zz += offset;
+    g_mesh_virial_xy += offset;
+    g_mesh_virial_yz += offset;
+    g_mesh_virial_zx += offset;
+
+    const double x = g_x[n];
+    const double y = g_y[n];
+    const double z = g_z[n];
+    const float q = K_C_SP * g_charge[n];
+    const float sx = (box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z) * para.K[0];
+    const float sy = (box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z) * para.K[1];
+    const float sz = (box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z) * para.K[2];
+    const int ix = int(sx + 0.5f);
+    const int iy = int(sy + 0.5f);
+    const int iz = int(sz + 0.5f);
+    const float dx = sx - ix;
+    const float dy = sy - iy;
+    const float dz = sz - iz;
+    float Wx[5] = {0.0f};
+    float Wy[5] = {0.0f};
+    float Wz[5] = {0.0f};
+    for (int d = 0; d < 5; ++d) {
+      Wx[d] = (((W_coeff[d][4] * dx + W_coeff[d][3]) * dx + W_coeff[d][2]) * dx + W_coeff[d][1]) * dx + W_coeff[d][0];
+      Wy[d] = (((W_coeff[d][4] * dy + W_coeff[d][3]) * dy + W_coeff[d][2]) * dy + W_coeff[d][1]) * dy + W_coeff[d][0];
+      Wz[d] = (((W_coeff[d][4] * dz + W_coeff[d][3]) * dz + W_coeff[d][2]) * dz + W_coeff[d][1]) * dz + W_coeff[d][0];
+    }
+    float D_real = 0.0f;
+    float E[3] = {0.0f, 0.0f, 0.0f};
+    float V[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int n0 = -2; n0 <= 2; ++n0) {
+      const int neighbor0 = get_index_within_mesh(para.K[0], ix + n0);
+      for (int n1 = -2; n1 <= 2; ++n1) {
+        const int neighbor1 = get_index_within_mesh(para.K[1], iy + n1);
+        for (int n2 = -2; n2 <= 2; ++n2) {
+          const int neighbor2 = get_index_within_mesh(para.K[2], iz + n2);
+          const int neighbor012 = neighbor0 + para.K[0] * (neighbor1 + para.K[1] * neighbor2);
+          const float W = Wx[n0 + 2] * Wy[n1 + 2] * Wz[n2 + 2];
+          D_real += W * g_mesh_G[neighbor012].x;
+          E[0] += W * g_mesh_fft_x_ifft[neighbor012].x;
+          E[1] += W * g_mesh_fft_y_ifft[neighbor012].x;
+          E[2] += W * g_mesh_fft_z_ifft[neighbor012].x;
+          V[0] += W * g_mesh_virial_xx[neighbor012].x;
+          V[1] += W * g_mesh_virial_yy[neighbor012].x;
+          V[2] += W * g_mesh_virial_zz[neighbor012].x;
+          V[3] += W * g_mesh_virial_xy[neighbor012].x;
+          V[4] += W * g_mesh_virial_yz[neighbor012].x;
+          V[5] += W * g_mesh_virial_zx[neighbor012].x;
+        }
+      }
+    }
+    g_D_real[n] = 2.0f * K_C_SP * D_real;
+    g_fx[n] += 2.0f * q * E[0];
+    g_fy[n] += 2.0f * q * E[1];
+    g_fz[n] += 2.0f * q * E[2];
+    g_virial[n + 0 * N] += q * V[0];
+    g_virial[n + 1 * N] += q * V[1];
+    g_virial[n + 2 * N] += q * V[2];
+    g_virial[n + 3 * N] += q * V[3];
+    g_virial[n + 6 * N] += q * V[3];
+    g_virial[n + 5 * N] += q * V[4];
+    g_virial[n + 8 * N] += q * V[4];
+    g_virial[n + 4 * N] += q * V[5];
+    g_virial[n + 7 * N] += q * V[5];
+    g_pe[n] += q * D_real;
+  }
+}
+
+void __global__ find_potential_and_virial_het(
+  const int N,
+  const PPPM::Para* g_paras,
+  const int* g_atom_starts,
+  const int* g_atom_counts,
+  const gpufftComplex* g_S,
+  const float* g_kx,
+  const float* g_ky,
+  const float* g_kz,
+  const float* g_G,
+  double* g_virial,
+  double* g_pe)
+{
+  const PPPM::Para para = g_paras[blockIdx.y];
+  const int atom_start = g_atom_starts[blockIdx.y];
+  const int lane_size = g_atom_counts[blockIdx.y];
+  const size_t offset = size_t(blockIdx.y) * para.K0K1K2;
+  g_S += offset;
+  g_kx += offset;
+  g_ky += offset;
+  g_kz += offset;
+  g_G += offset;
+  const int tid = threadIdx.x;
+  int number_of_batches = (para.K0K1K2 - 1) / 1024 + 1;
+  __shared__ float s_data[1024];
+  float data = 0.0f;
+
+  for (int batch = 0; batch < number_of_batches; ++batch) {
+    const int n = tid + batch * 1024;
+    if (n < para.K0K1K2) {
+      const gpufftComplex S = g_S[n];
+      const float GSS = g_G[n] * (S.x * S.x + S.y * S.y);
+      const float kx = g_kx[n];
+      const float ky = g_ky[n];
+      const float kz = g_kz[n];
+      const float ksq = kx * kx + ky * ky + kz * kz;
+      if (ksq != 0.0f) {
+        const float alpha_k_factor = 2.0f * para.alpha_factor + 2.0f / ksq;
+        switch (blockIdx.x) {
+          case 0:
+            data += GSS * (1.0f - alpha_k_factor * kx * kx);
+            break;
+          case 1:
+            data += GSS * (1.0f - alpha_k_factor * ky * ky);
+            break;
+          case 2:
+            data += GSS * (1.0f - alpha_k_factor * kz * kz);
+            break;
+          case 3:
+            data -= GSS * (alpha_k_factor * kx * ky);
+            break;
+          case 4:
+            data -= GSS * (alpha_k_factor * ky * kz);
+            break;
+          case 5:
+            data -= GSS * (alpha_k_factor * kz * kx);
+            break;
+          case 6:
+            data += GSS;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+  }
+  s_data[tid] = data;
+  __syncthreads();
+
+  for (int s_offset = blockDim.x >> 1; s_offset > 0; s_offset >>= 1) {
+    if (tid < s_offset) {
+      s_data[tid] += s_data[tid + s_offset];
+    }
+    __syncthreads();
+  }
+
+  number_of_batches = (lane_size - 1) / 1024 + 1;
+  for (int batch = 0; batch < number_of_batches; ++batch) {
+    const int n = atom_start + tid + batch * 1024;
+    if (n < atom_start + lane_size) {
+      switch (blockIdx.x) {
+        case 0:
+          g_virial[n + 0 * N] += s_data[0] * para.potential_factor;
+          break;
+        case 1:
+          g_virial[n + 1 * N] += s_data[0] * para.potential_factor;
+          break;
+        case 2:
+          g_virial[n + 2 * N] += s_data[0] * para.potential_factor;
+          break;
+        case 3:
+          g_virial[n + 3 * N] += s_data[0] * para.potential_factor;
+          g_virial[n + 6 * N] += s_data[0] * para.potential_factor;
+          break;
+        case 4:
+          g_virial[n + 5 * N] += s_data[0] * para.potential_factor;
+          g_virial[n + 8 * N] += s_data[0] * para.potential_factor;
+          break;
+        case 5:
+          g_virial[n + 4 * N] += s_data[0] * para.potential_factor;
+          g_virial[n + 7 * N] += s_data[0] * para.potential_factor;
+          break;
+        case 6:
+          g_pe[n] += s_data[0] * para.potential_factor;
+          break;
+        default:
+          break;
       }
     }
   }
@@ -607,8 +1138,39 @@ PPPM::~PPPM()
   destroy_plans();
 }
 
+void PPPM::destroy_heterogeneous_groups()
+{
+  for (auto& g_ptr : het_groups_) {
+    HeterogeneousGroup& g = *g_ptr;
+    if (g.plan_initialized) {
+      gpufftDestroy(g.plan);
+      gpufftDestroy(g.plan_fields);
+      g.plan_initialized = false;
+    }
+    if (g.plan_virial_initialized) {
+      gpufftDestroy(g.plan_virial);
+      g.plan_virial_initialized = false;
+    }
+    if (g.event_initialized) {
+      CHECK(gpuEventDestroy(g.done_event));
+      g.event_initialized = false;
+    }
+    if (g.stream_initialized) {
+      CHECK(gpuStreamDestroy(g.stream));
+      g.stream_initialized = false;
+    }
+  }
+  het_groups_.clear();
+  if (het_start_event_initialized_) {
+    CHECK(gpuEventDestroy(het_start_event_));
+    het_start_event_initialized_ = false;
+  }
+  het_initialized_ = false;
+}
+
 void PPPM::destroy_plans()
 {
+  destroy_heterogeneous_groups();
   if (plan_initialized) {
     gpufftDestroy(plan);
     gpufftDestroy(plan_fields);
@@ -620,7 +1182,7 @@ void PPPM::destroy_plans()
   }
 }
 
-void PPPM::allocate_memory()
+void PPPM::allocate_memory(const bool batch_mode)
 {
   destroy_plans();
   kx.resize(para.K0K1K2);
@@ -643,7 +1205,7 @@ void PPPM::allocate_memory()
   }
   plan_initialized = true;
 
-  if (need_peratom_virial || batch_count > 1) {
+  if (need_peratom_virial || batch_mode) {
     mesh_virial.resize(6 * batch_mesh);
     if (gpufftPlanMany(&plan_virial, 3, n, NULL, 1, para.K0K1K2, NULL, 1, para.K0K1K2, GPUFFT_C2C, 6 * batch_count) != GPUFFT_SUCCESS) {
       std::cout << "GPUFFT error: plan_virial creation failed" << std::endl;
@@ -681,11 +1243,12 @@ void PPPM::find_para(const int N, const Box& box)
   if (number_of_points > max_mesh_points) {
     PRINT_INPUT_ERROR("PPPM mesh is too large; increase spacing or reduce the box size.");
   }
-  if (number_of_points != para.K0K1K2 || box.batch_count != batch_count || !plan_initialized) {
+  if (number_of_points != para.K0K1K2 || box.batch_count != batch_count || !plan_initialized ||
+      (box.batch_mode && !plan_virial_initialized)) {
     batch_count = box.batch_count;
     para.K0K1 = para.K[0] * para.K[1];
     para.K0K1K2 = static_cast<int>(number_of_points);
-    allocate_memory();
+    allocate_memory(box.batch_mode);
   }
   para.potential_factor = K_C_SP / N;
   for (int d = 0; d < 3; ++d) {
@@ -745,6 +1308,317 @@ void PPPM::print_mesh(const int N1, const int N2, const Box& box, const GPU_Vect
   printf("PPPM force error estimate: %.3e eV/A.\n", std::sqrt(squared_error / 3.0));
 }
 
+void PPPM::setup_heterogeneous(
+  const int N1,
+  const int N2,
+  const Box& box,
+  const GPU_Vector<float>& charge)
+{
+  destroy_heterogeneous_groups();
+  (void)charge;
+  const float two_pi = 6.2831853f;
+  const int total_atoms = N2 - N1;
+
+  std::vector<Para> lane_paras(box.batch_count);
+  std::vector<Box> lane_boxes(box.batch_count);
+  std::vector<int> lane_starts(box.batch_count);
+  std::vector<int> lane_counts(box.batch_count);
+  std::map<std::array<int, 3>, std::vector<int>> mesh_groups;
+
+  for (int b = 0; b < box.batch_count; ++b) {
+    const Box& lane_box = box.batch_boxes_host[b];
+    const int lane_begin = N1 + get_lane_begin_host(box, b, total_atoms);
+    const int lane_count = get_lane_size_host(box, b, total_atoms);
+
+    Para lane_para = {};
+    lane_para.alpha = para.alpha;
+    lane_para.alpha_factor = para.alpha_factor;
+    const double volume = lane_box.get_volume();
+    lane_para.two_pi_over_V = two_pi / volume;
+    for (int d = 0; d < 3; ++d) {
+      const double required = volume / lane_box.get_area(d) / mesh_spacing;
+      lane_para.K[d] = get_best_K(required);
+      lane_para.K_half[d] = lane_para.K[d] / 2;
+      lane_para.two_pi_over_K[d] = two_pi / lane_para.K[d];
+    }
+    const double number_of_points =
+      double(lane_para.K[0]) * lane_para.K[1] * lane_para.K[2];
+    if (number_of_points > max_mesh_points) {
+      PRINT_INPUT_ERROR("PPPM mesh is too large; increase spacing or reduce the box size.");
+    }
+    lane_para.K0K1 = lane_para.K[0] * lane_para.K[1];
+    lane_para.K0K1K2 = static_cast<int>(number_of_points);
+    lane_para.potential_factor = K_C_SP / lane_count;
+    for (int d = 0; d < 3; ++d) {
+      lane_para.b[0][d] = two_pi * (float)lane_box.cpu_h[9 + d];
+      lane_para.b[1][d] = two_pi * (float)lane_box.cpu_h[12 + d];
+      lane_para.b[2][d] = two_pi * (float)lane_box.cpu_h[15 + d];
+    }
+
+    lane_paras[b] = lane_para;
+    lane_boxes[b] = lane_box;
+    lane_starts[b] = lane_begin;
+    lane_counts[b] = lane_count;
+    const std::array<int, 3> key = {{lane_para.K[0], lane_para.K[1], lane_para.K[2]}};
+    mesh_groups[key].push_back(b);
+  }
+
+  CHECK(gpuEventCreateWithFlags(&het_start_event_, gpuEventDisableTiming));
+  het_start_event_initialized_ = true;
+
+  for (const auto& entry : mesh_groups) {
+    const std::array<int, 3>& key = entry.first;
+    const std::vector<int>& lanes = entry.second;
+    std::unique_ptr<HeterogeneousGroup> g(new HeterogeneousGroup());
+    g->K[0] = key[0];
+    g->K[1] = key[1];
+    g->K[2] = key[2];
+    g->K0K1 = key[0] * key[1];
+    g->K0K1K2 = g->K0K1 * key[2];
+    g->count = static_cast<int>(lanes.size());
+
+    std::vector<Para> group_paras(g->count);
+    std::vector<Box> group_boxes(g->count);
+    std::vector<int> group_starts(g->count);
+    std::vector<int> group_counts(g->count);
+    int max_atoms = 1;
+    for (int i = 0; i < g->count; ++i) {
+      const int b = lanes[i];
+      group_paras[i] = lane_paras[b];
+      group_boxes[i] = lane_boxes[b];
+      group_starts[i] = lane_starts[b];
+      group_counts[i] = lane_counts[b];
+      max_atoms = std::max(max_atoms, lane_counts[b]);
+    }
+    g->max_atoms_in_lane = max_atoms;
+    g->paras.resize(g->count);
+    g->paras.copy_from_host(group_paras.data());
+    g->boxes.resize(g->count);
+    g->boxes.copy_from_host(group_boxes.data());
+    g->atom_starts.resize(g->count);
+    g->atom_starts.copy_from_host(group_starts.data());
+    g->atom_counts.resize(g->count);
+    g->atom_counts.copy_from_host(group_counts.data());
+
+    const size_t batch_mesh = size_t(g->K0K1K2) * g->count;
+    g->kx.resize(batch_mesh);
+    g->ky.resize(batch_mesh);
+    g->kz.resize(batch_mesh);
+    g->G.resize(batch_mesh);
+    g->mesh.resize(batch_mesh);
+    g->mesh_fields.resize(4 * batch_mesh);
+    g->mesh_virial.resize(6 * batch_mesh);
+
+    CHECK(gpuStreamCreateWithFlags(&g->stream, gpuStreamNonBlocking));
+    g->stream_initialized = true;
+    CHECK(gpuEventCreateWithFlags(&g->done_event, gpuEventDisableTiming));
+    g->event_initialized = true;
+
+    int n[3] = {g->K[2], g->K[1], g->K[0]};
+    if (gpufftPlanMany(&g->plan, 3, n, NULL, 1, g->K0K1K2, NULL, 1, g->K0K1K2, GPUFFT_C2C, g->count) != GPUFFT_SUCCESS) {
+      std::cout << "GPUFFT error: heterogeneous plan creation failed" << std::endl;
+      exit(1);
+    }
+    if (gpufftPlanMany(&g->plan_fields, 3, n, NULL, 1, g->K0K1K2, NULL, 1, g->K0K1K2, GPUFFT_C2C, 4 * g->count) != GPUFFT_SUCCESS) {
+      gpufftDestroy(g->plan);
+      std::cout << "GPUFFT error: heterogeneous field plan creation failed" << std::endl;
+      exit(1);
+    }
+    g->plan_initialized = true;
+    if (gpufftPlanMany(&g->plan_virial, 3, n, NULL, 1, g->K0K1K2, NULL, 1, g->K0K1K2, GPUFFT_C2C, 6 * g->count) != GPUFFT_SUCCESS) {
+      std::cout << "GPUFFT error: heterogeneous plan_virial creation failed" << std::endl;
+      exit(1);
+    }
+    g->plan_virial_initialized = true;
+
+    if (gpufftSetStream(g->plan, g->stream) != GPUFFT_SUCCESS ||
+        gpufftSetStream(g->plan_fields, g->stream) != GPUFFT_SUCCESS ||
+        gpufftSetStream(g->plan_virial, g->stream) != GPUFFT_SUCCESS) {
+      std::cout << "GPUFFT error: gpufftSetStream failed" << std::endl;
+      exit(1);
+    }
+
+    find_k_and_G_opt_het<<<dim3((g->K0K1K2 - 1) / 64 + 1, g->count), 64>>>(
+      g->K0K1K2, g->paras.data(), g->kx.data(), g->ky.data(), g->kz.data(), g->G.data());
+    GPU_CHECK_KERNEL
+
+    printf(
+      "PPPM heterogeneous batch group (%d trajectories): mesh %d x %d x %d (target spacing %.17g A).\n",
+      g->count,
+      g->K[0],
+      g->K[1],
+      g->K[2],
+      mesh_spacing);
+
+    het_groups_.push_back(std::move(g));
+  }
+
+  het_initialized_ = true;
+}
+
+void PPPM::find_force_heterogeneous(
+  const int N,
+  const int N1,
+  const int N2,
+  const Box& box,
+  const GPU_Vector<float>& charge,
+  const GPU_Vector<double>& position_per_atom,
+  GPU_Vector<float>& D_real,
+  GPU_Vector<double>& force_per_atom,
+  GPU_Vector<double>& virial_per_atom,
+  GPU_Vector<double>& potential_per_atom)
+{
+  if (!het_initialized_) {
+    setup_heterogeneous(N1, N2, box, charge);
+  }
+  const bool full_virial = box.batch_mode ? box.batch_sample_virial : need_peratom_virial;
+
+  CHECK(gpuEventRecord(het_start_event_, 0));
+
+  for (auto& g_ptr : het_groups_) {
+    HeterogeneousGroup& g = *g_ptr;
+    const size_t batch_mesh = size_t(g.K0K1K2) * g.count;
+    CHECK(gpuStreamWaitEvent(g.stream, het_start_event_, 0));
+
+    set_mesh_to_zero_het<<<dim3((g.K0K1K2 - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+      g.K0K1K2, g.mesh.data());
+    GPU_CHECK_KERNEL
+
+    find_mesh_het<<<dim3((g.max_atoms_in_lane - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+      g.paras.data(),
+      g.boxes.data(),
+      g.atom_starts.data(),
+      g.atom_counts.data(),
+      charge.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      g.mesh.data());
+    GPU_CHECK_KERNEL
+
+    if (gpufftExecC2C(g.plan, g.mesh.data(), g.mesh.data(), GPUFFT_FORWARD) != GPUFFT_SUCCESS) {
+      std::cout << "GPUFFT error: ExecC2C Forward failed" << std::endl;
+      exit(1);
+    }
+
+    ik_times_mesh_times_G_het<<<dim3((g.K0K1K2 - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+      g.K0K1K2,
+      g.kx.data(),
+      g.ky.data(),
+      g.kz.data(),
+      g.G.data(),
+      g.mesh.data(),
+      g.mesh_fields.data() + 1 * batch_mesh,
+      g.mesh_fields.data() + 2 * batch_mesh,
+      g.mesh_fields.data() + 3 * batch_mesh);
+    GPU_CHECK_KERNEL
+
+    find_mesh_G_het<<<dim3((g.K0K1K2 - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+      g.K0K1K2,
+      g.G.data(),
+      g.mesh.data(),
+      g.mesh_fields.data() + 0 * batch_mesh);
+    GPU_CHECK_KERNEL
+
+    if (full_virial) {
+      find_mesh_virial_het<<<dim3((g.K0K1K2 - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+        g.K0K1K2,
+        g.paras.data(),
+        g.kx.data(),
+        g.ky.data(),
+        g.kz.data(),
+        g.G.data(),
+        g.mesh.data(),
+        g.mesh_virial.data() + batch_mesh * 0,
+        g.mesh_virial.data() + batch_mesh * 1,
+        g.mesh_virial.data() + batch_mesh * 2,
+        g.mesh_virial.data() + batch_mesh * 3,
+        g.mesh_virial.data() + batch_mesh * 4,
+        g.mesh_virial.data() + batch_mesh * 5);
+      GPU_CHECK_KERNEL
+    }
+
+    if (gpufftExecC2C(g.plan_fields, g.mesh_fields.data(), g.mesh_fields.data(), GPUFFT_INVERSE) != GPUFFT_SUCCESS) {
+      std::cout << "GPUFFT error: ExecC2C Inverse failed" << std::endl;
+      exit(1);
+    }
+
+    if (full_virial) {
+      if (gpufftExecC2C(g.plan_virial, g.mesh_virial.data(), g.mesh_virial.data(), GPUFFT_INVERSE) != GPUFFT_SUCCESS) {
+        std::cout << "GPUFFT error: ExecC2C Inverse failed" << std::endl;
+        exit(1);
+      }
+
+      find_force_virial_potential_from_field_het<<<dim3((g.max_atoms_in_lane - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+        N,
+        g.paras.data(),
+        g.boxes.data(),
+        g.atom_starts.data(),
+        g.atom_counts.data(),
+        charge.data(),
+        position_per_atom.data(),
+        position_per_atom.data() + N,
+        position_per_atom.data() + N * 2,
+        g.mesh_fields.data() + 0 * batch_mesh,
+        g.mesh_fields.data() + 1 * batch_mesh,
+        g.mesh_fields.data() + 2 * batch_mesh,
+        g.mesh_fields.data() + 3 * batch_mesh,
+        g.mesh_virial.data() + batch_mesh * 0,
+        g.mesh_virial.data() + batch_mesh * 1,
+        g.mesh_virial.data() + batch_mesh * 2,
+        g.mesh_virial.data() + batch_mesh * 3,
+        g.mesh_virial.data() + batch_mesh * 4,
+        g.mesh_virial.data() + batch_mesh * 5,
+        D_real.data(),
+        force_per_atom.data(),
+        force_per_atom.data() + N,
+        force_per_atom.data() + N * 2,
+        virial_per_atom.data(),
+        potential_per_atom.data());
+      GPU_CHECK_KERNEL
+    } else {
+      find_force_from_field_het<<<dim3((g.max_atoms_in_lane - 1) / 64 + 1, g.count), 64, 0, g.stream>>>(
+        g.paras.data(),
+        g.boxes.data(),
+        g.atom_starts.data(),
+        g.atom_counts.data(),
+        charge.data(),
+        position_per_atom.data(),
+        position_per_atom.data() + N,
+        position_per_atom.data() + N * 2,
+        g.mesh_fields.data() + 0 * batch_mesh,
+        g.mesh_fields.data() + 1 * batch_mesh,
+        g.mesh_fields.data() + 2 * batch_mesh,
+        g.mesh_fields.data() + 3 * batch_mesh,
+        D_real.data(),
+        force_per_atom.data(),
+        force_per_atom.data() + N,
+        force_per_atom.data() + N * 2);
+      GPU_CHECK_KERNEL
+
+      find_potential_and_virial_het<<<dim3(7, g.count), 1024, 0, g.stream>>>(
+        N,
+        g.paras.data(),
+        g.atom_starts.data(),
+        g.atom_counts.data(),
+        g.mesh.data(),
+        g.kx.data(),
+        g.ky.data(),
+        g.kz.data(),
+        g.G.data(),
+        virial_per_atom.data(),
+        potential_per_atom.data());
+      GPU_CHECK_KERNEL
+    }
+
+    CHECK(gpuEventRecord(g.done_event, g.stream));
+  }
+
+  for (auto& g_ptr : het_groups_) {
+    CHECK(gpuStreamWaitEvent(0, g_ptr->done_event, 0));
+  }
+}
+
 void PPPM::find_force(
   const int N,
   const int N1,
@@ -757,6 +1631,13 @@ void PPPM::find_force(
   GPU_Vector<double>& virial_per_atom,
   GPU_Vector<double>& potential_per_atom)
 {
+  if (box.batch_boxes_host != nullptr) {
+    find_force_heterogeneous(
+      N, N1, N2, box, charge, position_per_atom, D_real,
+      force_per_atom, virial_per_atom, potential_per_atom);
+    return;
+  }
+
   const bool first_mesh = !plan_initialized;
   find_para(N / box.batch_count, box);
   const size_t batch_mesh = size_t(para.K0K1K2) * batch_count;

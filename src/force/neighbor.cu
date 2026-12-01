@@ -51,13 +51,21 @@ static __global__ void find_cell_counts(
   const int nx,
   const int ny,
   const int nz,
-  const double rc_inv)
+  const double rc_inv,
+  const BatchCellInfo* lane_cell_info = nullptr)
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
   if (n1 < N) {
+    const int lane = get_batch_lane(box, n1, N);
+    const Box& atom_box = get_atom_box(box, n1, N);
+    const int lx = lane_cell_info ? lane_cell_info[lane].nx : nx;
+    const int ly = lane_cell_info ? lane_cell_info[lane].ny : ny;
+    const int lz = lane_cell_info ? lane_cell_info[lane].nz : nz;
+    const int cell_offset = lane_cell_info ? lane_cell_info[lane].cell_offset
+                                           : (box.batch_count > 1 ? lane * nx * ny * nz : 0);
     int cell_id;
-    find_cell_id(box, x[n1], y[n1], z[n1], rc_inv, nx, ny, nz, cell_id);
-    if (box.batch_count > 1) cell_id += (n1 / (N / box.batch_count)) * nx * ny * nz;
+    find_cell_id(atom_box, x[n1], y[n1], z[n1], rc_inv, lx, ly, lz, cell_id);
+    cell_id += cell_offset;
     atomicAdd(&cell_count[cell_id], 1);
   }
 }
@@ -74,13 +82,21 @@ static __global__ void find_cell_contents(
   const int nx,
   const int ny,
   const int nz,
-  const double rc_inv)
+  const double rc_inv,
+  const BatchCellInfo* lane_cell_info = nullptr)
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
   if (n1 < N) {
+    const int lane = get_batch_lane(box, n1, N);
+    const Box& atom_box = get_atom_box(box, n1, N);
+    const int lx = lane_cell_info ? lane_cell_info[lane].nx : nx;
+    const int ly = lane_cell_info ? lane_cell_info[lane].ny : ny;
+    const int lz = lane_cell_info ? lane_cell_info[lane].nz : nz;
+    const int cell_offset = lane_cell_info ? lane_cell_info[lane].cell_offset
+                                           : (box.batch_count > 1 ? lane * nx * ny * nz : 0);
     int cell_id;
-    find_cell_id(box, x[n1], y[n1], z[n1], rc_inv, nx, ny, nz, cell_id);
-    if (box.batch_count > 1) cell_id += (n1 / (N / box.batch_count)) * nx * ny * nz;
+    find_cell_id(atom_box, x[n1], y[n1], z[n1], rc_inv, lx, ly, lz, cell_id);
+    cell_id += cell_offset;
     const int ind = atomicAdd(&cell_count[cell_id], 1);
     cell_contents[cell_count_sum[cell_id] + ind] = n1;
   }
@@ -106,12 +122,20 @@ static __global__ void gpu_find_neighbor_ON1(
   const int ny,
   const int nz,
   const double rc_inv,
-  const float cutoff_square)
+  const float cutoff_square,
+  const BatchCellInfo* lane_cell_info = nullptr)
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
-  if (n1 < N2 && rebuild_lane && !rebuild_lane[n1 / (N / box.batch_count)]) return;
+  const int lane = (n1 < N2) ? get_batch_lane(box, n1, N) : 0;
+  if (n1 < N2 && rebuild_lane && !rebuild_lane[lane]) return;
   int count = 0;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
+    const int lx = lane_cell_info ? lane_cell_info[lane].nx : nx;
+    const int ly = lane_cell_info ? lane_cell_info[lane].ny : ny;
+    const int lz = lane_cell_info ? lane_cell_info[lane].nz : nz;
+    const int cell_offset = lane_cell_info ? lane_cell_info[lane].cell_offset
+                                           : (box.batch_count > 1 ? lane * nx * ny * nz : 0);
     const double x1 = x[n1];
     const double y1 = y[n1];
     const double z1 = z[n1];
@@ -119,33 +143,33 @@ static __global__ void gpu_find_neighbor_ON1(
     int cell_id_x;
     int cell_id_y;
     int cell_id_z;
-    find_cell_id(box, x1, y1, z1, rc_inv, nx, ny, nz, cell_id_x, cell_id_y, cell_id_z, cell_id);
-    if (box.batch_count > 1) cell_id += (n1 / (N / box.batch_count)) * nx * ny * nz;
+    find_cell_id(atom_box, x1, y1, z1, rc_inv, lx, ly, lz, cell_id_x, cell_id_y, cell_id_z, cell_id);
+    cell_id += cell_offset;
 
     int z_begin, z_end;
     int y_begin, y_end;
     int x_begin, x_end;
-    get_neighbor_cell_offset_range(box.pbc_z, nz, z_begin, z_end);
-    get_neighbor_cell_offset_range(box.pbc_y, ny, y_begin, y_end);
-    get_neighbor_cell_offset_range(box.pbc_x, nx, x_begin, x_end);
+    get_neighbor_cell_offset_range(atom_box.pbc_z, lz, z_begin, z_end);
+    get_neighbor_cell_offset_range(atom_box.pbc_y, ly, y_begin, y_end);
+    get_neighbor_cell_offset_range(atom_box.pbc_x, lx, x_begin, x_end);
 
     // get radial descriptors
     for (int k = z_begin; k < z_end; ++k) {
       for (int j = y_begin; j < y_end; ++j) {
         for (int i = x_begin; i < x_end; ++i) {
-          int neighbor_cell = cell_id + k * nx * ny + j * nx + i;
+          int neighbor_cell = cell_id + k * lx * ly + j * lx + i;
           if (cell_id_x + i < 0)
-            neighbor_cell += nx;
-          else if (cell_id_x + i >= nx)
-            neighbor_cell -= nx;
+            neighbor_cell += lx;
+          else if (cell_id_x + i >= lx)
+            neighbor_cell -= lx;
           if (cell_id_y + j < 0)
-            neighbor_cell += ny * nx;
-          else if (cell_id_y + j >= ny)
-            neighbor_cell -= ny * nx;
+            neighbor_cell += ly * lx;
+          else if (cell_id_y + j >= ly)
+            neighbor_cell -= ly * lx;
           if (cell_id_z + k < 0)
-            neighbor_cell += nz * ny * nx;
-          else if (cell_id_z + k >= nz)
-            neighbor_cell -= nz * ny * nx;
+            neighbor_cell += lz * ly * lx;
+          else if (cell_id_z + k >= lz)
+            neighbor_cell -= lz * ly * lx;
 
           const int num_atoms_neighbor_cell = cell_counts[neighbor_cell];
           const int num_atoms_previous_cells = cell_count_sum[neighbor_cell];
@@ -157,7 +181,7 @@ static __global__ void gpu_find_neighbor_ON1(
               float x12 = x[n2] - x1;
               float y12 = y[n2] - y1;
               float z12 = z[n2] - z1;
-              apply_mic(box, x12, y12, z12);
+              apply_mic(atom_box, x12, y12, z12);
               const float d2 = x12 * x12 + y12 * y12 + z12 * z12;
 
               if (d2 < cutoff_square) {
@@ -180,7 +204,8 @@ void find_cell_list(
   const GPU_Vector<double>& position_per_atom,
   GPU_Vector<int>& cell_count,
   GPU_Vector<int>& cell_count_sum,
-  GPU_Vector<int>& cell_contents)
+  GPU_Vector<int>& cell_contents,
+  GPU_Vector<BatchCellInfo>* lane_cell_info)
 {
   const int N = position_per_atom.size() / 3;
   const int block_size = 256;
@@ -189,12 +214,38 @@ void find_cell_list(
   const double* x = position_per_atom.data();
   const double* y = position_per_atom.data() + N;
   const double* z = position_per_atom.data() + N * 2;
-  int N_cells = box.batch_count;
-  for (int d = 0; d < 3; ++d) {
-    if (num_bins[d] <= 0 || N_cells > INT_MAX / num_bins[d]) {
-      PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+  int N_cells = 0;
+  const BatchCellInfo* lane_cell_info_ptr = nullptr;
+  if (box.batch_boxes_host != nullptr && lane_cell_info != nullptr) {
+    std::vector<BatchCellInfo> host_info(box.batch_count);
+    for (int b = 0; b < box.batch_count; ++b) {
+      Box lane_box = box.batch_boxes_host[b];
+      int nb[3] = {1, 1, 1};
+      lane_box.get_num_bins(rc, nb);
+      if (nb[0] <= 0 || nb[1] <= 0 || nb[2] <= 0 ||
+          nb[0] > INT_MAX / nb[1] || nb[0] * nb[1] > INT_MAX / nb[2]) {
+        PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+      }
+      const int lane_cells = nb[0] * nb[1] * nb[2];
+      if (N_cells > INT_MAX - lane_cells) {
+        PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+      }
+      host_info[b] = {nb[0], nb[1], nb[2], N_cells};
+      N_cells += lane_cells;
     }
-    N_cells *= num_bins[d];
+    if (lane_cell_info->size() != static_cast<size_t>(box.batch_count)) {
+      lane_cell_info->resize(box.batch_count);
+    }
+    lane_cell_info->copy_from_host(host_info.data());
+    lane_cell_info_ptr = lane_cell_info->data();
+  } else {
+    N_cells = box.batch_count;
+    for (int d = 0; d < 3; ++d) {
+      if (num_bins[d] <= 0 || N_cells > INT_MAX / num_bins[d]) {
+        PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+      }
+      N_cells *= num_bins[d];
+    }
   }
 
   // number of cells is allowed to be larger than the number of atoms
@@ -208,7 +259,7 @@ void find_cell_list(
   CHECK(gpuMemset(cell_contents.data(), 0, sizeof(int) * N));
 
   find_cell_counts<<<grid_size, block_size>>>(
-    box, N, cell_count.data(), x, y, z, num_bins[0], num_bins[1], num_bins[2], rc_inv);
+    box, N, cell_count.data(), x, y, z, num_bins[0], num_bins[1], num_bins[2], rc_inv, lane_cell_info_ptr);
   GPU_CHECK_KERNEL
 
   thrust::exclusive_scan(
@@ -228,7 +279,8 @@ void find_cell_list(
     num_bins[0],
     num_bins[1],
     num_bins[2],
-    rc_inv);
+    rc_inv,
+    lane_cell_info_ptr);
   GPU_CHECK_KERNEL
 }
 
@@ -324,7 +376,8 @@ void find_neighbor(
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
   GPU_Vector<int>& NL,
-  const int* rebuild_lane)
+  const int* rebuild_lane,
+  GPU_Vector<BatchCellInfo>* lane_cell_info)
 {
   const int N = NN.size();
   const int block_size = 256;
@@ -335,11 +388,16 @@ void find_neighbor(
   const double rc_cell_list = 0.5 * rc;
   const double rc_inv_cell_list = 2.0 / rc;
 
-  int num_bins[3];
-  box.get_num_bins(rc_cell_list, num_bins);
+  int num_bins[3] = {1, 1, 1};
+  if (box.batch_boxes_host == nullptr) {
+    box.get_num_bins(rc_cell_list, num_bins);
+  }
 
   find_cell_list(
-    rc_cell_list, num_bins, box, position_per_atom, cell_count, cell_count_sum, cell_contents);
+    rc_cell_list, num_bins, box, position_per_atom, cell_count, cell_count_sum, cell_contents, lane_cell_info);
+
+  const BatchCellInfo* lane_cell_info_ptr =
+    (box.batch_boxes_host != nullptr && lane_cell_info != nullptr) ? lane_cell_info->data() : nullptr;
 
   gpu_find_neighbor_ON1<<<grid_size, block_size>>>(
     box,
@@ -361,12 +419,13 @@ void find_neighbor(
     num_bins[1],
     num_bins[2],
     rc_inv_cell_list,
-    rc * rc);
+    rc * rc,
+    lane_cell_info_ptr);
   GPU_CHECK_KERNEL
 
   const int MN = NL.size() / NN.size();
   gpu_sort_neighbor_list<<<N, min(1024, MN), MN * sizeof(int)>>>(
-    N, NN.data(), NL.data(), rebuild_lane, N / box.batch_count);
+    N, NN.data(), NL.data(), rebuild_lane, N / box.batch_count, box.batch_atom_lane);
   GPU_CHECK_KERNEL
 }
 
@@ -691,13 +750,14 @@ __global__ void gpu_check_atom_distance(
   __shared__ int s_sum[128];
   s_sum[tid] = 0;
   if (n < N) {
+    const Box& atom_box = get_atom_box(box, n, N);
     float dx = x_new[n] - x_old[n];
     float dy = y_new[n] - y_old[n];
     float dz = z_new[n] - z_old[n];
-    apply_mic(box, dx, dy, dz);
+    apply_mic(atom_box, dx, dy, dz);
     if ((dx * dx + dy * dy + dz * dz) > d2) {
       s_sum[tid] = 1;
-      if (rebuild_lane) atomicExch(&rebuild_lane[n / (N / box.batch_count)], 1);
+      if (rebuild_lane) atomicExch(&rebuild_lane[get_batch_lane(box, n, N)], 1);
     }
   }
   __syncthreads();
@@ -718,10 +778,14 @@ __device__ int static_s2[1];
 
 __global__ void
 gpu_update_xyz0(int N, const double* x, const double* y, const double* z, double* x0, double* y0,
-                double* z0, const int* rebuild_lane, int lane_size)
+                double* z0, const int* rebuild_lane, int lane_size, const int* atom_lane = nullptr)
 {
   int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < N && (!rebuild_lane || rebuild_lane[n / lane_size])) {
+  if (n < N) {
+    if (rebuild_lane) {
+      const int lane = atom_lane ? atom_lane[n] : (n / lane_size);
+      if (!rebuild_lane[lane]) return;
+    }
     x0[n] = x[n];
     y0[n] = y[n];
     z0[n] = z[n];
@@ -745,6 +809,7 @@ __global__ void gpu_find_local_neighbor_from_global(
     return;
   }
 
+  const Box& atom_box = get_atom_box(box, n1, N);
   double x1 = g_x[n1];
   double y1 = g_y[n1];
   double z1 = g_z[n1];
@@ -756,7 +821,7 @@ __global__ void gpu_find_local_neighbor_from_global(
     float x12 = g_x[n2] - x1;
     float y12 = g_y[n2] - y1;
     float z12 = g_z[n2] - z1;
-    apply_mic(box, x12, y12, z12);
+    apply_mic(atom_box, x12, y12, z12);
     float d12_square = x12 * x12 + y12 * y12 + z12 * z12;
 
     if (d12_square >= rc_square) {
@@ -822,7 +887,8 @@ void Neighbor::find_neighbor_global(
       cell_contents,
       NN,
       NL,
-      flags);
+      flags,
+      &lane_cell_info);
 
     gpu_update_xyz0<<<(N - 1) / 128 + 1, 128>>>(
       N, 
@@ -831,7 +897,7 @@ void Neighbor::find_neighbor_global(
       z, 
       x0.data(), 
       y0.data(), 
-      z0.data(), flags, N / box.batch_count);
+      z0.data(), flags, N / box.batch_count, box.batch_atom_lane);
     GPU_CHECK_KERNEL
   }
 }

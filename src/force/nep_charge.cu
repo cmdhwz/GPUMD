@@ -499,6 +499,7 @@ static __global__ void find_neighbor_list_large_box(
     return;
   }
 
+  const Box& atom_box = get_atom_box(box, n1, N);
   double x1 = g_x[n1];
   double y1 = g_y[n1];
   double z1 = g_z[n1];
@@ -510,7 +511,7 @@ static __global__ void find_neighbor_list_large_box(
     float x12 = g_x[n2] - x1;
     float y12 = g_y[n2] - y1;
     float z12 = g_z[n2] - z1;
-    apply_mic(box, x12, y12, z12);
+    apply_mic(atom_box, x12, y12, z12);
     float d12_square = x12 * x12 + y12 * y12 + z12 * z12;
     float rc_radial = paramb.rc_radial;
     float rc_angular = paramb.rc_angular;
@@ -553,6 +554,7 @@ static __global__ void find_descriptor(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -565,7 +567,7 @@ static __global__ void find_descriptor(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
       float fc12;
       int t2 = g_type[n2];
@@ -594,7 +596,7 @@ static __global__ void find_descriptor(
         float x12 = g_x[n2] - x1;
         float y12 = g_y[n2] - y1;
         float z12 = g_z[n2] - z1;
-        apply_mic(box, x12, y12, z12);
+        apply_mic(atom_box, x12, y12, z12);
         float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
         float fc12;
         int t2 = g_type[n2];
@@ -656,16 +658,19 @@ static __global__ void find_descriptor(
   }
 }
 
-static __global__ void zero_total_charge(const int N, float* g_charge)
+static __global__ void zero_total_charge(
+  const int N, float* g_charge, const int* lane_offsets = nullptr)
 {
   int tid = threadIdx.x;
-  g_charge += blockIdx.x * N;
-  int number_of_batches = (N - 1) / 1024 + 1;
+  const int start = lane_offsets ? lane_offsets[blockIdx.x] : blockIdx.x * N;
+  const int count = lane_offsets ? (lane_offsets[blockIdx.x + 1] - start) : N;
+  g_charge += start;
+  int number_of_batches = (count - 1) / 1024 + 1;
   __shared__ float s_charge[1024];
   float charge = 0.0f;
   for (int batch = 0; batch < number_of_batches; ++batch) {
     int n = tid + batch * 1024;
-    if (n < N) {
+    if (n < count) {
       charge += g_charge[n];
     }
   }
@@ -681,8 +686,8 @@ static __global__ void zero_total_charge(const int N, float* g_charge)
 
   for (int batch = 0; batch < number_of_batches; ++batch) {
     int n = tid + batch * 1024;
-    if (n < N) {
-      g_charge[n] -= s_charge[0] / N;
+    if (n < count) {
+      g_charge[n] -= s_charge[0] / count;
     }
   }
 }
@@ -691,16 +696,19 @@ static __global__ void zero_total_charge(const int N, float* g_charge)
 // Chain rule correction: zero_total_charge shifted q by -mean(q),
 // so D_real must be shifted by -mean(D_real) for consistent forces.
 // Uses double accumulator for numerical precision.
-static __global__ void zero_mean_D_real(const int N, float* g_D_real)
+static __global__ void zero_mean_D_real(
+  const int N, float* g_D_real, const int* lane_offsets = nullptr)
 {
   int tid = threadIdx.x;
-  g_D_real += blockIdx.x * N;
-  int number_of_batches = (N - 1) / 1024 + 1;
+  const int start = lane_offsets ? lane_offsets[blockIdx.x] : blockIdx.x * N;
+  const int count = lane_offsets ? (lane_offsets[blockIdx.x + 1] - start) : N;
+  g_D_real += start;
+  int number_of_batches = (count - 1) / 1024 + 1;
   __shared__ double s_sum[1024];
   double sum = 0.0;
   for (int batch = 0; batch < number_of_batches; ++batch) {
     int n = tid + batch * 1024;
-    if (n < N) {
+    if (n < count) {
       sum += (double)g_D_real[n];
     }
   }
@@ -714,10 +722,10 @@ static __global__ void zero_mean_D_real(const int N, float* g_D_real)
     __syncthreads();
   }
 
-  float mean_D = (float)(s_sum[0] / N);
+  float mean_D = (float)(s_sum[0] / count);
   for (int batch = 0; batch < number_of_batches; ++batch) {
     int n = tid + batch * 1024;
-    if (n < N) {
+    if (n < count) {
       g_D_real[n] -= mean_D;
     }
   }
@@ -757,6 +765,7 @@ static __global__ void find_bec_radial(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -767,7 +776,7 @@ static __global__ void find_bec_radial(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float d12inv = 1.0f / d12;
@@ -857,6 +866,7 @@ static __global__ void find_bec_angular(
       }
     }
 
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -866,7 +876,7 @@ static __global__ void find_bec_angular(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float f12[3] = {0.0f};
@@ -974,6 +984,7 @@ static __global__ void find_force_radial(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     float s_fx = 0.0f;
     float s_fy = 0.0f;
@@ -996,7 +1007,7 @@ static __global__ void find_force_radial(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float d12inv = 1.0f / d12;
@@ -1099,6 +1110,7 @@ static __global__ void find_partial_force_angular(
       }
     }
 
+    const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
@@ -1109,7 +1121,7 @@ static __global__ void find_partial_force_angular(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float f12[3] = {0.0f};
@@ -1194,6 +1206,7 @@ static __global__ void find_force_ZBL(
     double x1 = g_x[n1];
     double y1 = g_y[n1];
     double z1 = g_z[n1];
+    const Box& atom_box = get_atom_box(box, n1, N);
     int type1 = g_type[n1];
     int zi = zbl.atomic_numbers[type1];
     float pow_zi = pow(float(zi), 0.23f);
@@ -1202,7 +1215,7 @@ static __global__ void find_force_ZBL(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float d12inv = 1.0f / d12;
@@ -1304,6 +1317,7 @@ static __global__ void find_force_charge_real_space(
     float s_szx = 0.0f;
     float s_szy = 0.0f;
     float s_szz = 0.0f;
+    const Box& atom_box = get_atom_box(box, n1, N);
     double x1 = g_x[n1];
     double y1 = g_y[n1];
     double z1 = g_z[n1];
@@ -1318,7 +1332,7 @@ static __global__ void find_force_charge_real_space(
       float x12 = g_x[n2] - x1;
       float y12 = g_y[n2] - y1;
       float z12 = g_z[n2] - z1;
-      apply_mic(box, x12, y12, z12);
+      apply_mic(atom_box, x12, y12, z12);
       float r12[3] = {x12, y12, z12};
       float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
       float d12inv = 1.0f / d12;
@@ -1397,7 +1411,6 @@ void NEP_Charge::compute_large_box(
     nep_data.NL_angular.data());
   GPU_CHECK_KERNEL
 
-  static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
     nep_data.NN_radial.copy_to_host(nep_data.cpu_NN_radial.data());
     nep_data.NN_angular.copy_to_host(nep_data.cpu_NN_angular.data());
@@ -1443,7 +1456,8 @@ void NEP_Charge::compute_large_box(
   GPU_CHECK_KERNEL
 
   // enforce charge neutrality
-  zero_total_charge<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.charge.data());
+  zero_total_charge<<<box.batch_count, 1024>>>(
+    N / box.batch_count, nep_data.charge.data(), box.batch_lane_offsets_device);
   GPU_CHECK_KERNEL
 
   if (need_bec) {
@@ -1516,8 +1530,7 @@ void NEP_Charge::compute_large_box(
       N,
       N1,
       N2,
-      box.cpu_h,
-      box.batch_count,
+      box,
       nep_data.charge,
       position_per_atom,
       nep_data.D_real,
@@ -1549,7 +1562,8 @@ void NEP_Charge::compute_large_box(
   }
 
   // Chain rule correction: D_real -= mean(D_real)
-  zero_mean_D_real<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.D_real.data());
+  zero_mean_D_real<<<box.batch_count, 1024>>>(
+    N / box.batch_count, nep_data.D_real.data(), box.batch_lane_offsets_device);
   GPU_CHECK_KERNEL
 
   find_force_radial<<<grid_size, BLOCK_SIZE>>>(
@@ -1667,10 +1681,10 @@ void NEP_Charge::compute_small_box(
     small_box_data.r12.data() + size_x12 * 2,
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
-    small_box_data.r12.data() + size_x12 * 5);
+    small_box_data.r12.data() + size_x12 * 5,
+    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr);
   GPU_CHECK_KERNEL
 
-  static int num_calls = 0;
   if (num_calls++ % 1000 == 0) {
     std::vector<int> cpu_NN_radial(type.size());
     std::vector<int> cpu_NN_angular(type.size());
@@ -1720,7 +1734,8 @@ void NEP_Charge::compute_small_box(
   GPU_CHECK_KERNEL
 
   // enforce charge neutrality
-  zero_total_charge<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.charge.data());
+  zero_total_charge<<<box.batch_count, 1024>>>(
+    N / box.batch_count, nep_data.charge.data(), box.batch_lane_offsets_device);
   GPU_CHECK_KERNEL
 
   if (need_bec) {
@@ -1791,8 +1806,7 @@ void NEP_Charge::compute_small_box(
       N,
       N1,
       N2,
-      box.cpu_h,
-      box.batch_count,
+      box,
       nep_data.charge,
       position_per_atom,
       nep_data.D_real,
@@ -1824,7 +1838,8 @@ void NEP_Charge::compute_small_box(
   }
 
   // Chain rule correction: D_real -= mean(D_real)
-  zero_mean_D_real<<<box.batch_count, 1024>>>(N / box.batch_count, nep_data.D_real.data());
+  zero_mean_D_real<<<box.batch_count, 1024>>>(
+    N / box.batch_count, nep_data.D_real.data(), box.batch_lane_offsets_device);
   GPU_CHECK_KERNEL
 
   find_force_radial_small_box<<<grid_size, BLOCK_SIZE>>>(
@@ -1953,6 +1968,21 @@ static bool get_expanded_box(const double rc, const Box& box, NEP_Charge::Expand
   return is_small_box;
 }
 
+static bool fill_expanded_box_always(
+  const double rc, const Box& box, NEP_Charge::ExpandedBox& ebox)
+{
+  const bool is_small_box = get_expanded_box(rc, box, ebox);
+  if (!is_small_box) {
+    ebox.num_cells[0] = 1;
+    ebox.num_cells[1] = 1;
+    ebox.num_cells[2] = 1;
+    for (int i = 0; i < 18; ++i) {
+      ebox.h[i] = box.float_h[i];
+    }
+  }
+  return is_small_box;
+}
+
 void NEP_Charge::compute(
   Box& box,
   const GPU_Vector<int>& type,
@@ -1961,13 +1991,35 @@ void NEP_Charge::compute(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  if (!box.pbc_x || !box.pbc_y || !box.pbc_z) {
-    PRINT_INPUT_ERROR("Cannot use non-periodic boundaries for qNEP models.");
+  bool is_small_box = false;
+  if (box.batch_boxes_host != nullptr) {
+    std::vector<ExpandedBox> host_eboxes(box.batch_count);
+    for (int b = 0; b < box.batch_count; ++b) {
+      const Box& lane_box = box.batch_boxes_host[b];
+      if (!lane_box.pbc_x || !lane_box.pbc_y || !lane_box.pbc_z) {
+        PRINT_INPUT_ERROR("Cannot use non-periodic boundaries for qNEP models.");
+      }
+      if (fill_expanded_box_always(paramb.rc_radial, lane_box, host_eboxes[b])) {
+        is_small_box = true;
+      }
+    }
+    if (is_small_box) {
+      if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count)) {
+        small_box_data.batch_eboxes.resize(box.batch_count);
+      }
+      small_box_data.batch_eboxes.copy_from_host(host_eboxes.data());
+      allocate_small_box_neighbors_het(small_box_data, type.size(), box, host_eboxes.data());
+    }
+  } else {
+    if (!box.pbc_x || !box.pbc_y || !box.pbc_z) {
+      PRINT_INPUT_ERROR("Cannot use non-periodic boundaries for qNEP models.");
+    }
+    is_small_box = get_expanded_box(paramb.rc_radial, box, ebox);
+    if (is_small_box) {
+      allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
+    }
   }
-
-  const bool is_small_box = get_expanded_box(paramb.rc_radial, box, ebox);
   if (is_small_box) {
-    allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
     compute_small_box(
       box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
   } else {

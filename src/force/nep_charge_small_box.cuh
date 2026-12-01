@@ -75,35 +75,43 @@ static __global__ void find_neighbor_list_small_box(
   float* g_z12_radial,
   float* g_x12_angular,
   float* g_y12_angular,
-  float* g_z12_angular)
+  float* g_z12_angular,
+  const NEP_Charge::ExpandedBox* batch_eboxes = nullptr)
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
-    float x1 = g_x[n1];
-    float y1 = g_y[n1];
-    float z1 = g_z[n1];
+    double x1 = g_x[n1];
+    double y1 = g_y[n1];
+    double z1 = g_z[n1];
     int count_radial = 0;
     int count_angular = 0;
-    const int lane_size = box.batch_count > 1 ? N / box.batch_count : N;
-    const int lane_begin = box.batch_count > 1 ? (n1 / lane_size) * lane_size : 0;
-    for (int n2 = max(N1, lane_begin); n2 < min(N2, lane_begin + lane_size); ++n2) {
-      for (int ia = 0; ia < ebox.num_cells[0]; ++ia) {
-        for (int ib = 0; ib < ebox.num_cells[1]; ++ib) {
-          for (int ic = 0; ic < ebox.num_cells[2]; ++ic) {
+    const int lane = get_batch_lane(box, n1, N);
+    const Box& atom_box = get_atom_box(box, n1, N);
+    const NEP_Charge::ExpandedBox& atom_ebox = batch_eboxes ? batch_eboxes[lane] : ebox;
+    const int lane_begin = get_lane_begin(box, lane, N);
+    const int lane_end = get_lane_end(box, lane, N);
+    for (int n2 = max(N1, lane_begin); n2 < min(N2, lane_end); ++n2) {
+      for (int ia = 0; ia < atom_ebox.num_cells[0]; ++ia) {
+        for (int ib = 0; ib < atom_ebox.num_cells[1]; ++ib) {
+          for (int ic = 0; ic < atom_ebox.num_cells[2]; ++ic) {
+
+
+
+
             if (ia == 0 && ib == 0 && ic == 0 && n1 == n2) {
               continue; // exclude self
             }
 
             float delta[3];
-            delta[0] = box.float_h[0] * ia + box.float_h[1] * ib + box.float_h[2] * ic;
-            delta[1] = box.float_h[3] * ia + box.float_h[4] * ib + box.float_h[5] * ic;
-            delta[2] = box.float_h[6] * ia + box.float_h[7] * ib + box.float_h[8] * ic;
+            delta[0] = atom_box.float_h[0] * ia + atom_box.float_h[1] * ib + atom_box.float_h[2] * ic;
+            delta[1] = atom_box.float_h[3] * ia + atom_box.float_h[4] * ib + atom_box.float_h[5] * ic;
+            delta[2] = atom_box.float_h[6] * ia + atom_box.float_h[7] * ib + atom_box.float_h[8] * ic;
 
             float x12 = g_x[n2] + delta[0] - x1;
             float y12 = g_y[n2] + delta[1] - y1;
             float z12 = g_z[n2] + delta[2] - z1;
 
-            apply_mic_small_box(box, ebox, x12, y12, z12);
+            apply_mic_small_box(atom_box, atom_ebox, x12, y12, z12);
 
             float distance_square = float(x12 * x12 + y12 * y12 + z12 * z12);
 

@@ -37,6 +37,8 @@ void Ewald::initialize(const float alpha_input)
 {
   alpha = alpha_input;
   alpha_factor = 0.25f / (alpha * alpha);
+  het_initialized_ = false;
+  het_total_kpoints_ = 0;
   kx.resize(num_kpoints_max);
   ky.resize(num_kpoints_max);
   kz.resize(num_kpoints_max);
@@ -60,7 +62,14 @@ static float get_area(const float* a, const float* b)
   return sqrt(s1 * s1 + s2 * s2 + s3 * s3);
 }
 
-void Ewald::find_k_and_G(const double* box)
+static void append_k_and_G(
+  const double* box,
+  const float alpha,
+  const float alpha_factor,
+  std::vector<float>& cpu_kx,
+  std::vector<float>& cpu_ky,
+  std::vector<float>& cpu_kz,
+  std::vector<float>& cpu_G)
 {
   float a1[3] = {0.0f};
   float a2[3] = {0.0f};
@@ -98,11 +107,6 @@ void Ewald::find_k_and_G(const double* box)
   int n3_max = alpha * two_pi * get_area(b1, b2) / volume_k;
   float ksq_max = two_pi * two_pi * alpha * alpha;
 
-  std::vector<float> cpu_kx;
-  std::vector<float> cpu_ky;
-  std::vector<float> cpu_kz;
-  std::vector<float> cpu_G;
-
   for (int n1 = 0; n1 <= n1_max; ++n1) {
     for (int n2 = - n2_max; n2 <= n2_max; ++n2) {
       for (int n3 = - n3_max; n3 <= n3_max; ++n3) {
@@ -122,6 +126,15 @@ void Ewald::find_k_and_G(const double* box)
       }
     }
   }
+}
+
+void Ewald::find_k_and_G(const double* box)
+{
+  std::vector<float> cpu_kx;
+  std::vector<float> cpu_ky;
+  std::vector<float> cpu_kz;
+  std::vector<float> cpu_G;
+  append_k_and_G(box, alpha, alpha_factor, cpu_kx, cpu_ky, cpu_kz, cpu_G);
 
   num_kpoints = int(cpu_kx.size());
 
@@ -139,6 +152,45 @@ void Ewald::find_k_and_G(const double* box)
   ky.copy_from_host(cpu_ky.data(), num_kpoints);
   kz.copy_from_host(cpu_kz.data(), num_kpoints);
   G.copy_from_host(cpu_G.data(), num_kpoints);
+}
+
+void Ewald::setup_heterogeneous(const Box& box)
+{
+  std::vector<float> cpu_kx;
+  std::vector<float> cpu_ky;
+  std::vector<float> cpu_kz;
+  std::vector<float> cpu_G;
+  std::vector<int> offsets(box.batch_count + 1, 0);
+  std::vector<int> kpoint_lane;
+
+  for (int b = 0; b < box.batch_count; ++b) {
+    offsets[b] = int(cpu_kx.size());
+    append_k_and_G(box.batch_boxes_host[b].cpu_h, alpha, alpha_factor, cpu_kx, cpu_ky, cpu_kz, cpu_G);
+    const int added = int(cpu_kx.size()) - offsets[b];
+    for (int k = 0; k < added; ++k) {
+      kpoint_lane.push_back(b);
+    }
+  }
+  offsets[box.batch_count] = int(cpu_kx.size());
+  het_total_kpoints_ = int(cpu_kx.size());
+
+  het_kpoint_offsets_.resize(box.batch_count + 1);
+  het_kpoint_offsets_.copy_from_host(offsets.data());
+  if (het_total_kpoints_ > 0) {
+    kx.resize(het_total_kpoints_);
+    ky.resize(het_total_kpoints_);
+    kz.resize(het_total_kpoints_);
+    G.resize(het_total_kpoints_);
+    het_kpoint_lane_.resize(het_total_kpoints_);
+    S_real.resize(het_total_kpoints_);
+    S_imag.resize(het_total_kpoints_);
+    kx.copy_from_host(cpu_kx.data(), het_total_kpoints_);
+    ky.copy_from_host(cpu_ky.data(), het_total_kpoints_);
+    kz.copy_from_host(cpu_kz.data(), het_total_kpoints_);
+    G.copy_from_host(cpu_G.data(), het_total_kpoints_);
+    het_kpoint_lane_.copy_from_host(kpoint_lane.data(), het_total_kpoints_);
+  }
+  het_initialized_ = true;
 }
 
 static __global__ void find_structure_factor(
@@ -251,12 +303,130 @@ static __global__ void find_force_charge_reciprocal_space(
   }
 }
 
+static __global__ void find_structure_factor_het(
+  const int total_kpoints,
+  const int N1,
+  const int N2,
+  const int batch_count,
+  const int* g_kpoint_lane,
+  const int* g_lane_offsets,
+  const float* g_charge,
+  const double* g_x,
+  const double* g_y,
+  const double* g_z,
+  const float* g_kx,
+  const float* g_ky,
+  const float* g_kz,
+  float* g_S_real,
+  float* g_S_imag)
+{
+  const int nk = blockIdx.x * blockDim.x + threadIdx.x;
+  if (nk < total_kpoints) {
+    const int lane = g_kpoint_lane[nk];
+    const int lane_size = (N2 - N1) / batch_count;
+    const int start = N1 + (g_lane_offsets ? g_lane_offsets[lane] : lane * lane_size);
+    const int end = N1 + (g_lane_offsets ? g_lane_offsets[lane + 1] : (lane + 1) * lane_size);
+    float S_real = 0.0f;
+    float S_imag = 0.0f;
+    const float kx = g_kx[nk];
+    const float ky = g_ky[nk];
+    const float kz = g_kz[nk];
+    for (int n = start; n < end; ++n) {
+      const float kr = kx * float(g_x[n]) + ky * float(g_y[n]) + kz * float(g_z[n]);
+      const float charge = g_charge[n];
+      const float sin_kr = sin(kr);
+      const float cos_kr = cos(kr);
+      S_real += charge * cos_kr;
+      S_imag -= charge * sin_kr;
+    }
+    g_S_real[nk] = S_real;
+    g_S_imag[nk] = S_imag;
+  }
+}
+
+static __global__ void find_force_charge_reciprocal_space_het(
+  const int N,
+  const int N1,
+  const int N2,
+  const Box box,
+  const int* g_kpoint_offsets,
+  const float alpha_factor,
+  const float* g_charge,
+  const double* g_x,
+  const double* g_y,
+  const double* g_z,
+  const float* g_kx,
+  const float* g_ky,
+  const float* g_kz,
+  const float* g_G,
+  const float* g_S_real,
+  const float* g_S_imag,
+  float* g_D_real,
+  double* g_fx,
+  double* g_fy,
+  double* g_fz,
+  double* g_virial,
+  double* g_pe)
+{
+  const int n = blockIdx.x * blockDim.x + threadIdx.x + N1;
+  if (n < N2) {
+    const float q = g_charge[n];
+    const int lane = get_batch_lane(box, n, N);
+    const int nk_begin = g_kpoint_offsets[lane];
+    const int nk_end = g_kpoint_offsets[lane + 1];
+    float temp_energy_sum = 0.0f;
+    float temp_virial_sum[6] = {0.0f};
+    float temp_force_sum[3] = {0.0f};
+    float temp_D_real_sum = 0.0f;
+    for (int nk = nk_begin; nk < nk_end; ++nk) {
+      const float kx = g_kx[nk];
+      const float ky = g_ky[nk];
+      const float kz = g_kz[nk];
+      const float kr = kx * g_x[n] + ky * g_y[n] + kz * g_z[n];
+      const float G = g_G[nk];
+      const float S_real = g_S_real[nk];
+      const float S_imag = g_S_imag[nk];
+      const float sin_kr = sin(kr);
+      const float cos_kr = cos(kr);
+      const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
+      const float GSE = G * (S_real * cos_kr - S_imag * sin_kr);
+      const float qGSE = q * GSE;
+      temp_energy_sum += qGSE;
+      const float alpha_k_factor = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
+      temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx);
+      temp_virial_sum[1] += qGSE * (1.0f - alpha_k_factor * ky * ky);
+      temp_virial_sum[2] += qGSE * (1.0f - alpha_k_factor * kz * kz);
+      temp_virial_sum[3] -= qGSE * (alpha_k_factor * kx * ky);
+      temp_virial_sum[4] -= qGSE * (alpha_k_factor * ky * kz);
+      temp_virial_sum[5] -= qGSE * (alpha_k_factor * kz * kx);
+      temp_D_real_sum += GSE;
+      temp_force_sum[0] += kx * imag_term;
+      temp_force_sum[1] += ky * imag_term;
+      temp_force_sum[2] += kz * imag_term;
+    }
+    g_pe[n] += K_C_SP * temp_energy_sum;
+    g_virial[n + 0 * N] += K_C_SP * temp_virial_sum[0];
+    g_virial[n + 1 * N] += K_C_SP * temp_virial_sum[1];
+    g_virial[n + 2 * N] += K_C_SP * temp_virial_sum[2];
+    g_virial[n + 3 * N] += K_C_SP * temp_virial_sum[3];
+    g_virial[n + 4 * N] += K_C_SP * temp_virial_sum[5];
+    g_virial[n + 5 * N] += K_C_SP * temp_virial_sum[4];
+    g_virial[n + 6 * N] += K_C_SP * temp_virial_sum[3];
+    g_virial[n + 7 * N] += K_C_SP * temp_virial_sum[5];
+    g_virial[n + 8 * N] += K_C_SP * temp_virial_sum[4];
+    g_D_real[n] = 2.0f * K_C_SP * temp_D_real_sum;
+    const float charge_factor = K_C_SP * 2.0f * q;
+    g_fx[n] += charge_factor * temp_force_sum[0];
+    g_fy[n] += charge_factor * temp_force_sum[1];
+    g_fz[n] += charge_factor * temp_force_sum[2];
+  }
+}
+
 void Ewald::find_force(
   const int N,
   const int N1,
   const int N2,
-  const double* box,
-  const int batch_count,
+  const Box& box,
   const GPU_Vector<float>& charge,
   const GPU_Vector<double>& position_per_atom,
   GPU_Vector<float>& D_real,
@@ -264,16 +434,69 @@ void Ewald::find_force(
   GPU_Vector<double>& virial_per_atom,
   GPU_Vector<double>& potential_per_atom)
 {
-  find_k_and_G(box);
-  if (S_real.size() < size_t(num_kpoints) * batch_count) {
-    S_real.resize(size_t(num_kpoints) * batch_count);
-    S_imag.resize(size_t(num_kpoints) * batch_count);
+  if (box.batch_boxes_host != nullptr) {
+    if (!het_initialized_) {
+      setup_heterogeneous(box);
+    }
+    if (het_total_kpoints_ > 0) {
+      find_structure_factor_het<<<(het_total_kpoints_ - 1) / 64 + 1, 64>>>(
+        het_total_kpoints_,
+        N1,
+        N2,
+        box.batch_count,
+        het_kpoint_lane_.data(),
+        box.batch_lane_offsets_device,
+        charge.data(),
+        position_per_atom.data(),
+        position_per_atom.data() + N,
+        position_per_atom.data() + N * 2,
+        kx.data(),
+        ky.data(),
+        kz.data(),
+        S_real.data(),
+        S_imag.data());
+      GPU_CHECK_KERNEL
+
+      find_force_charge_reciprocal_space_het<<<(N2 - N1 - 1) / 64 + 1, 64>>>(
+        N,
+        N1,
+        N2,
+        box,
+        het_kpoint_offsets_.data(),
+        alpha_factor,
+        charge.data(),
+        position_per_atom.data(),
+        position_per_atom.data() + N,
+        position_per_atom.data() + N * 2,
+        kx.data(),
+        ky.data(),
+        kz.data(),
+        G.data(),
+        S_real.data(),
+        S_imag.data(),
+        D_real.data(),
+        force_per_atom.data(),
+        force_per_atom.data() + N,
+        force_per_atom.data() + N * 2,
+        virial_per_atom.data(),
+        potential_per_atom.data());
+      GPU_CHECK_KERNEL
+    } else {
+      CHECK(gpuMemset(D_real.data() + N1, 0, size_t(N2 - N1) * sizeof(float)));
+    }
+    return;
   }
-  find_structure_factor<<<dim3((num_kpoints - 1) / 64 + 1, batch_count), 64>>>(
+
+  find_k_and_G(box.cpu_h);
+  if (S_real.size() < size_t(num_kpoints) * box.batch_count) {
+    S_real.resize(size_t(num_kpoints) * box.batch_count);
+    S_imag.resize(size_t(num_kpoints) * box.batch_count);
+  }
+  find_structure_factor<<<dim3((num_kpoints - 1) / 64 + 1, box.batch_count), 64>>>(
     num_kpoints,
     N1,
     N2,
-    batch_count,
+    box.batch_count,
     charge.data(),
     position_per_atom.data(),
     position_per_atom.data() + N,
@@ -290,7 +513,7 @@ void Ewald::find_force(
     N1,
     N2,
     num_kpoints,
-    batch_count,
+    box.batch_count,
     alpha_factor,
     charge.data(),
     position_per_atom.data(),

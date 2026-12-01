@@ -40,9 +40,6 @@ void HAC::pre_run(
 {
   if (compute) {
     int number_of_frames = number_of_steps / sample_interval;
-    if (box.batch_mode && output_interval > Nc) {
-      PRINT_INPUT_ERROR("Batch HAC output_interval must not exceed Nc.");
-    }
     if (Nc > number_of_frames) {
       PRINT_INPUT_ERROR(
         "The number of HAC correlation steps should not exceed the number of sampled frames.\n");
@@ -65,9 +62,9 @@ gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const dou
   s_data[tid] = 0.0;
 
   for (int batch = 0; batch < number_of_batches; ++batch) {
-    const int n = tid + batch * 1024;
-    if (n < lane_size) {
-      s_data[tid] += g_heat[n + lane * lane_size + N * blockIdx.x];
+    const size_t n = size_t(tid) + size_t(batch) * 1024;
+    if (n < size_t(lane_size)) {
+      s_data[tid] += g_heat[n + size_t(lane) * lane_size + size_t(N) * blockIdx.x];
     }
   }
 
@@ -140,17 +137,17 @@ static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_
   s_hac_z[tid] = 0.0;
 
   for (int batch = 0; batch < number_of_batches; ++batch) {
-    int index = tid + batch * 128;
-    if (index + bid < Nd) {
-      s_hac_xi[tid] += g_heat[index + Nd * 0] * g_heat[index + bid + Nd * 0] +
-                       g_heat[index + Nd * 0] * g_heat[index + bid + Nd * 1];
-      s_hac_xo[tid] += g_heat[index + Nd * 1] * g_heat[index + bid + Nd * 1] +
-                       g_heat[index + Nd * 1] * g_heat[index + bid + Nd * 0];
-      s_hac_yi[tid] += g_heat[index + Nd * 2] * g_heat[index + bid + Nd * 2] +
-                       g_heat[index + Nd * 2] * g_heat[index + bid + Nd * 3];
-      s_hac_yo[tid] += g_heat[index + Nd * 3] * g_heat[index + bid + Nd * 3] +
-                       g_heat[index + Nd * 3] * g_heat[index + bid + Nd * 2];
-      s_hac_z[tid] += g_heat[index + Nd * 4] * g_heat[index + bid + Nd * 4];
+    size_t index = size_t(tid) + size_t(batch) * 128;
+    if (index < size_t(number_of_data)) {
+      s_hac_xi[tid] += g_heat[index + size_t(Nd) * 0] * g_heat[index + bid + size_t(Nd) * 0] +
+                       g_heat[index + size_t(Nd) * 0] * g_heat[index + bid + size_t(Nd) * 1];
+      s_hac_xo[tid] += g_heat[index + size_t(Nd) * 1] * g_heat[index + bid + size_t(Nd) * 1] +
+                       g_heat[index + size_t(Nd) * 1] * g_heat[index + bid + size_t(Nd) * 0];
+      s_hac_yi[tid] += g_heat[index + size_t(Nd) * 2] * g_heat[index + bid + size_t(Nd) * 2] +
+                       g_heat[index + size_t(Nd) * 2] * g_heat[index + bid + size_t(Nd) * 3];
+      s_hac_yo[tid] += g_heat[index + size_t(Nd) * 3] * g_heat[index + bid + size_t(Nd) * 3] +
+                       g_heat[index + size_t(Nd) * 3] * g_heat[index + bid + size_t(Nd) * 2];
+      s_hac_z[tid] += g_heat[index + size_t(Nd) * 4] * g_heat[index + bid + size_t(Nd) * 4];
     }
   }
   __syncthreads();
@@ -168,11 +165,11 @@ static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_
   }
 
   if (tid == 0) {
-    g_hac[bid + Nc * 0] = s_hac_xi[0] / number_of_data;
-    g_hac[bid + Nc * 1] = s_hac_xo[0] / number_of_data;
-    g_hac[bid + Nc * 2] = s_hac_yi[0] / number_of_data;
-    g_hac[bid + Nc * 3] = s_hac_yo[0] / number_of_data;
-    g_hac[bid + Nc * 4] = s_hac_z[0] / number_of_data;
+    g_hac[bid + size_t(Nc) * 0] = s_hac_xi[0] / number_of_data;
+    g_hac[bid + size_t(Nc) * 1] = s_hac_xo[0] / number_of_data;
+    g_hac[bid + size_t(Nc) * 2] = s_hac_yi[0] / number_of_data;
+    g_hac[bid + size_t(Nc) * 3] = s_hac_yo[0] / number_of_data;
+    g_hac[bid + size_t(Nc) * 4] = s_hac_z[0] / number_of_data;
   }
 }
 
@@ -181,7 +178,7 @@ static void find_rtc(const int Nc, const double factor, const double* hac, doubl
 {
   for (int k = 0; k < NUM_OF_HEAT_COMPONENTS; k++) {
     for (int nc = 1; nc < Nc; nc++) {
-      const int index = Nc * k + nc;
+      const size_t index = size_t(Nc) * k + nc;
       rtc[index] = rtc[index - 1] + (hac[index - 1] + hac[index]) * factor;
     }
   }
@@ -222,23 +219,22 @@ void HAC::post_run(
 
     const std::string filename = atom.batch_outputs.empty() ? "hac.out" : atom.batch_outputs[lane];
     FILE* fid = my_fopen(filename.c_str(), atom.batch_outputs.empty() ? "a" : "w");
-    const int number_of_output_data = Nc / output_interval;
-    for (int nd = 0; nd < number_of_output_data; nd++) {
-      const int nc = nd * output_interval;
+    for (int nc = 0; nc < Nc;) {
+      const int window = (output_interval < Nc - nc) ? output_interval : Nc - nc;
       double hac_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
       double rtc_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
       for (int k = 0; k < NUM_OF_HEAT_COMPONENTS; k++) {
-        for (int m = 0; m < output_interval; m++) {
-          const int count = Nc * k + nc + m;
+        for (int m = 0; m < window; m++) {
+          const size_t count = size_t(Nc) * k + nc + m;
           hac_ave[k] += hac_cpu[count];
           rtc_ave[k] += rtc[count];
         }
       }
       for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
-        hac_ave[m] /= output_interval;
-        rtc_ave[m] /= output_interval;
+        hac_ave[m] /= window;
+        rtc_ave[m] /= window;
       }
-      fprintf(fid, "%25.15e", (nc + (output_interval - 1) * 0.5) * dt_in_ps);
+      fprintf(fid, "%25.15e", (nc + (window - 1) * 0.5) * dt_in_ps);
       for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
         fprintf(fid, "%25.15e", hac_ave[m]);
       }
@@ -246,6 +242,7 @@ void HAC::post_run(
         fprintf(fid, "%25.15e", rtc_ave[m]);
       }
       fprintf(fid, "\n");
+      nc += window;
     }
     if (ferror(fid) || fclose(fid) != 0) {
       PRINT_INPUT_ERROR("Failed to write HAC output.");

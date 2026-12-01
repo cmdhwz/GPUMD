@@ -30,7 +30,6 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
-#include <map>
 #include <random>
 #include <set>
 #include <cctype>
@@ -168,8 +167,8 @@ static bool execute_nvt_batch(const RunInput& input)
 {
   const auto* command = input.find_first("nvt_batch");
   if (!command) return false;
-#ifndef GPUMD_WPE_ENABLED
-  PRINT_INPUT_ERROR("nvt_batch requires gpumd-wpe.");
+#if defined(USE_NEPCG)
+  PRINT_INPUT_ERROR("nvt_batch is not supported by the NEPCG backend.");
 #endif
   for (const auto& line : input.lines()) {
     if (!line.tokens.empty()) {
@@ -177,15 +176,15 @@ static bool execute_nvt_batch(const RunInput& input)
       break;
     }
   }
-  size_t maximum = WPE_MAX_QUEUE_LANES;
+  size_t maximum = 128;
   if (command->tokens.size() == 3) {
     const char* value = command->tokens[1].c_str();
     char* end;
     errno = 0;
     const long requested = std::strtol(value, &end, 0);
-    if (errno || end == value || *end || requested < 1)
-      PRINT_INPUT_ERROR("nvt_batch size must be a positive integer.");
-    maximum = std::min<long>(requested, WPE_MAX_QUEUE_LANES);
+    if (errno || end == value || *end || requested < 1 || requested > 65535)
+      PRINT_INPUT_ERROR("nvt_batch size must be an integer in [1, 65535].");
+    maximum = static_cast<size_t>(requested);
   } else if (command->tokens.size() != 2) {
     PRINT_INPUT_ERROR("Use nvt_batch [batch size] <parent directory or multiframe.xyz>.");
   }
@@ -298,21 +297,15 @@ static bool execute_nvt_batch(const RunInput& input)
          inputs.size(), std::min(maximum, inputs.size()));
   const unsigned long long base_seed = chosen_seed ? chosen_seed :
     (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
-  std::map<int, std::vector<int>> groups;
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    groups[inputs[i].number_of_atoms].push_back(static_cast<int>(i));
-  }
-  for (const auto& group : groups) {
-    for (size_t first = 0; first < group.second.size(); first += maximum) {
-      const size_t last = std::min(first + static_cast<size_t>(maximum), group.second.size());
-      std::vector<BatchInput> selected;
-      std::vector<int> ids;
-      for (size_t i = first; i < last; ++i) {
-        ids.push_back(group.second[i]);
-        selected.push_back(inputs[group.second[i]]);
-      }
-      Run run(batch_input, selected, ids, base_seed, initial_temperature);
+  for (size_t first = 0; first < inputs.size(); first += maximum) {
+    const size_t last = std::min(first + maximum, inputs.size());
+    std::vector<BatchInput> selected;
+    std::vector<int> ids;
+    for (size_t i = first; i < last; ++i) {
+      ids.push_back(static_cast<int>(i));
+      selected.push_back(inputs[i]);
     }
+    Run run(batch_input, selected, ids, base_seed, initial_temperature);
   }
   return true;
 }
@@ -454,6 +447,9 @@ static bool execute_nve_batch(const RunInput& input)
     files.push_back(path);
   }
   RunInput batch_input(lines);
+#ifdef GPUMD_WPE_ENABLED
+  batch_size = std::min(batch_size, WPE_MAX_QUEUE_LANES);
+#endif
   for (size_t first = 0; first < files.size(); first += batch_size) {
     const size_t last = std::min(first + static_cast<size_t>(batch_size), files.size());
     std::vector<std::string> paths(files.begin() + first, files.begin() + last);

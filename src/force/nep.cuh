@@ -105,6 +105,7 @@ public:
         GPU_Vector<int> NN_angular;
         GPU_Vector<int> NL_angular;
         GPU_Vector<float> r12;
+        GPU_Vector<ExpandedBox> batch_eboxes;
     } small_box_data;
 
   NEP(const char* file_potential, const int num_atoms, const RunInput& run_input);
@@ -131,10 +132,11 @@ public:
   const GPU_Vector<int>& get_NL_radial_ptr();
 
 private:
+  unsigned long long num_calls = 0;
   ParaMB paramb;
   ANN annmb;
   ZBL zbl;
-  ExpandedBox ebox;
+  ExpandedBox ebox{};
   DFTD3 dftd3;
   NeighborManager neighbor_manager;
 

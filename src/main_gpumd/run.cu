@@ -157,9 +157,16 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
          unsigned long long seed, double initial_temperature)
   : nvt_batch_(true), nvt_ids_(ids), nvt_seed_(seed)
 {
-  const int n = inputs.front().number_of_atoms;
-  if (n < 2 || inputs.size() > static_cast<size_t>(INT_MAX / 9 / n)) PRINT_INPUT_ERROR("Invalid nvt_batch atom count.");
-  const int total = n * inputs.size();
+  nvt_lane_offsets_.resize(inputs.size() + 1, 0);
+  int total = 0;
+  for (size_t b = 0; b < inputs.size(); ++b) {
+    const int nb = inputs[b].number_of_atoms;
+    if (nb < 2 || nb > INT_MAX / 9 - total) PRINT_INPUT_ERROR("Invalid nvt_batch atom count.");
+    total += nb;
+    nvt_lane_offsets_[b + 1] = total;
+  }
+  // total already computed above
+  // atom arrays sized to total
   atom.number_of_atoms = total;
   atom.cpu_atom_symbol.resize(total);
   atom.cpu_type.resize(total);
@@ -167,6 +174,7 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   atom.cpu_charge.resize(total);
   atom.cpu_position_per_atom.resize(3 * total);
   atom.cpu_velocity_per_atom.resize(3 * total);
+  std::vector<int> atom_lane_host(total);
   for (size_t b = 0; b < inputs.size(); ++b) {
     Atom frame;
     Box cell{};
@@ -174,36 +182,70 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
     int has_velocity = 0;
     int types = 0;
     initialize_batch_frame(run_input, inputs[b], has_velocity, types, cell, frame_group, frame);
-    if (frame.number_of_atoms != n) PRINT_INPUT_ERROR("Inconsistent nvt_batch atom count.");
+    const int offset = nvt_lane_offsets_[b];
+    const int nb = nvt_lane_offsets_[b + 1] - offset;
+    if (frame.number_of_atoms != nb) PRINT_INPUT_ERROR("Inconsistent nvt_batch atom count.");
     if (!has_velocity) velocity.initialize_batch_cpu(initial_temperature, frame, nvt_seed_, ids[b]);
     if (b == 0) number_of_types = types;
     if (types != number_of_types) PRINT_INPUT_ERROR("Inconsistent nvt_batch potential types.");
+    const double volume = cell.get_volume();
+    cell.thickness_x = volume / cell.get_area(0);
+    cell.thickness_y = volume / cell.get_area(1);
+    cell.thickness_z = volume / cell.get_area(2);
     cell.set_is_orthogonal();
     nvt_boxes_.push_back(cell);
     nvt_directories_.push_back(inputs[b].output_dir);
     nvt_groups_.push_back(std::move(frame_group));
-    const int offset = b * n;
+    std::fill_n(atom_lane_host.begin() + offset, nb, static_cast<int>(b));
     std::copy(frame.cpu_atom_symbol.begin(), frame.cpu_atom_symbol.end(), atom.cpu_atom_symbol.begin() + offset);
     std::copy(frame.cpu_type.begin(), frame.cpu_type.end(), atom.cpu_type.begin() + offset);
     std::copy(frame.cpu_mass.begin(), frame.cpu_mass.end(), atom.cpu_mass.begin() + offset);
     std::copy(frame.cpu_charge.begin(), frame.cpu_charge.end(), atom.cpu_charge.begin() + offset);
     for (int d = 0; d < 3; ++d) {
-      std::copy_n(frame.cpu_position_per_atom.begin() + d * n, n, atom.cpu_position_per_atom.begin() + d * total + offset);
-      std::copy_n(frame.cpu_velocity_per_atom.begin() + d * n, n, atom.cpu_velocity_per_atom.begin() + d * total + offset);
+      std::copy_n(frame.cpu_position_per_atom.begin() + d * nb, nb, atom.cpu_position_per_atom.begin() + d * total + offset);
+      std::copy_n(frame.cpu_velocity_per_atom.begin() + d * nb, nb, atom.cpu_velocity_per_atom.begin() + d * total + offset);
     }
   }
   box = nvt_boxes_.front();
   box.batch_mode = true;
-  box.batch_count = inputs.size();
+  bool same_size = true;
+  bool same_cell = true;
+  bool same_type = true;
+  const int n0 = nvt_lane_offsets_[1] - nvt_lane_offsets_[0];
+  for (size_t b = 1; b < inputs.size(); ++b) {
+    const int nb = nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b];
+    if (nb != n0) same_size = false;
+    const Box& a = nvt_boxes_[0];
+    const Box& c = nvt_boxes_[b];
+    if (a.pbc_x != c.pbc_x || a.pbc_y != c.pbc_y || a.pbc_z != c.pbc_z ||
+        !std::equal(a.cpu_h, a.cpu_h + 9, c.cpu_h)) {
+      same_cell = false;
+    }
+    if (!same_size ||
+        !std::equal(atom.cpu_type.begin(), atom.cpu_type.begin() + n0, atom.cpu_type.begin() + nvt_lane_offsets_[b])) {
+      same_type = false;
+    }
+  }
+  nvt_lane_offsets_gpu_.resize(nvt_lane_offsets_.size());
+  nvt_lane_offsets_gpu_.copy_from_host(nvt_lane_offsets_.data());
+  box.batch_count = static_cast<int>(inputs.size());
+  if (inputs.size() > 1 && (!same_cell || !same_size)) {
+    nvt_boxes_gpu_.resize(nvt_boxes_.size());
+    nvt_boxes_gpu_.copy_from_host(nvt_boxes_.data());
+    nvt_atom_lane_gpu_.resize(total);
+    nvt_atom_lane_gpu_.copy_from_host(atom_lane_host.data());
+    box.batch_boxes_host = nvt_boxes_.data();
+    box.batch_boxes_device = nvt_boxes_gpu_.data();
+    box.batch_atom_lane = nvt_atom_lane_gpu_.data();
+    box.batch_lane_offsets_host = nvt_lane_offsets_.data();
+    box.batch_lane_offsets_device = nvt_lane_offsets_gpu_.data();
+  }
   atom.cpu_type_size.assign(number_of_types, 0);
   for (int type : atom.cpu_type) ++atom.cpu_type_size[type];
   first_potential_filename_ = get_first_potential_filename(run_input);
   allocate_memory_gpu(group, atom, thermo);
 #ifdef GPUMD_WPE_ENABLED
-  bool shared_type = true;
-  for (size_t b = 1; b < inputs.size(); ++b)
-    if (!std::equal(atom.cpu_type.begin(), atom.cpu_type.begin() + n, atom.cpu_type.begin() + b * n)) shared_type = false;
-  force.set_nvt_batch_boxes(nvt_boxes_, shared_type);
+  force.set_nvt_batch_info(nvt_boxes_, same_cell && same_size && same_type);
 #endif
   execute_run_in(run_input);
 }
@@ -241,6 +283,19 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
 
   if (box.batch_mode) {
     printf("Initialized %d trajectories with their restart positions and velocities.\n", box.batch_count);
+    const int total = atom.number_of_atoms;
+    const int n = total / box.batch_count;
+    for (int b = 0; b < box.batch_count; ++b) {
+      double mass = 0.0, momentum[3] = {0.0, 0.0, 0.0};
+      for (int i = b * n; i < (b + 1) * n; ++i) {
+        mass += atom.cpu_mass[i];
+        for (int d = 0; d < 3; ++d)
+          momentum[d] += atom.cpu_mass[i] * atom.cpu_velocity_per_atom[d * total + i];
+      }
+      printf("nve_batch lane %d (%s): v_cm = (%.10g, %.10g, %.10g) A/fs\n",
+        b + 1, atom.batch_outputs[b].c_str(), momentum[0] / mass / TIME_UNIT_CONVERSION,
+        momentum[1] / mass / TIME_UNIT_CONVERSION, momentum[2] / mass / TIME_UNIT_CONVERSION);
+    }
   } else if (has_velocity_in_xyz) {
     printf("Initialized velocities with data in model.xyz.\n");
   } else {
@@ -335,17 +390,20 @@ void Run::compute_force()
 
 void Run::perform_a_run(const int number_of_steps)
 {
-  if (nvt_batch_) integrate.set_batch_rng(nvt_seed_, nvt_ids_, atom.number_of_atoms / box.batch_count);
+  if (nvt_batch_) integrate.set_batch_rng(nvt_seed_, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data());
   integrate.initialize(time_step, atom, box, group);
   std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
   if (nvt_batch_) {
     for (int b = 0; b < box.batch_count; ++b) {
       batch_outputs.emplace_back(new Batch_Output(nvt_output_commands_, nvt_directories_[b], atom,
-        b, atom.number_of_atoms / box.batch_count, nvt_groups_[b]));
+        nvt_lane_offsets_[b], nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b], nvt_groups_[b]));
     }
   } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
   if (box.batch_mode) box.batch_sample_virial = false;
+#ifndef GPUMD_WPE_ENABLED
+  if (box.batch_mode && !nvt_batch_) box.batch_sample_virial = true;
+#endif
   // setup force for the first integrate step
   compute_force();
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
@@ -405,12 +463,19 @@ void Run::perform_a_run(const int number_of_steps)
 
     force.advance_temperature();
 
+    const bool report_energy = nve_batch &&
+      (10LL * (step + 1) / number_of_steps > 10LL * step / number_of_steps);
     if (box.batch_mode) {
       if (nvt_batch_) {
         box.batch_sample_virial = false;
         for (int interval : nvt_virial_intervals_)
           if ((step + 1) % interval == 0) box.batch_sample_virial = true;
-      } else box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
+      } else {
+        box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
+#ifndef GPUMD_WPE_ENABLED
+        box.batch_sample_virial = box.batch_sample_virial || report_energy;
+#endif
+      }
     }
     if (!nvt_batch_) measure.pre_force(step, time_step, integrate, group, atom, box, force);
     compute_force();
@@ -423,8 +488,7 @@ void Run::perform_a_run(const int number_of_steps)
     integrate.compute2(time_step, step, number_of_steps, group, box, atom, thermo, force);
     if (!nvt_batch_) atom.update_unwrapped_position(box);
 
-    if (nve_batch && (10LL * (step + 1) / number_of_steps > 10LL * step / number_of_steps))
-      report_batch_energy(step + 1);
+    if (report_energy) report_batch_energy(step + 1);
 
     if (nvt_batch_) {
       for (int b = 0; b < box.batch_count; ++b)

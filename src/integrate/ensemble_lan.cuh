@@ -32,7 +32,12 @@ public:
 
   double get_temperature1() const;
   double get_temperature2() const;
-  void set_batch_rng(unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory, GPU_Vector<gpurandState>* states);
+  void set_batch_rng(
+    unsigned long long seed,
+    const std::vector<int>& trajectory_ids,
+    const std::vector<int>& lane_offsets,
+    const int* lane_offsets_gpu,
+    GPU_Vector<gpurandState>* states);
 
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
@@ -101,6 +106,8 @@ private:
   double temperature2_ = 0.0;
   unsigned long long batch_seed_ = 0;
   std::vector<int> batch_trajectory_ids_;
-  int batch_atoms_ = 0;
+  std::vector<int> batch_lane_offsets_;
+  const int* batch_lane_offsets_gpu_ = nullptr;
+  int batch_max_atoms_ = 0;
   GPU_Vector<gpurandState>* batch_states_ = nullptr;
 };

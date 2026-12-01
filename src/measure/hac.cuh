@@ -25,7 +25,7 @@ public:
   int compute = 0;
   int sample_interval; // sample interval for heat current
   int Nc;              // number of correlation points
-  int output_interval; // only output Nc/output_interval data
+  int output_interval; // number of correlation points per output window
 
   virtual void pre_run(
     const int number_of_steps,
