@@ -29,6 +29,12 @@
 
 class RunInput;
 
+#ifdef GPUMD_WPE_ENABLED
+struct WpeBatchPointers {
+  double *position, *potential, *force, *virial;
+};
+#endif
+
 class Force
 {
 public:
@@ -76,7 +82,7 @@ public:
 #ifdef GPUMD_WPE_ENABLED
   void wpe_process_command(
     const std::vector<std::string>& tokens,
-    int current_number_of_atoms);
+    int current_number_of_atoms, const Box& box);
 #endif
 
   void finalize();
@@ -92,6 +98,14 @@ public:
 private:
 #ifdef GPUMD_WPE_ENABLED
   WpeGpumdStageState wpe_stage_state_;
+  struct WpeBatchLane {
+    GPU_Vector<double> position, potential, force, virial;
+  };
+  std::vector<std::unique_ptr<WpeBatchLane>> wpe_batch_lanes_;
+  GPU_Vector<int> wpe_batch_type_;
+  GPU_Vector<WpeBatchPointers> wpe_batch_pointers_;
+  void compute_wpe_batch(Box&, GPU_Vector<double>&, GPU_Vector<int>&,
+    GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&);
 #endif
   std::unique_ptr<Potential> create_potential(
     const std::vector<std::string>& tokens,

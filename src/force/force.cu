@@ -210,12 +210,18 @@ void Force::parse_potential(
     PRINT_INPUT_ERROR(
       "Wisevolve Potential Engine integration supports exactly one potential. Use standard GPUMD for multiple potentials.\n");
   }
-  (void)box;
   (void)run_input;
+  if (box.batch_mode) {
+    std::ifstream model(tokens[1]);
+    std::string kind;
+    model >> kind;
+    if (kind != "nep4" && kind != "nep4_zbl" && kind != "nep4_charge1" &&
+        kind != "nep4_charge2" && kind != "nep4_charge3" &&
+        kind != "nep4_zbl_charge1" && kind != "nep4_zbl_charge2" && kind != "nep4_zbl_charge3")
+      PRINT_INPUT_ERROR("WPE nve_batch requires a temperature-independent NEP4 or qNEP model.");
+  }
   std::unique_ptr<Potential> wpe_potential(new WpePotential(
-    tokens[1].c_str(), number_of_atoms));
-  wpe_potential->N1 = 0;
-  wpe_potential->N2 = number_of_atoms;
+    tokens[1].c_str(), box.batch_mode ? number_of_atoms / box.batch_count : number_of_atoms));
   potentials.push_back(std::move(wpe_potential));
   return;
 #else
@@ -264,11 +270,24 @@ void Force::parse_potential(
 #ifdef GPUMD_WPE_ENABLED
 void Force::wpe_process_command(
   const std::vector<std::string>& tokens,
-  const int current_number_of_atoms)
+  const int current_number_of_atoms, const Box& box)
 {
   WpeStageInfo stage{};
-  if (wpe_stage_state_.process_command(tokens, current_number_of_atoms, stage))
+  const int n = box.batch_mode ? current_number_of_atoms / box.batch_count : current_number_of_atoms;
+  if (wpe_stage_state_.process_command(tokens, n, stage)) {
+    if (box.batch_mode) {
+      stage.ensemble_name = box.batch_count > 1 ? "pimd" : "nve";
+      stage.pimd_beads = box.batch_count > 1 ? box.batch_count : 0;
+      stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+    }
     gpumd_wpe_activate_stage(potentials, stage);
+    if (box.batch_mode) {
+      if (box.batch_count == 1)
+        printf("Experimental WPE nve_batch: one independent NVE trajectory using ordinary WPE force evaluation.\n");
+      else
+        printf("Experimental WPE nve_batch: %d independent NVE trajectories requesting the WPE PIMD force queue.\n", box.batch_count);
+    }
+  }
 }
 #endif
 
@@ -413,6 +432,9 @@ void Force::prepare_compute(
       position_image);
   }
 
+#ifdef GPUMD_WPE_ENABLED
+  if (!(box.batch_mode && box.batch_count > 1))
+#endif
   initialize_properties<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
     number_of_atoms,
     force_per_atom.data(),
@@ -481,6 +503,81 @@ void Force::compute_one_potential(
     virial_per_atom);
 }
 
+#ifdef GPUMD_WPE_ENABLED
+static __global__ void wpe_batch_pack(
+  int n, int total, const double* position, const WpeBatchPointers* lanes)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    int j = blockIdx.y * n + i;
+    WpeBatchPointers lane = lanes[blockIdx.y];
+    lane.potential[i] = 0;
+    for (int k = 0; k < 3; ++k) {
+      lane.position[k * n + i] = position[k * total + j];
+      lane.force[k * n + i] = 0;
+    }
+    for (int k = 0; k < 9; ++k) lane.virial[k * n + i] = 0;
+  }
+}
+
+static __global__ void wpe_batch_unpack(
+  int n, int total, const WpeBatchPointers* lanes, bool sample_virial,
+  double* out_pe, double* out_force, double* out_virial)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    int j = blockIdx.y * n + i;
+    WpeBatchPointers lane = lanes[blockIdx.y];
+    out_pe[j] = lane.potential[i];
+    for (int k = 0; k < 3; ++k) out_force[k * total + j] = lane.force[k * n + i];
+    if (sample_virial)
+      for (int k = 0; k < 9; ++k) out_virial[k * total + j] = lane.virial[k * n + i];
+  }
+}
+
+void Force::compute_wpe_batch(
+  Box& box, GPU_Vector<double>& position, GPU_Vector<int>& type,
+  GPU_Vector<double>& pe, GPU_Vector<double>& force, GPU_Vector<double>& virial)
+{
+  const int total = type.size(), n = total / box.batch_count;
+  if (box.batch_count == 1) {
+    potentials[0]->compute(box, type, position, pe, force, virial);
+    return;
+  }
+  if (wpe_batch_lanes_.empty()) {
+    std::vector<WpeBatchPointers> pointers;
+    wpe_batch_type_.resize(n);
+    wpe_batch_type_.copy_from_device(type.data(), n);
+    for (int b = 0; b < box.batch_count; ++b) {
+      std::unique_ptr<WpeBatchLane> lane(new WpeBatchLane);
+      lane->position.resize(3 * n);
+      lane->potential.resize(n);
+      lane->force.resize(3 * n);
+      lane->virial.resize(9 * n);
+      pointers.push_back({lane->position.data(), lane->potential.data(),
+                          lane->force.data(), lane->virial.data()});
+      wpe_batch_lanes_.push_back(std::move(lane));
+    }
+    wpe_batch_pointers_.resize(box.batch_count);
+    wpe_batch_pointers_.copy_from_host(pointers.data());
+  }
+  wpe_batch_pack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
+    n, total, position.data(), wpe_batch_pointers_.data());
+  GPU_CHECK_KERNEL
+  // The WPE ABI does not expose its streams; synchronize only at batch boundaries.
+  CHECK(gpuDeviceSynchronize());
+  for (int b = 0; b < box.batch_count; ++b) {
+    auto& lane = *wpe_batch_lanes_[b];
+    potentials[0]->compute(box, wpe_batch_type_, lane.position, lane.potential, lane.force, lane.virial);
+  }
+  CHECK(gpuDeviceSynchronize());
+  wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
+    n, total, wpe_batch_pointers_.data(), box.batch_sample_virial,
+    pe.data(), force.data(), virial.data());
+  GPU_CHECK_KERNEL
+}
+#endif
+
 void Force::compute_potentials(
   const int number_of_atoms,
   Box& box,
@@ -491,6 +588,12 @@ void Force::compute_potentials(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
+#ifdef GPUMD_WPE_ENABLED
+  if (box.batch_mode) {
+    compute_wpe_batch(box, position_per_atom, type, potential_per_atom, force_per_atom, virial_per_atom);
+    return;
+  }
+#endif
   if (multiple_potentials_mode_.compare("observe") == 0) {
     // If observing, calculate using main potential only
     compute_single_potential(

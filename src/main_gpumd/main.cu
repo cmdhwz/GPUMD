@@ -38,8 +38,8 @@ static bool execute_nve_batch(const RunInput& input)
 {
   const auto* command = input.find_first("nve_batch");
   if (!command) return false;
-#if defined(GPUMD_WPE_ENABLED) || defined(USE_NEPCG)
-  PRINT_INPUT_ERROR("nve_batch requires the native atomistic NEP or qNEP backend.");
+#if defined(USE_NEPCG)
+  PRINT_INPUT_ERROR("nve_batch is not supported by the NEPCG backend.");
 #endif
   for (const auto& line : input.lines()) {
     if (!line.tokens.empty()) {

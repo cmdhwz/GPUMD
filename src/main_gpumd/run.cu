@@ -330,7 +330,7 @@ void Run::parse_one_keyword(
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");
 
 #ifdef GPUMD_WPE_ENABLED
-  force.wpe_process_command(tokens, atom.number_of_atoms);
+  force.wpe_process_command(tokens, atom.number_of_atoms, box);
 #endif
 
   if (tokens[0] == "potential") {
