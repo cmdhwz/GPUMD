@@ -38,6 +38,7 @@ public:
   void parse(const std::vector<std::string>& tokens);
 
   Dump_Thermo(const std::vector<std::string>& tokens);
+  void set_output_directory(const std::string& directory) { output_directory_ = directory; }
 
   virtual void pre_run(
     const int number_of_steps,
@@ -71,6 +72,7 @@ public:
     const double temperature);
 
 private:
+  std::string output_directory_;
   int dump_interval_ = 1;
   FILE* fid_;
   char filename_[200];

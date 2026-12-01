@@ -105,7 +105,7 @@ void Dump_Thermo::pre_run(
   Box& box,
   Force& force)
 {
-  fid_ = my_fopen("thermo.out", "a");
+  fid_ = my_fopen((output_directory_ + "thermo.out").c_str(), "a");
   fprintf(fid_, "# dump_thermo %d\n", dump_interval_);
   fprintf(fid_, "# format_version 1\n");
   fprintf(fid_, "# num_atoms %d\n", atom.number_of_atoms);

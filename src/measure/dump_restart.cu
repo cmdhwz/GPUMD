@@ -80,6 +80,16 @@ Dump_Restart::Dump_Restart(const std::vector<std::string>& tokens)
   action_name = "dump_restart";
 }
 
+void Dump_Restart::set_output_directory(const std::string& directory)
+{
+  output_directory_ = directory;
+  if (backup_) {
+    if (backup_directory_.back() == '.' || backup_directory_.back() == ' ')
+      PRINT_INPUT_ERROR("Invalid nvt_batch restart backup directory name.");
+    backup_directory_ = directory + backup_directory_;
+  }
+}
+
 void Dump_Restart::parse(const std::vector<std::string>& tokens)
 {
   const int num_param = tokens.size();
@@ -147,7 +157,7 @@ void Dump_Restart::end_of_step(
   if ((step + 1) % dump_interval_ != 0)
     return;
 
-  std::string filename = "restart.xyz";
+  std::string filename = output_directory_ + "restart.xyz";
   if (backup_) {
     std::ostringstream backup_filename;
     backup_filename << backup_directory_ << "/restart_step_" << std::setw(10) << std::setfill('0')
@@ -213,7 +223,7 @@ void Dump_Restart::end_of_step(
   }
 
   if (backup_) {
-    copy_restart_file(filename, "restart.xyz");
+    copy_restart_file(filename, output_directory_ + "restart.xyz");
     std::ofstream manifest(backup_directory_ + "/restart_manifest.txt", std::ios::app);
     manifest << filename.substr(backup_directory_.size() + 1) << '\n';
     manifest.close();

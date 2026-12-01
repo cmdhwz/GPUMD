@@ -26,6 +26,7 @@ class RunInput;
 #include "model/atom.cuh"
 #include "model/box.cuh"
 #include "model/group.cuh"
+#include "model/read_xyz.cuh"
 #include "utilities/common.cuh"
 #include "utilities/gpu_vector.cuh"
 #include "velocity.cuh"
@@ -36,6 +37,8 @@ class Run
 {
 public:
   Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {});
+  Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
+      unsigned long long seed, double initial_temperature);
 
 private:
   void execute_run_in(const RunInput& run_input);
@@ -67,6 +70,14 @@ private:
   Velocity velocity;
   Box box;
   std::vector<Group> group;
+  bool nvt_batch_ = false;
+  std::vector<Box> nvt_boxes_;
+  std::vector<int> nvt_ids_;
+  unsigned long long nvt_seed_ = 0;
+  std::vector<std::vector<Group>> nvt_groups_;
+  std::vector<std::string> nvt_directories_;
+  std::vector<std::vector<std::string>> nvt_output_commands_;
+  std::vector<int> nvt_virial_intervals_;
 
   Force force;
   Integrate integrate;

@@ -16,6 +16,8 @@
 #pragma once
 #include "action.cuh"
 #include "utilities/gpu_vector.cuh"
+#include "model/atom.cuh"
+#include "model/group.cuh"
 #include <memory>
 #include <string>
 #include <vector>
@@ -109,4 +111,25 @@ public:
 
 private:
   std::vector<std::unique_ptr<Action>> actions_;
+};
+
+class Batch_Output
+{
+public:
+  Batch_Output(const std::vector<std::vector<std::string>>& commands, const std::string& directory,
+    const Atom& batch_atom, int trajectory_index, int atoms_per_trajectory,
+    std::vector<Group>& frame_group);
+  void pre_run(int steps, double dt, Integrate& integrate, Box& box, Force& force);
+  void end_of_step(int steps, int step, double global_time, Integrate& integrate,
+    Box& box, Atom& batch_atom, Force& force);
+  void post_run(int steps, double dt, Integrate& integrate, Box& box);
+
+private:
+  Atom atom_;
+  std::vector<Group>& group_;
+  GPU_Vector<double> thermo_;
+  std::vector<std::unique_ptr<Action>> actions_;
+  std::vector<int> intervals_;
+  int trajectory_index_;
+  int batch_size_;
 };

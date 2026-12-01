@@ -24,6 +24,7 @@
 #define gpuMallocManaged hipMallocManaged
 #define gpuFree hipFree
 #define gpuMemcpy hipMemcpy
+#define gpuMemcpy2D hipMemcpy2D
 #define gpuMemcpyFromSymbol hipMemcpyFromSymbol
 #define gpuMemcpyToSymbol hipMemcpyToSymbol
 #define gpuGetSymbolAddress hipGetSymbolAddress
@@ -112,6 +113,7 @@
 #define gpuMallocManaged cudaMallocManaged
 #define gpuFree cudaFree
 #define gpuMemcpy cudaMemcpy
+#define gpuMemcpy2D cudaMemcpy2D
 #define gpuMemcpyFromSymbol cudaMemcpyFromSymbol
 #define gpuMemcpyToSymbol cudaMemcpyToSymbol
 #define gpuGetSymbolAddress cudaGetSymbolAddress

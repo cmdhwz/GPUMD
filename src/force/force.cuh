@@ -83,6 +83,12 @@ public:
   void wpe_process_command(
     const std::vector<std::string>& tokens,
     int current_number_of_atoms, const Box& box);
+  void set_nvt_batch_boxes(const std::vector<Box>& boxes, bool shared_type) {
+    nvt_batch_boxes_ = boxes;
+    nvt_shared_type_ = shared_type;
+    nvt_batch_boxes_gpu_.resize(boxes.size());
+    nvt_batch_boxes_gpu_.copy_from_host(boxes.data());
+  }
 #endif
 
   void finalize();
@@ -101,7 +107,15 @@ private:
   int wpe_batch_request_count_ = 0;
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
+    GPU_Vector<int> type;
+    Box box;
   };
+  std::vector<Box> nvt_batch_boxes_;
+  bool nvt_shared_type_ = false;
+  GPU_Vector<Box> nvt_batch_boxes_gpu_;
+  std::string nvt_model_file_;
+  WpeStageInfo nvt_reference_stage_{};
+  void check_nvt_batch_start(int real_lanes, int atoms_per_lane);
   std::vector<std::unique_ptr<WpeBatchLane>> wpe_batch_lanes_;
   GPU_Vector<int> wpe_batch_type_;
   GPU_Vector<WpeBatchPointers> wpe_batch_pointers_;

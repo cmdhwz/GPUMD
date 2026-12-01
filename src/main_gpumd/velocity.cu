@@ -29,6 +29,7 @@ If DEBUG is off, the velocities are different in different runs.
 #include "velocity.cuh"
 #include <vector>
 #include <cstring>
+#include <random>
 
 void Velocity::scale(
   const double initial_temperature,
@@ -342,6 +343,24 @@ void Velocity::initialize_cpu(
       atom.cpu_velocity_per_atom.data() + N,
       atom.cpu_velocity_per_atom.data() + N * 2);
   }
+}
+
+void Velocity::initialize_batch_cpu(
+  double initial_temperature, Atom& atom, unsigned long long seed, int trajectory_id)
+{
+  const int N = atom.number_of_atoms;
+  std::seed_seq seed_material{
+    static_cast<unsigned int>(seed), static_cast<unsigned int>(seed >> 32),
+    static_cast<unsigned int>(trajectory_id), 0x56454c4fU};
+  std::mt19937_64 generator(seed_material);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  do_velocity_correction = false;
+  for (int n = 0; n < N; ++n)
+    for (int d = 0; d < 3; ++d)
+      atom.cpu_velocity_per_atom[n + d * N] = uniform(generator);
+  correct_velocity(N, atom.cpu_mass, atom.cpu_position_per_atom, atom.cpu_velocity_per_atom);
+  scale(initial_temperature, atom.cpu_mass, atom.cpu_velocity_per_atom.data(),
+    atom.cpu_velocity_per_atom.data() + N, atom.cpu_velocity_per_atom.data() + 2 * N);
 }
 
 void Velocity::finalize()

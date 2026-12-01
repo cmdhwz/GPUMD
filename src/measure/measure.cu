@@ -70,6 +70,104 @@ The driver class dealing with measurement.
 #include <utility>
 #include <vector>
 
+Batch_Output::Batch_Output(
+  const std::vector<std::vector<std::string>>& commands, const std::string& directory,
+  const Atom& batch_atom, int trajectory_index, int atoms_per_trajectory,
+  std::vector<Group>& frame_group)
+  : group_(frame_group), trajectory_index_(trajectory_index), batch_size_(batch_atom.number_of_atoms)
+{
+  const int n = atoms_per_trajectory;
+  const int offset = trajectory_index * n;
+  if (n <= 0 || offset < 0 || offset + n > batch_size_)
+    PRINT_INPUT_ERROR("Invalid nvt_batch output layout.");
+  atom_.number_of_atoms = n;
+  atom_.cpu_atom_symbol.assign(batch_atom.cpu_atom_symbol.begin() + offset, batch_atom.cpu_atom_symbol.begin() + offset + n);
+  atom_.cpu_mass.assign(batch_atom.cpu_mass.begin() + offset, batch_atom.cpu_mass.begin() + offset + n);
+  atom_.cpu_position_per_atom.resize(3 * n);
+  atom_.cpu_velocity_per_atom.resize(3 * n);
+  atom_.mass.resize(n);
+  atom_.mass.copy_from_host(atom_.cpu_mass.data());
+  atom_.position_per_atom.resize(3 * n);
+  atom_.velocity_per_atom.resize(3 * n);
+  atom_.force_per_atom.resize(3 * n);
+  atom_.potential_per_atom.resize(n);
+  atom_.virial_per_atom.resize(9 * n);
+  thermo_.resize(8);
+  const std::string prefix = directory + "/";
+  for (const auto& command : commands) {
+    if (command.size() < 2) PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
+    int interval = 0;
+    if (!is_valid_int(command[1], &interval) || interval <= 0)
+      PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
+    std::unique_ptr<Action> action;
+    if (command[0] == "dump_thermo") {
+      auto* dump = new Dump_Thermo(command);
+      dump->set_output_directory(prefix);
+      action.reset(dump);
+    } else if (command[0] == "dump_restart") {
+      auto* dump = new Dump_Restart(command);
+      dump->set_output_directory(prefix);
+      action.reset(dump);
+    } else if (command[0] == "dump_xyz") {
+      for (size_t i = 3; i < command.size(); ++i)
+        if (command[i] == "charge" || command[i] == "bec" || command[i] == "unwrapped_position")
+          PRINT_INPUT_ERROR("nvt_batch dump_xyz does not support charge, bec, or unwrapped_position.");
+      auto tokens = command;
+      tokens[2] = prefix + tokens[2];
+      action.reset(new Dump_XYZ(tokens, group_, atom_, false));
+    } else {
+      PRINT_INPUT_ERROR("Unsupported nvt_batch output command.");
+    }
+    intervals_.push_back(interval);
+    actions_.emplace_back(std::move(action));
+  }
+}
+
+void Batch_Output::pre_run(int steps, double dt, Integrate& integrate, Box& box, Force& force)
+{
+  for (auto& action : actions_) action->pre_run(steps, dt, integrate, group_, atom_, box, force);
+}
+
+void Batch_Output::end_of_step(int steps, int step, double global_time, Integrate& integrate,
+  Box& box, Atom& batch_atom, Force& force)
+{
+  bool sample = false;
+  bool need_thermo = false;
+  for (size_t i = 0; i < actions_.size(); ++i) {
+    if ((step + 1) % intervals_[i] == 0) {
+      sample = true;
+      if (actions_[i]->action_name != "dump_restart") need_thermo = true;
+    }
+  }
+  if (!sample) return;
+  const int n = atom_.number_of_atoms;
+  const int offset = trajectory_index_ * n;
+  const size_t row_bytes = sizeof(double) * n;
+  auto copy_lane = [&](const GPU_Vector<double>& source, GPU_Vector<double>& target, int components) {
+    CHECK(gpuMemcpy2D(target.data(), row_bytes, source.data() + offset,
+      sizeof(double) * batch_size_, row_bytes, components, gpuMemcpyDeviceToDevice));
+  };
+  copy_lane(batch_atom.position_per_atom, atom_.position_per_atom, 3);
+  copy_lane(batch_atom.velocity_per_atom, atom_.velocity_per_atom, 3);
+  if (need_thermo) {
+    copy_lane(batch_atom.force_per_atom, atom_.force_per_atom, 3);
+    copy_lane(batch_atom.virial_per_atom, atom_.virial_per_atom, 9);
+    copy_lane(batch_atom.potential_per_atom, atom_.potential_per_atom, 1);
+    integrate.find_thermo(box.get_volume(), group_, atom_.mass, atom_.potential_per_atom,
+      atom_.velocity_per_atom, atom_.virial_per_atom, thermo_);
+  }
+  for (size_t i = 0; i < actions_.size(); ++i)
+    if ((step + 1) % intervals_[i] == 0)
+      actions_[i]->end_of_step(steps, step, -1, -1, global_time,
+        integrate.get_target_temperature_of_step(), integrate, box, group_, thermo_, atom_, force);
+}
+
+void Batch_Output::post_run(int steps, double dt, Integrate& integrate, Box& box)
+{
+  for (auto& action : actions_)
+    action->post_run(atom_, box, integrate, steps, dt, integrate.get_target_temperature_of_step());
+}
+
 int Measure::hac_sample_interval() const
 {
   for (const auto& action : actions_) {

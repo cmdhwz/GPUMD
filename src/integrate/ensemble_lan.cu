@@ -27,6 +27,13 @@ The Bussi-Parrinello integrator of the Langevin thermostat:
 #include <cstdlib>
 #include <cstring>
 
+static __global__ void initialize_batch_lan_states(
+  gpurandState* states, int count, unsigned long long seed)
+{
+  int n = blockDim.x * blockIdx.x + threadIdx.x;
+  if (n < count) gpurand_init(seed, n, 0, &states[n]);
+}
+
 Ensemble_LAN::Ensemble_LAN() {}
 
 Ensemble_LAN::Ensemble_LAN(
@@ -213,6 +220,14 @@ double Ensemble_LAN::get_temperature2() const
   return temperature2_;
 }
 
+void Ensemble_LAN::set_batch_rng(
+  unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory)
+{
+  batch_seed_ = seed;
+  batch_trajectory_ids_ = trajectory_ids;
+  batch_atoms_ = atoms_per_trajectory;
+}
+
 void Ensemble_LAN::initialize_run(
   const double, Atom& atom, Box&, const std::vector<Group>& group)
 {
@@ -226,8 +241,18 @@ void Ensemble_LAN::initialize_run(
     const int number_of_atoms = atom.number_of_atoms;
     curand_states.resize(number_of_atoms);
     int grid_size = (number_of_atoms - 1) / 128 + 1;
-    initialize_curand_states<<<grid_size, 128>>>(
-      curand_states.data(), number_of_atoms, rand());
+    if (batch_trajectory_ids_.empty()) {
+      initialize_curand_states<<<grid_size, 128>>>(
+        curand_states.data(), number_of_atoms, rand());
+    } else {
+      if (batch_atoms_ <= 0 || batch_trajectory_ids_.size() * size_t(batch_atoms_) != size_t(number_of_atoms))
+        PRINT_INPUT_ERROR("Invalid nvt_batch Langevin RNG layout.");
+      for (size_t i = 0; i < batch_trajectory_ids_.size(); ++i) {
+        const unsigned long long seed = batch_seed_ + static_cast<unsigned long long>(batch_trajectory_ids_[i]);
+        initialize_batch_lan_states<<<(batch_atoms_ - 1) / 128 + 1, 128>>>(
+          curand_states.data() + i * batch_atoms_, batch_atoms_, seed);
+      }
+    }
     GPU_CHECK_KERNEL
     return;
   }
@@ -524,7 +549,7 @@ void Ensemble_LAN::compute2(
 
     integrate_nvt_lan_half(atom.mass, atom.velocity_per_atom);
 
-    find_thermo(
+    if (batch_trajectory_ids_.empty()) find_thermo(
       box.get_volume(),
       group,
       atom.mass,

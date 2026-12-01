@@ -32,6 +32,7 @@ public:
 
   double get_temperature1() const;
   double get_temperature2() const;
+  void set_batch_rng(unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory);
 
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
@@ -97,4 +98,7 @@ private:
   RunMode run_mode_ = RunMode::NONE;
   double temperature1_ = 0.0;
   double temperature2_ = 0.0;
+  unsigned long long batch_seed_ = 0;
+  std::vector<int> batch_trajectory_ids_;
+  int batch_atoms_ = 0;
 };

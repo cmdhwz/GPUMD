@@ -35,6 +35,8 @@ Run simulation according to the inputs in the run.in file.
 #include "utilities/run_input.cuh"
 #include "velocity.cuh"
 #include <chrono>
+#include <algorithm>
+#include <climits>
 
 static __global__ void gpu_find_largest_v2(
   int N, int number_of_rounds, double* g_vx, double* g_vy, double* g_vz, double* g_v2_max)
@@ -120,6 +122,74 @@ static bool parse_initial_replicate(
   return false;
 }
 
+Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
+         unsigned long long seed, double initial_temperature)
+  : nvt_batch_(true), nvt_ids_(ids), nvt_seed_(seed)
+{
+  for (const auto& line : run_input.lines()) {
+    const auto& t = line.tokens;
+    if (t.empty()) continue;
+    if (t[0] == "dump_xyz" || t[0] == "dump_thermo" || t[0] == "dump_restart") {
+      nvt_output_commands_.push_back(t);
+      if (t[0] != "dump_restart") {
+        int interval = 0;
+        if (t.size() < 2 || !is_valid_int(t[1], &interval) || interval <= 0)
+          PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
+        nvt_virial_intervals_.push_back(interval);
+      }
+    }
+  }
+  const int n = inputs.front().number_of_atoms;
+  if (n < 2 || inputs.size() > static_cast<size_t>(INT_MAX / 9 / n)) PRINT_INPUT_ERROR("Invalid nvt_batch atom count.");
+  const int total = n * inputs.size();
+  atom.number_of_atoms = total;
+  atom.cpu_atom_symbol.resize(total);
+  atom.cpu_type.resize(total);
+  atom.cpu_mass.resize(total);
+  atom.cpu_charge.resize(total);
+  atom.cpu_position_per_atom.resize(3 * total);
+  atom.cpu_velocity_per_atom.resize(3 * total);
+  for (size_t b = 0; b < inputs.size(); ++b) {
+    Atom frame;
+    Box cell{};
+    std::vector<Group> frame_group;
+    int has_velocity = 0;
+    int types = 0;
+    initialize_batch_frame(run_input, inputs[b], has_velocity, types, cell, frame_group, frame);
+    if (frame.number_of_atoms != n) PRINT_INPUT_ERROR("Inconsistent nvt_batch atom count.");
+    if (!has_velocity) velocity.initialize_batch_cpu(initial_temperature, frame, nvt_seed_, ids[b]);
+    if (b == 0) number_of_types = types;
+    if (types != number_of_types) PRINT_INPUT_ERROR("Inconsistent nvt_batch potential types.");
+    cell.set_is_orthogonal();
+    nvt_boxes_.push_back(cell);
+    nvt_directories_.push_back(inputs[b].output_dir);
+    nvt_groups_.push_back(std::move(frame_group));
+    const int offset = b * n;
+    std::copy(frame.cpu_atom_symbol.begin(), frame.cpu_atom_symbol.end(), atom.cpu_atom_symbol.begin() + offset);
+    std::copy(frame.cpu_type.begin(), frame.cpu_type.end(), atom.cpu_type.begin() + offset);
+    std::copy(frame.cpu_mass.begin(), frame.cpu_mass.end(), atom.cpu_mass.begin() + offset);
+    std::copy(frame.cpu_charge.begin(), frame.cpu_charge.end(), atom.cpu_charge.begin() + offset);
+    for (int d = 0; d < 3; ++d) {
+      std::copy_n(frame.cpu_position_per_atom.begin() + d * n, n, atom.cpu_position_per_atom.begin() + d * total + offset);
+      std::copy_n(frame.cpu_velocity_per_atom.begin() + d * n, n, atom.cpu_velocity_per_atom.begin() + d * total + offset);
+    }
+  }
+  box = nvt_boxes_.front();
+  box.batch_mode = true;
+  box.batch_count = inputs.size();
+  atom.cpu_type_size.assign(number_of_types, 0);
+  for (int type : atom.cpu_type) ++atom.cpu_type_size[type];
+  first_potential_filename_ = get_first_potential_filename(run_input);
+  allocate_memory_gpu(group, atom, thermo);
+#ifdef GPUMD_WPE_ENABLED
+  bool shared_type = true;
+  for (size_t b = 1; b < inputs.size(); ++b)
+    if (!std::equal(atom.cpu_type.begin(), atom.cpu_type.begin() + n, atom.cpu_type.begin() + b * n)) shared_type = false;
+  force.set_nvt_batch_boxes(nvt_boxes_, shared_type);
+#endif
+  execute_run_in(run_input);
+}
+
 Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file)
 {
   print_line_1();
@@ -189,6 +259,7 @@ void Run::execute_run_in(const RunInput& run_input)
         continue;
       }
       first_effective_command = false;
+      if (nvt_batch_ && (tokens[0] == "velocity" || tokens[0] == "dump_xyz" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) continue;
       parse_one_keyword(tokens, run_input);
     }
   }
@@ -236,18 +307,31 @@ void Run::compute_force()
 
 void Run::perform_a_run(const int number_of_steps)
 {
+  if (nvt_batch_) integrate.set_batch_rng(nvt_seed_, nvt_ids_, atom.number_of_atoms / box.batch_count);
   integrate.initialize(time_step, atom, box, group);
-  measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
+  std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
+  if (nvt_batch_) {
+    for (int b = 0; b < box.batch_count; ++b) {
+      batch_outputs.emplace_back(new Batch_Output(nvt_output_commands_, nvt_directories_[b], atom,
+        b, atom.number_of_atoms / box.batch_count, nvt_groups_[b]));
+    }
+  } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
   if (box.batch_mode) box.batch_sample_virial = false;
   // setup force for the first integrate step
   compute_force();
-  atom.update_unwrapped_position(box);
-  measure.setup_force(time_step, integrate, group, atom, box, force);
+  if (box.batch_mode) CHECK(gpuDeviceSynchronize());
+  if (nvt_batch_) {
+    for (int b = 0; b < box.batch_count; ++b)
+      batch_outputs[b]->pre_run(number_of_steps, time_step, integrate, nvt_boxes_[b], force);
+  }
+  if (!nvt_batch_) {
+    atom.update_unwrapped_position(box);
+    measure.setup_force(time_step, integrate, group, atom, box, force);
+  }
 
   double initial_time_step = time_step;
 
-  if (box.batch_mode) CHECK(gpuDeviceSynchronize());
   const auto time_begin = std::chrono::high_resolution_clock::now();
 
   const int batch_hac_interval = box.batch_mode ? measure.hac_sample_interval() : 0;
@@ -261,23 +345,32 @@ void Run::perform_a_run(const int number_of_steps)
 
     integrate.compute1(time_step, step, number_of_steps, group, box, atom, thermo);
 
-    measure.post_integrate1(step, time_step, integrate, group, atom, box, force);
+    if (!nvt_batch_) measure.post_integrate1(step, time_step, integrate, group, atom, box, force);
 
     force.advance_temperature();
 
     if (box.batch_mode) {
-      box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
+      if (nvt_batch_) {
+        box.batch_sample_virial = false;
+        for (int interval : nvt_virial_intervals_)
+          if ((step + 1) % interval == 0) box.batch_sample_virial = true;
+      } else box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
     }
-    measure.pre_force(step, time_step, integrate, group, atom, box, force);
+    if (!nvt_batch_) measure.pre_force(step, time_step, integrate, group, atom, box, force);
     compute_force();
 
-    atom.update_unwrapped_position(box);
-    measure.post_force(step, time_step, integrate, group, atom, box, force);
+    if (!nvt_batch_) {
+      atom.update_unwrapped_position(box);
+      measure.post_force(step, time_step, integrate, group, atom, box, force);
+    }
 
     integrate.compute2(time_step, step, number_of_steps, group, box, atom, thermo, force);
-    atom.update_unwrapped_position(box);
+    if (!nvt_batch_) atom.update_unwrapped_position(box);
 
-    measure.end_of_step(
+    if (nvt_batch_) {
+      for (int b = 0; b < box.batch_count; ++b)
+        batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force);
+    } else measure.end_of_step(
       number_of_steps,
       step,
       integrate.get_fixed_group(),
@@ -308,7 +401,10 @@ void Run::perform_a_run(const int number_of_steps)
   printf("Speed of this run = %g atom*step/second.\n", run_speed);
   print_line_2();
 
-  measure.post_run(
+  if (nvt_batch_) {
+    for (int b = 0; b < box.batch_count; ++b)
+      batch_outputs[b]->post_run(number_of_steps, time_step, integrate, nvt_boxes_[b]);
+  } else measure.post_run(
     atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
 
   integrate.finalize(atom, box);

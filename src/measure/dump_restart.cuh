@@ -25,6 +25,7 @@ class Dump_Restart : public Action
 {
 public:
   Dump_Restart(const std::vector<std::string>& tokens);
+  void set_output_directory(const std::string& directory);
   void parse(const std::vector<std::string>& tokens);
   virtual void pre_run(
     const int number_of_steps,
@@ -58,6 +59,7 @@ public:
     const double temperature);
 
 private:
+  std::string output_directory_;
   bool dump_ = false;
   bool backup_ = false;
   int dump_interval_ = 1;

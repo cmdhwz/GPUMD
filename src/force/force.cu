@@ -29,6 +29,7 @@ The driver class calculating force and related quantities.
 #include <climits>
 #ifdef GPUMD_WPE_ENABLED
 #include "wpe_adapter.cuh"
+#include <cmath>
 #endif
 #include "ilp_nep.cuh"
 #include "ilp_tmd_sw.cuh"
@@ -222,6 +223,7 @@ void Force::parse_potential(
   }
   std::unique_ptr<Potential> wpe_potential(new WpePotential(
     tokens[1].c_str(), box.batch_mode ? number_of_atoms / box.batch_count : number_of_atoms));
+  if (!nvt_batch_boxes_.empty()) nvt_model_file_ = tokens[1];
   potentials.push_back(std::move(wpe_potential));
   return;
 #else
@@ -275,22 +277,35 @@ void Force::wpe_process_command(
   WpeStageInfo stage{};
   const int n = box.batch_mode ? current_number_of_atoms / box.batch_count : current_number_of_atoms;
   if (wpe_stage_state_.process_command(tokens, n, stage)) {
+    if (!nvt_batch_boxes_.empty()) {
+      nvt_reference_stage_ = stage;
+      nvt_reference_stage_.ensemble_name = "nvt_lan";
+      nvt_reference_stage_.pimd_beads = 0;
+      nvt_reference_stage_.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+    }
     if (box.batch_mode) {
       if (box.batch_count > 128) {
         fprintf(stderr, "WPE nve_batch received %d trajectories; the maximum is 128.\n", box.batch_count);
         PRINT_INPUT_ERROR("WPE nve_batch supports at most 128 trajectories.");
       }
-      wpe_batch_request_count_ = box.batch_count == 1 ? 1 : box.batch_count + box.batch_count % 2;
-      stage.ensemble_name = box.batch_count > 1 ? "pimd" : "nve";
-      stage.pimd_beads = box.batch_count > 1 ? wpe_batch_request_count_ : 0;
+      const bool queued = box.batch_count > 1;
+      wpe_batch_request_count_ = queued ? box.batch_count + box.batch_count % 2 : 1;
+      if (queued) stage.ensemble_name = "pimd";
+      else if (nvt_batch_boxes_.empty()) stage.ensemble_name = "nve";
+      stage.pimd_beads = queued ? wpe_batch_request_count_ : 0;
       stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
-      if (box.batch_count > 1)
+      if (!nvt_batch_boxes_.empty() && queued)
+        printf("Experimental WPE nvt_batch: %d independent NVT trajectories requesting %d WPE PIMD force lanes.\n",
+               box.batch_count, wpe_batch_request_count_);
+      else if (!nvt_batch_boxes_.empty())
+        printf("Experimental WPE nvt_batch: one NVT trajectory using ordinary WPE force evaluation.\n");
+      else if (box.batch_count > 1)
         printf("Experimental WPE nve_batch: %d independent NVE trajectories requesting %d WPE PIMD force lanes.\n",
                box.batch_count, wpe_batch_request_count_);
     }
     gpumd_wpe_activate_stage(potentials, stage);
     if (box.batch_mode) {
-      if (box.batch_count == 1)
+      if (box.batch_count == 1 && nvt_batch_boxes_.empty())
         printf("Experimental WPE nve_batch: one independent NVE trajectory using ordinary WPE force evaluation.\n");
     }
   }
@@ -357,10 +372,9 @@ static __device__ double wrap_fractional(double s, int* image)
   return wrapped < 1.0 ? wrapped : nextafter(1.0, 0.0);
 }
 
-static __global__ void gpu_apply_pbc(
-  int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image)
+static __device__ void apply_pbc_atom(
+  int n, int N, const Box& box, double* g_x, double* g_y, double* g_z, int* g_position_image)
 {
-  int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n < N) {
     double x = g_x[n];
     double y = g_y[n];
@@ -380,6 +394,22 @@ static __global__ void gpu_apply_pbc(
     g_z[n] = box.cpu_h[6] * sx + box.cpu_h[7] * sy + box.cpu_h[8] * sz;
   }
 }
+
+static __global__ void gpu_apply_pbc(
+  int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image)
+{
+  apply_pbc_atom(blockIdx.x * blockDim.x + threadIdx.x, N, box, g_x, g_y, g_z, g_position_image);
+}
+
+#ifdef GPUMD_WPE_ENABLED
+static __global__ void gpu_apply_nvt_batch_pbc(int n, int total, const Box* boxes, double* position)
+{
+  const int lane = blockIdx.y;
+  const int offset = lane * n;
+  apply_pbc_atom(blockIdx.x * blockDim.x + threadIdx.x, n, boxes[lane],
+    position + offset, position + total + offset, position + 2 * total + offset, nullptr);
+}
+#endif
 
 static __global__ void gpu_average_properties(
   int N, double* g_potential, double* g_force, double* g_virial, double denominator)
@@ -429,6 +459,13 @@ void Force::prepare_compute(
   box.set_is_orthogonal();
 
   if (!is_fcp) {
+#ifdef GPUMD_WPE_ENABLED
+    if (!nvt_batch_boxes_.empty()) {
+      const int n = number_of_atoms / box.batch_count;
+      gpu_apply_nvt_batch_pbc<<<dim3((n - 1) / 128 + 1, box.batch_count), 128>>>(
+        n, number_of_atoms, nvt_batch_boxes_gpu_.data(), position_per_atom.data());
+    } else
+#endif
     gpu_apply_pbc<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
       number_of_atoms,
       box,
@@ -541,16 +578,52 @@ static __global__ void wpe_batch_unpack(
   }
 }
 
+// Check the first queued force evaluation before any thermostat or Verlet update.
+// WPE owns the queue and its periodic neighbor and reciprocal-space caches.
+void Force::check_nvt_batch_start(const int real_lanes, const int n)
+{
+  auto compare = [n](const char* quantity, int lane, GPU_Vector<double>& batched,
+                     GPU_Vector<double>& single) {
+    std::vector<double> actual(batched.size()), expected(single.size());
+    batched.copy_to_host(actual.data());
+    single.copy_to_host(expected.data());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      const double tolerance = 1e-3 + 1e-4 * std::abs(expected[i]);
+      if (!std::isfinite(actual[i]) || !std::isfinite(expected[i]) ||
+          std::abs(actual[i] - expected[i]) > tolerance) {
+        fprintf(stderr, "nvt_batch lane %d, atom %zu, %s component %zu: queued %.10g, single %.10g\n",
+          lane + 1, i % n + 1, quantity, i / n, actual[i], expected[i]);
+        PRINT_INPUT_ERROR("WPE queued and single-cell evaluations disagree at the initial geometry.");
+      }
+    }
+  };
+  for (int b = 0; b < real_lanes; ++b) {
+    auto& lane = *wpe_batch_lanes_[b];
+    GPU_Vector<double> pe(n, 0.0), force(3 * n, 0.0), virial(9 * n, 0.0);
+    WpePotential single(nvt_model_file_.c_str(), n);
+    single.activate_wpe_stage(nvt_reference_stage_);
+    CHECK(gpuDeviceSynchronize());
+    single.compute(lane.box, nvt_shared_type_ ? wpe_batch_type_ : lane.type, lane.position, pe, force, virial);
+    CHECK(gpuDeviceSynchronize());
+    compare("force", b, lane.force, force);
+    compare("potential", b, lane.potential, pe);
+    compare("virial", b, lane.virial, virial);
+  }
+  printf("nvt_batch: initial WPE force, potential and atomic virial checked for %d trajectories.\n", real_lanes);
+}
+
 void Force::compute_wpe_batch(
   Box& box, GPU_Vector<double>& position, GPU_Vector<int>& type,
   GPU_Vector<double>& pe, GPU_Vector<double>& force, GPU_Vector<double>& virial)
 {
   const int total = type.size(), n = total / box.batch_count;
   if (box.batch_count == 1) {
-    potentials[0]->compute(box, type, position, pe, force, virial);
+    Box& lane_box = nvt_batch_boxes_.empty() ? box : nvt_batch_boxes_[0];
+    potentials[0]->compute(lane_box, type, position, pe, force, virial);
     return;
   }
-  if (wpe_batch_lanes_.empty()) {
+  const bool first_evaluation = wpe_batch_lanes_.empty();
+  if (first_evaluation) {
     std::vector<WpeBatchPointers> pointers;
     wpe_batch_type_.resize(n);
     wpe_batch_type_.copy_from_device(type.data(), n);
@@ -560,6 +633,14 @@ void Force::compute_wpe_batch(
       lane->potential.resize(n);
       lane->force.resize(3 * n);
       lane->virial.resize(9 * n);
+      if (!nvt_batch_boxes_.empty()) {
+        const int source = b < box.batch_count ? b : box.batch_count - 1;
+        if (!nvt_shared_type_) {
+          lane->type.resize(n);
+          lane->type.copy_from_device(type.data() + source * n, n);
+        }
+        lane->box = nvt_batch_boxes_[source];
+      }
       pointers.push_back({lane->position.data(), lane->potential.data(),
                           lane->force.data(), lane->virial.data()});
       wpe_batch_lanes_.push_back(std::move(lane));
@@ -574,9 +655,14 @@ void Force::compute_wpe_batch(
   CHECK(gpuDeviceSynchronize());
   for (int b = 0; b < wpe_batch_request_count_; ++b) {
     auto& lane = *wpe_batch_lanes_[b];
-    potentials[0]->compute(box, wpe_batch_type_, lane.position, lane.potential, lane.force, lane.virial);
+    if (nvt_batch_boxes_.empty())
+      potentials[0]->compute(box, wpe_batch_type_, lane.position, lane.potential, lane.force, lane.virial);
+    else
+      potentials[0]->compute(lane.box, nvt_shared_type_ ? wpe_batch_type_ : lane.type, lane.position, lane.potential, lane.force, lane.virial);
   }
   CHECK(gpuDeviceSynchronize());
+  if (first_evaluation && !nvt_batch_boxes_.empty())
+    check_nvt_batch_start(box.batch_count, n);
   wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
     n, total, wpe_batch_pointers_.data(), box.batch_sample_virial,
     pe.data(), force.data(), virial.data());

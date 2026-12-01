@@ -54,6 +54,14 @@ bool Integrate::has_ensemble() const
   return ensemble_ != nullptr;
 }
 
+void Integrate::set_batch_rng(
+  unsigned long long seed, const std::vector<int>& trajectory_ids, int atoms_per_trajectory)
+{
+  Ensemble_LAN* lan = dynamic_cast<Ensemble_LAN*>(ensemble_.get());
+  if (!lan) PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
+  lan->set_batch_rng(seed, trajectory_ids, atoms_per_trajectory);
+}
+
 EnsembleType Integrate::get_type() const
 {
   return type;
