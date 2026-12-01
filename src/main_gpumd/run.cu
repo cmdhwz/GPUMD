@@ -120,7 +120,7 @@ static bool parse_initial_replicate(
   return false;
 }
 
-Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<int>& batch_steps, double batch_temperature, const std::string& reference_file)
+Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file)
 {
   print_line_1();
   printf("Started initializing positions and related parameters.\n");
@@ -135,7 +135,7 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
     initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
     box.batch_mode = true;
     box.batch_count = batch_files.size();
-    atom.batch_steps = batch_steps;
+    atom.batch_outputs = batch_outputs;
     integrate.set_batch_temperature(batch_temperature);
   }
   first_potential_filename_ = get_first_potential_filename(run_input);

@@ -98,6 +98,7 @@ public:
 private:
 #ifdef GPUMD_WPE_ENABLED
   WpeGpumdStageState wpe_stage_state_;
+  int wpe_batch_request_count_ = 0;
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
   };

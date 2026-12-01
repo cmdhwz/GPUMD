@@ -26,7 +26,6 @@ Calculate the heat current autocorrelation (HAC) function.
 #include <cstdio>
 
 #define NUM_OF_HEAT_COMPONENTS 5
-#define FILE_NAME_LENGTH 200
 #define DIM 3
 
 // Allocate memory for recording heat current data
@@ -221,13 +220,8 @@ void HAC::post_run(
     const double* hac_cpu = correlations.data() + lane * stride;
     find_rtc(Nc, factor, hac_cpu, rtc.data());
 
-    char filename[FILE_NAME_LENGTH];
-    if (atom.batch_steps.empty()) {
-      std::snprintf(filename, sizeof(filename), "hac.out");
-    } else {
-      std::snprintf(filename, sizeof(filename), "hac_step_%010d.out", atom.batch_steps[lane]);
-    }
-    FILE* fid = my_fopen(filename, atom.batch_steps.empty() ? "a" : "w");
+    const std::string filename = atom.batch_outputs.empty() ? "hac.out" : atom.batch_outputs[lane];
+    FILE* fid = my_fopen(filename.c_str(), atom.batch_outputs.empty() ? "a" : "w");
     const int number_of_output_data = Nc / output_interval;
     for (int nd = 0; nd < number_of_output_data; nd++) {
       const int nc = nd * output_interval;

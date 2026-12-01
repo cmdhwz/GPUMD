@@ -276,16 +276,22 @@ void Force::wpe_process_command(
   const int n = box.batch_mode ? current_number_of_atoms / box.batch_count : current_number_of_atoms;
   if (wpe_stage_state_.process_command(tokens, n, stage)) {
     if (box.batch_mode) {
+      if (box.batch_count > 128) {
+        fprintf(stderr, "WPE nve_batch received %d trajectories; the maximum is 128.\n", box.batch_count);
+        PRINT_INPUT_ERROR("WPE nve_batch supports at most 128 trajectories.");
+      }
+      wpe_batch_request_count_ = box.batch_count == 1 ? 1 : box.batch_count + box.batch_count % 2;
       stage.ensemble_name = box.batch_count > 1 ? "pimd" : "nve";
-      stage.pimd_beads = box.batch_count > 1 ? box.batch_count : 0;
+      stage.pimd_beads = box.batch_count > 1 ? wpe_batch_request_count_ : 0;
       stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+      if (box.batch_count > 1)
+        printf("Experimental WPE nve_batch: %d independent NVE trajectories requesting %d WPE PIMD force lanes.\n",
+               box.batch_count, wpe_batch_request_count_);
     }
     gpumd_wpe_activate_stage(potentials, stage);
     if (box.batch_mode) {
       if (box.batch_count == 1)
         printf("Experimental WPE nve_batch: one independent NVE trajectory using ordinary WPE force evaluation.\n");
-      else
-        printf("Experimental WPE nve_batch: %d independent NVE trajectories requesting the WPE PIMD force queue.\n", box.batch_count);
     }
   }
 }
@@ -505,11 +511,11 @@ void Force::compute_one_potential(
 
 #ifdef GPUMD_WPE_ENABLED
 static __global__ void wpe_batch_pack(
-  int n, int total, const double* position, const WpeBatchPointers* lanes)
+  int n, int total, int real_lanes, const double* position, const WpeBatchPointers* lanes)
 {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
-    int j = blockIdx.y * n + i;
+    int j = (blockIdx.y < real_lanes ? blockIdx.y : real_lanes - 1) * n + i;
     WpeBatchPointers lane = lanes[blockIdx.y];
     lane.potential[i] = 0;
     for (int k = 0; k < 3; ++k) {
@@ -548,7 +554,7 @@ void Force::compute_wpe_batch(
     std::vector<WpeBatchPointers> pointers;
     wpe_batch_type_.resize(n);
     wpe_batch_type_.copy_from_device(type.data(), n);
-    for (int b = 0; b < box.batch_count; ++b) {
+    for (int b = 0; b < wpe_batch_request_count_; ++b) {
       std::unique_ptr<WpeBatchLane> lane(new WpeBatchLane);
       lane->position.resize(3 * n);
       lane->potential.resize(n);
@@ -558,15 +564,15 @@ void Force::compute_wpe_batch(
                           lane->force.data(), lane->virial.data()});
       wpe_batch_lanes_.push_back(std::move(lane));
     }
-    wpe_batch_pointers_.resize(box.batch_count);
+    wpe_batch_pointers_.resize(wpe_batch_request_count_);
     wpe_batch_pointers_.copy_from_host(pointers.data());
   }
-  wpe_batch_pack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
-    n, total, position.data(), wpe_batch_pointers_.data());
+  wpe_batch_pack<<<dim3((n + 127) / 128, wpe_batch_request_count_), 128>>>(
+    n, total, box.batch_count, position.data(), wpe_batch_pointers_.data());
   GPU_CHECK_KERNEL
   // The WPE ABI does not expose its streams; synchronize only at batch boundaries.
   CHECK(gpuDeviceSynchronize());
-  for (int b = 0; b < box.batch_count; ++b) {
+  for (int b = 0; b < wpe_batch_request_count_; ++b) {
     auto& lane = *wpe_batch_lanes_[b];
     potentials[0]->compute(box, wpe_batch_type_, lane.position, lane.potential, lane.force, lane.virial);
   }

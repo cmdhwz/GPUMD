@@ -22,7 +22,6 @@
 #include "utilities/read_file.cuh"
 #include <algorithm>
 #include <cmath>
-#include <climits>
 #include <cerrno>
 #include <regex>
 #include <fstream>
@@ -31,6 +30,15 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 void print_welcome_information();
 
@@ -80,42 +88,66 @@ static bool execute_nve_batch(const RunInput& input)
   if (potentials != 1 || ensembles != 1 || runs != 1 || hacs != 1 || timesteps > 1 || kspaces > 1)
     PRINT_INPUT_ERROR("nve_batch requires one potential, ensemble nve, compute_hac and run, and at most one time_step.");
   const std::string directory = command->tokens[2];
-  std::vector<std::pair<int, std::string>> files;
-  const std::regex pattern("^restart_step_([0-9]{10})\\.xyz$");
-  const std::string manifest_path = directory + "/restart_manifest.txt";
-  std::ifstream manifest(manifest_path);
-  if (!manifest) PRINT_INPUT_ERROR(("Cannot open restart backup manifest: " + manifest_path).c_str());
-  std::string name;
-  while (std::getline(manifest, name)) {
-    if (manifest.eof()) PRINT_INPUT_ERROR("Incomplete restart backup manifest entry.");
-    if (!name.empty() && name.back() == '\r') name.pop_back();
-    std::smatch match;
-    if (!std::regex_match(name, match, pattern))
-      PRINT_INPUT_ERROR("Invalid entry in restart backup manifest.");
-    const std::string digits = match[1].str();
+  std::vector<std::string> names;
+#ifdef _WIN32
+  WIN32_FIND_DATAA entry;
+  HANDLE search = FindFirstFileA((directory + "/*").c_str(), &entry);
+  if (search == INVALID_HANDLE_VALUE)
+    PRINT_INPUT_ERROR(("Cannot read restart directory: " + directory).c_str());
+  do {
+    const std::string name = entry.cFileName;
+    if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".xyz") == 0 &&
+        !(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+      names.push_back(name);
+  } while (FindNextFileA(search, &entry));
+  const DWORD search_error = GetLastError();
+  FindClose(search);
+  if (search_error != ERROR_NO_MORE_FILES)
+    PRINT_INPUT_ERROR(("Failed to enumerate restart directory: " + directory).c_str());
+#else
+  DIR* dir = opendir(directory.c_str());
+  if (!dir) PRINT_INPUT_ERROR(("Cannot read restart directory: " + directory).c_str());
+  for (;;) {
     errno = 0;
-    const long long step = std::strtoll(digits.c_str(), nullptr, 10);
-    if (errno || step <= 0 || step > INT_MAX)
-      PRINT_INPUT_ERROR("Invalid restart backup step number.");
+    struct dirent* entry = readdir(dir);
+    if (!entry) {
+      const int read_error = errno;
+      closedir(dir);
+      if (read_error) PRINT_INPUT_ERROR(("Failed to enumerate restart directory: " + directory).c_str());
+      break;
+    }
+    const std::string name = entry->d_name;
+    if (name.size() < 4 || name.compare(name.size() - 4, 4, ".xyz") != 0) continue;
+    const std::string path = directory + "/" + name;
+    struct stat info;
+    if (stat(path.c_str(), &info) != 0)
+      PRINT_INPUT_ERROR(("Cannot inspect restart file: " + path).c_str());
+    if (S_ISREG(info.st_mode)) names.push_back(name);
+  }
+#endif
+  std::sort(names.begin(), names.end());
+  if (names.empty()) PRINT_INPUT_ERROR(("No .xyz files in restart directory: " + directory).c_str());
+  const std::regex pattern("^restart_step_([0-9]{10})\\.xyz$");
+  std::vector<std::string> files, outputs;
+  for (const auto& name : names) {
     const std::string path = directory + "/" + name;
     std::ifstream backup(path, std::ios::binary);
-    if (!backup) PRINT_INPUT_ERROR(("Missing or unreadable restart backup: " + path).c_str());
-    files.emplace_back(static_cast<int>(step), path);
+    if (!backup) PRINT_INPUT_ERROR(("Unreadable restart file: " + path).c_str());
+    std::smatch match;
+    std::string output = std::regex_match(name, match, pattern)
+      ? "hac_step_" + match[1].str() + ".out"
+      : "hac_file_" + name.substr(0, name.size() - 4) + ".out";
+    if (output.size() > 255) output = "hac_index_" + std::to_string(files.size()) + ".out";
+    printf("nve_batch: %s -> %s\n", path.c_str(), output.c_str());
+    outputs.push_back(output);
+    files.push_back(path);
   }
-  if (manifest.bad()) PRINT_INPUT_ERROR("Failed to read restart backup manifest.");
-  std::sort(files.begin(), files.end());
-  if (files.empty()) PRINT_INPUT_ERROR("Restart backup manifest is empty.");
-  for (size_t i = 1; i < files.size(); ++i)
-    if (files[i-1].first == files[i].first) PRINT_INPUT_ERROR("Duplicate restart backup step number.");
   RunInput batch_input(lines);
   for (size_t first = 0; first < files.size(); first += batch_size) {
-    std::vector<std::string> paths;
-    std::vector<int> steps;
-    for (size_t i = first; i < files.size() && i - first < static_cast<size_t>(batch_size); ++i) {
-      steps.push_back(files[i].first);
-      paths.push_back(files[i].second);
-    }
-    Run run(batch_input, paths, steps, temperature, files.front().second);
+    const size_t last = std::min(first + static_cast<size_t>(batch_size), files.size());
+    std::vector<std::string> paths(files.begin() + first, files.begin() + last);
+    std::vector<std::string> output_names(outputs.begin() + first, outputs.begin() + last);
+    Run run(batch_input, paths, output_names, temperature, files.front());
   }
   return true;
 }
