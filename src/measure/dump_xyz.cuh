@@ -26,6 +26,7 @@ class Group;
 class Dump_XYZ : public Action
 {
 public:
+  bool writes_force() const { return quantities.has_force_; }
   Dump_XYZ(
     const std::vector<std::string>& tokens,
     const std::vector<Group>& groups,

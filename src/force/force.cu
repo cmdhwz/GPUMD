@@ -493,7 +493,7 @@ void Force::prepare_compute(
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + number_of_atoms * 2,
     box.needs_potential() ? potential_per_atom.data() : nullptr,
-    (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
+    (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }
 
@@ -573,14 +573,14 @@ static __global__ void wpe_batch_pack(
 }
 
 static __global__ void wpe_batch_unpack(
-  int n, int total, const WpeBatchPointers* lanes, bool sample_virial,
+  int n, int total, const WpeBatchPointers* lanes, bool copy_potential, bool sample_virial,
   double* out_pe, double* out_force, double* out_virial)
 {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
     int j = blockIdx.y * n + i;
     WpeBatchPointers lane = lanes[blockIdx.y];
-    out_pe[j] = lane.potential[i];
+    if (copy_potential) out_pe[j] = lane.potential[i];
     for (int k = 0; k < 3; ++k) out_force[k * total + j] = lane.force[k * n + i];
     if (sample_virial)
       for (int k = 0; k < 9; ++k) out_virial[k * total + j] = lane.virial[k * n + i];
@@ -781,7 +781,7 @@ void Force::compute_wpe_batch(
   if (compare_batch)
     check_wpe_batch(buffers, box.batch_count, n);
   wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
-    n, total, buffers.pointers.data(), box.batch_sample_virial,
+    n, total, buffers.pointers.data(), nvt_batch_boxes_.empty() || box.batch_sample_virial, box.batch_sample_virial,
     pe.data(), force.data(), virial.data());
   GPU_CHECK_KERNEL
 }

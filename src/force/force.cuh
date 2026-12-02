@@ -87,11 +87,12 @@ public:
     const std::vector<std::string>& tokens,
     int current_number_of_atoms, const Box& box);
   void set_nve_batch_native(bool enabled) { use_native_batch_ = enabled; }
-  void set_nvt_batch_info(const std::vector<Box>& boxes, bool wpe_queue_compatible) {
+  bool set_nvt_batch_info(const std::vector<Box>& boxes, bool wpe_queue_compatible) {
     nvt_batch_boxes_ = boxes;
     use_native_batch_ =
       boxes.size() > 1 &&
       (!wpe_queue_compatible || boxes.size() > static_cast<size_t>(WPE_MAX_QUEUE_LANES));
+    return use_native_batch_;
   }
 #endif
 

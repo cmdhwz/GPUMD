@@ -81,7 +81,6 @@ private:
   std::vector<std::vector<Group>> nvt_groups_;
   std::vector<std::string> nvt_directories_;
   std::vector<std::vector<std::string>> nvt_output_commands_;
-  std::vector<int> nvt_virial_intervals_;
 
   Force force;
   Integrate integrate;

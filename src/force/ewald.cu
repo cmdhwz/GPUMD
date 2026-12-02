@@ -37,7 +37,7 @@ void Ewald::initialize(const float alpha_input)
 {
   alpha = alpha_input;
   alpha_factor = 0.25f / (alpha * alpha);
-  nve_k_valid_ = false;
+  batch_k_valid_ = false;
   het_initialized_ = false;
   het_total_kpoints_ = 0;
   kx.resize(num_kpoints_max);
@@ -396,29 +396,33 @@ static __global__ void find_force_charge_reciprocal_space_het(
       const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
       const float GSE = G * (S_real * cos_kr - S_imag * sin_kr);
       const float qGSE = q * GSE;
-      temp_energy_sum += qGSE;
-      const float alpha_k_factor = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
-      temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx);
-      temp_virial_sum[1] += qGSE * (1.0f - alpha_k_factor * ky * ky);
-      temp_virial_sum[2] += qGSE * (1.0f - alpha_k_factor * kz * kz);
-      temp_virial_sum[3] -= qGSE * (alpha_k_factor * kx * ky);
-      temp_virial_sum[4] -= qGSE * (alpha_k_factor * ky * kz);
-      temp_virial_sum[5] -= qGSE * (alpha_k_factor * kz * kx);
+      if (g_pe) temp_energy_sum += qGSE;
+      if (g_virial) {
+        const float alpha_k_factor = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
+        temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx);
+        temp_virial_sum[1] += qGSE * (1.0f - alpha_k_factor * ky * ky);
+        temp_virial_sum[2] += qGSE * (1.0f - alpha_k_factor * kz * kz);
+        temp_virial_sum[3] -= qGSE * (alpha_k_factor * kx * ky);
+        temp_virial_sum[4] -= qGSE * (alpha_k_factor * ky * kz);
+        temp_virial_sum[5] -= qGSE * (alpha_k_factor * kz * kx);
+      }
       temp_D_real_sum += GSE;
       temp_force_sum[0] += kx * imag_term;
       temp_force_sum[1] += ky * imag_term;
       temp_force_sum[2] += kz * imag_term;
     }
-    g_pe[n] += K_C_SP * temp_energy_sum;
-    g_virial[n + 0 * N] += K_C_SP * temp_virial_sum[0];
-    g_virial[n + 1 * N] += K_C_SP * temp_virial_sum[1];
-    g_virial[n + 2 * N] += K_C_SP * temp_virial_sum[2];
-    g_virial[n + 3 * N] += K_C_SP * temp_virial_sum[3];
-    g_virial[n + 4 * N] += K_C_SP * temp_virial_sum[5];
-    g_virial[n + 5 * N] += K_C_SP * temp_virial_sum[4];
-    g_virial[n + 6 * N] += K_C_SP * temp_virial_sum[3];
-    g_virial[n + 7 * N] += K_C_SP * temp_virial_sum[5];
-    g_virial[n + 8 * N] += K_C_SP * temp_virial_sum[4];
+    if (g_pe) g_pe[n] += K_C_SP * temp_energy_sum;
+    if (g_virial) {
+      g_virial[n + 0 * N] += K_C_SP * temp_virial_sum[0];
+      g_virial[n + 1 * N] += K_C_SP * temp_virial_sum[1];
+      g_virial[n + 2 * N] += K_C_SP * temp_virial_sum[2];
+      g_virial[n + 3 * N] += K_C_SP * temp_virial_sum[3];
+      g_virial[n + 4 * N] += K_C_SP * temp_virial_sum[5];
+      g_virial[n + 5 * N] += K_C_SP * temp_virial_sum[4];
+      g_virial[n + 6 * N] += K_C_SP * temp_virial_sum[3];
+      g_virial[n + 7 * N] += K_C_SP * temp_virial_sum[5];
+      g_virial[n + 8 * N] += K_C_SP * temp_virial_sum[4];
+    }
     g_D_real[n] = 2.0f * K_C_SP * temp_D_real_sum;
     const float charge_factor = K_C_SP * 2.0f * q;
     g_fx[n] += charge_factor * temp_force_sum[0];
@@ -440,7 +444,7 @@ void Ewald::find_force(
   GPU_Vector<double>& potential_per_atom)
 {
   if (box.batch_boxes_host != nullptr) {
-    nve_k_valid_ = false;
+    batch_k_valid_ = false;
     if (!het_initialized_) {
       setup_heterogeneous(box);
     }
@@ -484,8 +488,8 @@ void Ewald::find_force(
         force_per_atom.data(),
         force_per_atom.data() + N,
         force_per_atom.data() + N * 2,
-        virial_per_atom.data(),
-        potential_per_atom.data());
+        box.native_force_batch && !box.batch_sample_virial ? nullptr : virial_per_atom.data(),
+        box.needs_potential() ? potential_per_atom.data() : nullptr);
       GPU_CHECK_KERNEL
     } else {
       CHECK(gpuMemset(D_real.data() + N1, 0, size_t(N2 - N1) * sizeof(float)));
@@ -494,12 +498,12 @@ void Ewald::find_force(
   }
 
   het_initialized_ = false;
-  bool reuse_k = box.batch_nve && nve_k_valid_;
-  for (int i = 0; i < 9 && reuse_k; ++i) reuse_k = nve_cell_[i] == box.cpu_h[i];
+  bool reuse_k = box.native_force_batch && batch_k_valid_;
+  for (int i = 0; i < 9 && reuse_k; ++i) reuse_k = batch_cell_[i] == box.cpu_h[i];
   if (!reuse_k) {
     find_k_and_G(box.cpu_h);
-    nve_k_valid_ = box.batch_nve;
-    for (int i = 0; i < 9; ++i) nve_cell_[i] = box.cpu_h[i];
+    batch_k_valid_ = box.native_force_batch;
+    for (int i = 0; i < 9; ++i) batch_cell_[i] = box.cpu_h[i];
   }
   if (S_real.size() < size_t(num_kpoints) * box.batch_count) {
     S_real.resize(size_t(num_kpoints) * box.batch_count);
@@ -542,7 +546,7 @@ void Ewald::find_force(
     force_per_atom.data(),
     force_per_atom.data() + N,
     force_per_atom.data() + N * 2,
-    box.batch_nve && !box.batch_sample_virial ? nullptr : virial_per_atom.data(),
+    box.native_force_batch && !box.batch_sample_virial ? nullptr : virial_per_atom.data(),
     box.needs_potential() ? potential_per_atom.data() : nullptr);
   GPU_CHECK_KERNEL
 }

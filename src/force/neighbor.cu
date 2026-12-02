@@ -885,7 +885,7 @@ int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, co
   gpu_check_atom_distance<<<(N - 1) / 128 + 1, 128>>>(
     box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z,
     box.batch_count > 1 ? rebuild_lane.data() : nullptr,
-    box.batch_nve && box.batch_count > 1 && box.batch_boxes_host == nullptr &&
+    box.native_force_batch && box.batch_count > 1 && box.batch_boxes_host == nullptr &&
         box.batch_atom_lane == nullptr ? active_lanes.data() : nullptr,
     gpu_s2);
   GPU_CHECK_KERNEL
@@ -913,7 +913,7 @@ void Neighbor::find_neighbor_global(
     z0.resize(N);
     if (box.batch_count > 1) {
       rebuild_lane.resize(box.batch_count);
-      if (box.batch_nve && box.batch_boxes_host == nullptr && box.batch_atom_lane == nullptr) {
+      if (box.native_force_batch && box.batch_boxes_host == nullptr && box.batch_atom_lane == nullptr) {
         active_lanes.resize(box.batch_count);
       }
     }
@@ -923,7 +923,7 @@ void Neighbor::find_neighbor_global(
   if (is_first_time || active_count) {
     const int* flags = is_first_time || box.batch_count == 1 ? nullptr : rebuild_lane.data();
     const int* compact_lanes = nullptr;
-    if (flags && box.batch_nve && box.batch_boxes_host == nullptr &&
+    if (flags && box.native_force_batch && box.batch_boxes_host == nullptr &&
         box.batch_atom_lane == nullptr && active_count < box.batch_count) {
       compact_lanes = active_lanes.data();
     }

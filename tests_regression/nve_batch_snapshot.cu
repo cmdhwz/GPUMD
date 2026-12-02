@@ -46,7 +46,7 @@ void evaluate(Potential& p, Box& box, Frame& f, const std::vector<int>& types,
   f.type.copy_from_host(types.data());
   f.pos.copy_from_host(positions.data());
   f.velocity.copy_from_host(velocity.data());
-  f.pe.fill(box.batch_nve && !box.batch_sample_virial && !box.batch_report_energy ? 123.0 : 0.0);
+  f.pe.fill(box.native_force_batch && !box.batch_sample_virial && !box.batch_report_energy ? 123.0 : 0.0);
   f.force.fill(0.0);
   f.virial.fill(box.batch_sample_virial ? 0.0 : 123.0);
   p.compute(box, f.type, f.pos, f.pe, f.force, f.virial);
@@ -74,7 +74,7 @@ void run(const char* model, bool charged, double cutoff, int lane_count, unsigne
   Box batch_box = make_box();
   std::vector<Box> single_box(lane_count, make_box());
   batch_box.batch_mode = true;
-  batch_box.batch_nve = true;
+  batch_box.native_force_batch = true;
   batch_box.batch_count = lane_count;
   auto batch_model = make_potential(model, charged, lane_count*atoms);
   std::vector<std::unique_ptr<Potential>> singles;

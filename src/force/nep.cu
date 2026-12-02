@@ -878,7 +878,7 @@ void NEP::compute_large_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* virial_output = (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
   double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
@@ -1033,7 +1033,7 @@ void NEP::compute_small_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* virial_output = (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
   double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
@@ -1412,7 +1412,7 @@ void NEP::compute_large_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* virial_output = (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
   double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
@@ -1569,7 +1569,7 @@ void NEP::compute_small_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* virial_output = (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
   double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();

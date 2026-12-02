@@ -246,7 +246,9 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   first_potential_filename_ = get_first_potential_filename(run_input);
   allocate_memory_gpu(group, atom, thermo);
 #ifdef GPUMD_WPE_ENABLED
-  force.set_nvt_batch_info(nvt_boxes_, same_cell && same_size && same_type);
+  box.native_force_batch = force.set_nvt_batch_info(nvt_boxes_, same_cell && same_size && same_type);
+#else
+  box.native_force_batch = true;
 #endif
   execute_run_in(run_input);
 }
@@ -265,7 +267,7 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   } else {
     initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
     box.batch_mode = true;
-    box.batch_nve = native_batch;
+    box.native_force_batch = native_batch;
 #ifdef GPUMD_WPE_ENABLED
     force.set_nve_batch_native(native_batch);
 #endif
@@ -340,12 +342,6 @@ void Run::execute_run_in(const RunInput& run_input)
       if (nvt_batch_ && tokens[0] == "velocity") continue;
       if (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) {
         nvt_output_commands_.push_back(tokens);
-        if (tokens[0] != "dump_restart") {
-          int interval = 0;
-          if (!is_valid_int(tokens[1], &interval) || interval <= 0)
-            PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
-          nvt_virial_intervals_.push_back(interval);
-        }
         continue;
       }
       parse_one_keyword(tokens, run_input);
@@ -406,7 +402,7 @@ void Run::perform_a_run(const int number_of_steps)
   } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
   if (box.batch_mode) box.batch_sample_virial = false;
-  box.batch_report_energy = box.batch_nve;
+  box.batch_report_energy = box.native_force_batch && !nvt_batch_;
   // setup force for the first integrate step
   compute_force();
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
@@ -469,14 +465,13 @@ void Run::perform_a_run(const int number_of_steps)
 
     const bool report_energy = nve_batch &&
       (10LL * (step + 1) / number_of_steps > 10LL * step / number_of_steps);
+    const int output_fields = nvt_batch_ ? batch_outputs.front()->fields_at_step(step) : 0;
     if (box.batch_mode) {
       if (nvt_batch_) {
-        box.batch_sample_virial = false;
-        for (int interval : nvt_virial_intervals_)
-          if ((step + 1) % interval == 0) box.batch_sample_virial = true;
+        box.batch_sample_virial = (output_fields & Batch_Output::thermodynamics) != 0;
       } else {
         box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
-        box.batch_report_energy = box.batch_nve && report_energy;
+        box.batch_report_energy = box.native_force_batch && report_energy;
       }
     }
     if (!nvt_batch_) measure.pre_force(step, time_step, integrate, group, atom, box, force);
@@ -493,8 +488,10 @@ void Run::perform_a_run(const int number_of_steps)
     if (report_energy) report_batch_energy(step + 1);
 
     if (nvt_batch_) {
-      for (int b = 0; b < box.batch_count; ++b)
-        batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force);
+      if (output_fields) {
+        for (int b = 0; b < box.batch_count; ++b)
+          batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields);
+      }
     } else measure.end_of_step(
       number_of_steps,
       step,
@@ -535,7 +532,6 @@ void Run::perform_a_run(const int number_of_steps)
   integrate.finalize(atom, box);
   if (nvt_batch_) {
     nvt_output_commands_.clear();
-    nvt_virial_intervals_.clear();
   }
   velocity.finalize();
   force.finalize();

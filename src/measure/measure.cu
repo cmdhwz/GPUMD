@@ -83,16 +83,7 @@ Batch_Output::Batch_Output(
   atom_.number_of_atoms = n;
   atom_.cpu_atom_symbol.assign(batch_atom.cpu_atom_symbol.begin() + offset, batch_atom.cpu_atom_symbol.begin() + offset + n);
   atom_.cpu_mass.assign(batch_atom.cpu_mass.begin() + offset, batch_atom.cpu_mass.begin() + offset + n);
-  atom_.cpu_position_per_atom.resize(3 * n);
-  atom_.cpu_velocity_per_atom.resize(3 * n);
-  atom_.mass.resize(n);
-  atom_.mass.copy_from_host(atom_.cpu_mass.data());
-  atom_.position_per_atom.resize(3 * n);
-  atom_.velocity_per_atom.resize(3 * n);
-  atom_.force_per_atom.resize(3 * n);
-  atom_.potential_per_atom.resize(n);
-  atom_.virial_per_atom.resize(9 * n);
-  thermo_.resize(8);
+  int required_fields = 0;
   const std::string prefix = directory + "/";
   for (const auto& command : commands) {
     if (command.size() < 2) PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
@@ -100,12 +91,15 @@ Batch_Output::Batch_Output(
     if (!is_valid_int(command[1], &interval) || interval <= 0)
       PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
     std::unique_ptr<Action> action;
+    int fields = 0;
     if (command[0] == "dump_thermo") {
       auto* dump = new Dump_Thermo(command);
+      fields = thermodynamics;
       dump->set_output_directory(prefix);
       action.reset(dump);
     } else if (command[0] == "dump_restart") {
       auto* dump = new Dump_Restart(command);
+      fields = positions;
       dump->set_output_directory(prefix);
       action.reset(dump);
     } else if (command[0] == "dump_xyz") {
@@ -114,32 +108,48 @@ Batch_Output::Batch_Output(
           PRINT_INPUT_ERROR("nvt_batch dump_xyz does not support charge, bec, or unwrapped_position.");
       auto tokens = command;
       tokens[2] = prefix + tokens[2];
-      action.reset(new Dump_XYZ(tokens, group_, atom_, false));
+      auto* dump = new Dump_XYZ(tokens, group_, atom_, false);
+      fields = positions | thermodynamics; // The extended XYZ header includes stress and energy.
+      if (dump->writes_force()) fields |= forces;
+      action.reset(dump);
     } else {
       PRINT_INPUT_ERROR("Unsupported nvt_batch output command.");
     }
-    intervals_.push_back(interval);
-    actions_.emplace_back(std::move(action));
+    actions_.push_back({interval, fields, std::move(action)});
+    required_fields |= fields;
+  }
+  if (required_fields) atom_.velocity_per_atom.resize(3 * n);
+  if (required_fields & positions) {
+    atom_.position_per_atom.resize(3 * n);
+    atom_.cpu_position_per_atom.resize(3 * n);
+    atom_.cpu_velocity_per_atom.resize(3 * n);
+  }
+  if (required_fields & forces) atom_.force_per_atom.resize(3 * n);
+  if (required_fields & thermodynamics) {
+    atom_.mass.resize(n);
+    atom_.mass.copy_from_host(atom_.cpu_mass.data());
+    atom_.potential_per_atom.resize(n);
+    atom_.virial_per_atom.resize(9 * n);
+    thermo_.resize(8);
   }
 }
 
 void Batch_Output::pre_run(int steps, double dt, Integrate& integrate, Box& box, Force& force)
 {
-  for (auto& action : actions_) action->pre_run(steps, dt, integrate, group_, atom_, box, force);
+  for (auto& entry : actions_) entry.action->pre_run(steps, dt, integrate, group_, atom_, box, force);
+}
+
+int Batch_Output::fields_at_step(int step) const
+{
+  int fields = 0;
+  for (const auto& entry : actions_)
+    if ((step + 1) % entry.interval == 0) fields |= entry.fields;
+  return fields;
 }
 
 void Batch_Output::end_of_step(int steps, int step, double global_time, Integrate& integrate,
-  Box& box, Atom& batch_atom, Force& force)
+  Box& box, Atom& batch_atom, Force& force, int fields)
 {
-  bool sample = false;
-  bool need_thermo = false;
-  for (size_t i = 0; i < actions_.size(); ++i) {
-    if ((step + 1) % intervals_[i] == 0) {
-      sample = true;
-      if (actions_[i]->action_name != "dump_restart") need_thermo = true;
-    }
-  }
-  if (!sample) return;
   const int n = atom_.number_of_atoms;
   const int offset = atom_offset_;
   const size_t row_bytes = sizeof(double) * n;
@@ -147,25 +157,25 @@ void Batch_Output::end_of_step(int steps, int step, double global_time, Integrat
     CHECK(gpuMemcpy2D(target.data(), row_bytes, source.data() + offset,
       sizeof(double) * batch_size_, row_bytes, components, gpuMemcpyDeviceToDevice));
   };
-  copy_lane(batch_atom.position_per_atom, atom_.position_per_atom, 3);
+  if (fields & positions) copy_lane(batch_atom.position_per_atom, atom_.position_per_atom, 3);
   copy_lane(batch_atom.velocity_per_atom, atom_.velocity_per_atom, 3);
-  if (need_thermo) {
-    copy_lane(batch_atom.force_per_atom, atom_.force_per_atom, 3);
+  if (fields & forces) copy_lane(batch_atom.force_per_atom, atom_.force_per_atom, 3);
+  if (fields & thermodynamics) {
     copy_lane(batch_atom.virial_per_atom, atom_.virial_per_atom, 9);
     copy_lane(batch_atom.potential_per_atom, atom_.potential_per_atom, 1);
     integrate.find_thermo(box.get_volume(), group_, atom_.mass, atom_.potential_per_atom,
       atom_.velocity_per_atom, atom_.virial_per_atom, thermo_);
   }
-  for (size_t i = 0; i < actions_.size(); ++i)
-    if ((step + 1) % intervals_[i] == 0)
-      actions_[i]->end_of_step(steps, step, -1, -1, global_time,
+  for (auto& entry : actions_)
+    if ((step + 1) % entry.interval == 0)
+      entry.action->end_of_step(steps, step, -1, -1, global_time,
         integrate.get_target_temperature_of_step(), integrate, box, group_, thermo_, atom_, force);
 }
 
 void Batch_Output::post_run(int steps, double dt, Integrate& integrate, Box& box)
 {
-  for (auto& action : actions_)
-    action->post_run(atom_, box, integrate, steps, dt, integrate.get_target_temperature_of_step());
+  for (auto& entry : actions_)
+    entry.action->post_run(atom_, box, integrate, steps, dt, integrate.get_target_temperature_of_step());
 }
 
 int Measure::hac_sample_interval() const

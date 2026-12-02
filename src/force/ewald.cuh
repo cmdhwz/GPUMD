@@ -45,8 +45,8 @@ private:
     GPU_Vector<float> G;
     GPU_Vector<float> S_real;
     GPU_Vector<float> S_imag;
-    bool nve_k_valid_ = false;
-    double nve_cell_[9] = {};
+    bool batch_k_valid_ = false;
+    double batch_cell_[9] = {};
     bool het_initialized_ = false;
     int het_total_kpoints_ = 0;
     GPU_Vector<int> het_kpoint_offsets_;

@@ -88,7 +88,7 @@ def run(executable, work, batch, source, extra_lines=(), steps=STEPS, sparse=Fal
             if sparse else
             "dump_xyz 1 trajectory.xyz mass velocity force potential virial precision double\n"
             "dump_xyz 1 snap*\ndump_xyz 1 snap1*\n"))
-        + ("dump_thermo 3\n" if sparse else "dump_thermo 1\n")
+        + ("dump_thermo 4\n" if sparse else "dump_thermo 1\n")
         + ("" if thermo_only else "dump_restart 1\n")
         + f"run {steps}\n", encoding="utf-8")
     result = subprocess.run([str(executable)], cwd=work, text=True, stdout=subprocess.PIPE,
@@ -274,7 +274,7 @@ def check_heterogeneous_qnep(executable, root, mode, kspace_cmd, label, small):
         out = batch_dir / "input.xyz.frames" / f"frame_{i + 1:06d}"
         compare_xyz(ref / "sparse.xyz", out / "sparse.xyz", steps // 3, rel_tol=5e-4, abs_tol=1e-4)
         compare_xyz(ref / "restart.xyz", out / "restart.xyz", 1, rel_tol=5e-4, abs_tol=1e-4)
-        compare_thermo(ref / "thermo.out", out / "thermo.out", rel_tol=5e-4, abs_tol=1e-4, steps=steps // 3)
+        compare_thermo(ref / "thermo.out", out / "thermo.out", rel_tol=5e-4, abs_tol=1e-4, steps=steps // 4)
 
     for change in ("positions", "cell"):
         pert_dir = test_dir / change
@@ -304,7 +304,7 @@ def check_heterogeneous_qnep(executable, root, mode, kspace_cmd, label, small):
             ref = batch_dir / "input.xyz.frames" / f"frame_{i + 1:06d}"
             out = pert_dir / "input.xyz.frames" / f"frame_{i + 1:06d}"
             compare_xyz(ref / "sparse.xyz", out / "sparse.xyz", steps // 3, rel_tol=1e-7, abs_tol=1e-7)
-            compare_thermo(ref / "thermo.out", out / "thermo.out", rel_tol=1e-7, abs_tol=1e-7, steps=steps // 3)
+            compare_thermo(ref / "thermo.out", out / "thermo.out", rel_tol=1e-7, abs_tol=1e-7, steps=steps // 4)
 
 
 def check_qnep_thermo_only(executable, root):

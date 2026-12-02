@@ -116,20 +116,25 @@ private:
 class Batch_Output
 {
 public:
+  enum Fields { positions = 1, forces = 2, thermodynamics = 4 };
+  int fields_at_step(int step) const;
   Batch_Output(const std::vector<std::vector<std::string>>& commands, const std::string& directory,
     const Atom& batch_atom, int atom_offset, int atoms_in_trajectory,
     std::vector<Group>& frame_group);
   void pre_run(int steps, double dt, Integrate& integrate, Box& box, Force& force);
   void end_of_step(int steps, int step, double global_time, Integrate& integrate,
-    Box& box, Atom& batch_atom, Force& force);
+    Box& box, Atom& batch_atom, Force& force, int fields);
   void post_run(int steps, double dt, Integrate& integrate, Box& box);
 
 private:
   Atom atom_;
   std::vector<Group>& group_;
   GPU_Vector<double> thermo_;
-  std::vector<std::unique_ptr<Action>> actions_;
-  std::vector<int> intervals_;
+  struct ScheduledAction {
+    int interval, fields;
+    std::unique_ptr<Action> action;
+  };
+  std::vector<ScheduledAction> actions_;
   int atom_offset_;
   int batch_size_;
 };

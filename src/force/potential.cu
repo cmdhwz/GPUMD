@@ -168,7 +168,7 @@ void Potential::find_properties_many_body(
     force_per_atom.data(),
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + 2 * number_of_atoms,
-    (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
+    (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }
 
@@ -326,6 +326,6 @@ void Potential::find_properties_many_body(
     force_per_atom.data(),
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + 2 * number_of_atoms,
-    (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
+    (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }
