@@ -28,6 +28,7 @@ Run simulation according to the inputs in the run.in file.
 #include "phonon/hessian.cuh"
 #include "replicate.cuh"
 #include "run.cuh"
+#include "utilities/batch_diagnostics.cuh"
 #include "utilities/error.cuh"
 #include "utilities/compact_nep.cuh"
 #include "utilities/common.cuh"
@@ -250,7 +251,7 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   execute_run_in(run_input);
 }
 
-Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file)
+Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch)
 {
   print_line_1();
   printf("Started initializing positions and related parameters.\n");
@@ -264,8 +265,9 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   } else {
     initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
     box.batch_mode = true;
-#ifndef GPUMD_WPE_ENABLED
-    box.batch_nve = true;
+    box.batch_nve = native_batch;
+#ifdef GPUMD_WPE_ENABLED
+    force.set_nve_batch_native(native_batch);
 #endif
     box.batch_count = batch_files.size();
     atom.batch_outputs = batch_outputs;
@@ -295,7 +297,7 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
         for (int d = 0; d < 3; ++d)
           momentum[d] += atom.cpu_mass[i] * atom.cpu_velocity_per_atom[d * total + i];
       }
-      printf("nve_batch lane %d (%s): v_cm = (%.10g, %.10g, %.10g) A/fs\n",
+      fprintf(batch_diagnostics_file(), "nve_batch lane %d (%s): v_cm = (%.10g, %.10g, %.10g) A/fs\n",
         b + 1, atom.batch_outputs[b].c_str(), momentum[0] / mass / TIME_UNIT_CONVERSION,
         momentum[1] / mass / TIME_UNIT_CONVERSION, momentum[2] / mass / TIME_UNIT_CONVERSION);
     }
@@ -404,9 +406,7 @@ void Run::perform_a_run(const int number_of_steps)
   } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
   if (box.batch_mode) box.batch_sample_virial = false;
-#ifndef GPUMD_WPE_ENABLED
-  if (box.batch_mode && !nvt_batch_) box.batch_sample_virial = true;
-#endif
+  box.batch_report_energy = box.batch_nve;
   // setup force for the first integrate step
   compute_force();
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
@@ -428,6 +428,7 @@ void Run::perform_a_run(const int number_of_steps)
     initial_energy.resize(box.batch_count);
   }
   auto report_batch_energy = [&](int step) {
+    FILE* diagnostics = batch_diagnostics_file();
     const int n = atom.number_of_atoms / box.batch_count;
     gpu_batch_energy<<<box.batch_count, 256>>>(n, atom.number_of_atoms, atom.mass.data(),
       atom.velocity_per_atom.data(), atom.potential_per_atom.data(), batch_energy.data());
@@ -438,12 +439,12 @@ void Run::perform_a_run(const int number_of_steps)
       const double total = ke + pe;
       if (step == 0) initial_energy[b] = total;
       const double delta = total - initial_energy[b];
-      printf("nve_batch step %d lane %d (%s): T=%.10g K KE=%.12g eV PE=%.12g eV E_tot=%.12g eV delta_E=%.12g eV",
+      fprintf(diagnostics, "nve_batch step %d lane %d (%s): T=%.10g K KE=%.12g eV PE=%.12g eV E_tot=%.12g eV delta_E=%.12g eV",
         step, b + 1, atom.batch_outputs[b].c_str(), 2 * ke / (3 * n * K_B), ke, pe, total, delta);
-      if (initial_energy[b] != 0.0) printf(" relative_delta_E=%.12g\n", delta / std::abs(initial_energy[b]));
-      else printf(" relative_delta_E=undefined (initial E_tot is zero)\n");
+      if (initial_energy[b] != 0.0) fprintf(diagnostics, " relative_delta_E=%.12g\n", delta / std::abs(initial_energy[b]));
+      else fprintf(diagnostics, " relative_delta_E=undefined (initial E_tot is zero)\n");
     }
-    fflush(stdout);
+    fflush(diagnostics);
   };
   if (nve_batch) report_batch_energy(0);
 
@@ -475,9 +476,7 @@ void Run::perform_a_run(const int number_of_steps)
           if ((step + 1) % interval == 0) box.batch_sample_virial = true;
       } else {
         box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
-#ifndef GPUMD_WPE_ENABLED
-        box.batch_sample_virial = box.batch_sample_virial || report_energy;
-#endif
+        box.batch_report_energy = box.batch_nve && report_energy;
       }
     }
     if (!nvt_batch_) measure.pre_force(step, time_step, integrate, group, atom, box, force);

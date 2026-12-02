@@ -538,7 +538,7 @@ static __global__ void find_descriptor(
       q,
       F,
       Fp);
-    g_pe[n1] += F;
+    if (g_pe) g_pe[n1] += F;
 
     for (int d = 0; d < annmb.dim; ++d) {
       g_Fp[static_cast<size_t>(N) * d + n1] = Fp[d] * annmb.q_scaler[d];
@@ -849,7 +849,7 @@ static __global__ void find_force_ZBL(
         s_szy -= r12[2] * f12[1];
         s_szz -= r12[2] * f12[2];
       }
-      s_pe += f * 0.5f;
+      if (g_pe) s_pe += f * 0.5f;
     }
     g_fx[n1] += s_fx;
     g_fy[n1] += s_fy;
@@ -865,7 +865,7 @@ static __global__ void find_force_ZBL(
       g_virial[n1 + 7 * N] += s_szx;
       g_virial[n1 + 8 * N] += s_szy;
     }
-    g_pe[n1] += s_pe;
+    if (g_pe) g_pe[n1] += s_pe;
   }
 }
 
@@ -879,6 +879,7 @@ void NEP::compute_large_box(
   GPU_Vector<double>& virial_per_atom)
 {
   double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -942,7 +943,7 @@ void NEP::compute_large_box(
     position_per_atom.data(),
     position_per_atom.data() + N,
     position_per_atom.data() + N * 2,
-    potential_per_atom.data(),
+    potential_output,
     nep_data.Fp.data(),
     virial_output,
     nep_data.sum_fxyz.data());
@@ -1018,7 +1019,7 @@ void NEP::compute_large_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data());
+      potential_output);
     GPU_CHECK_KERNEL
   }
 }
@@ -1033,6 +1034,7 @@ void NEP::compute_small_box(
   GPU_Vector<double>& virial_per_atom)
 {
   double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1104,7 +1106,7 @@ void NEP::compute_small_box(
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
     small_box_data.r12.data() + size_x12 * 5,
-    potential_per_atom.data(),
+    potential_output,
     nep_data.Fp.data(),
     virial_output,
     nep_data.sum_fxyz.data());
@@ -1166,7 +1168,7 @@ void NEP::compute_small_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data());
+      potential_output);
     GPU_CHECK_KERNEL
   }
 }
@@ -1393,7 +1395,7 @@ static __global__ void find_descriptor(
 
     apply_ann_one_layer(
       annmb.dim, annmb.num_neurons1, annmb.w0[t1], annmb.b0[t1], annmb.w1[t1], annmb.b1, q, F, Fp);
-    g_pe[n1] += F;
+    if (g_pe) g_pe[n1] += F;
 
     for (int d = 0; d < annmb.dim; ++d) {
       g_Fp[static_cast<size_t>(N) * d + n1] = Fp[d] * annmb.q_scaler[d];
@@ -1411,6 +1413,7 @@ void NEP::compute_large_box(
   GPU_Vector<double>& virial_per_atom)
 {
   double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1475,7 +1478,7 @@ void NEP::compute_large_box(
     position_per_atom.data(),
     position_per_atom.data() + N,
     position_per_atom.data() + N * 2,
-    potential_per_atom.data(),
+    potential_output,
     nep_data.Fp.data(),
     virial_output,
     nep_data.sum_fxyz.data());
@@ -1551,7 +1554,7 @@ void NEP::compute_large_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data());
+      potential_output);
     GPU_CHECK_KERNEL
   }
 }
@@ -1567,6 +1570,7 @@ void NEP::compute_small_box(
   GPU_Vector<double>& virial_per_atom)
 {
   double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1639,7 +1643,7 @@ void NEP::compute_small_box(
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
     small_box_data.r12.data() + size_x12 * 5,
-    potential_per_atom.data(),
+    potential_output,
     nep_data.Fp.data(),
     virial_output,
     nep_data.sum_fxyz.data());
@@ -1701,7 +1705,7 @@ void NEP::compute_small_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data());
+      potential_output);
     GPU_CHECK_KERNEL
   }
 }

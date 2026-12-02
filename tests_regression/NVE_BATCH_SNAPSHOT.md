@@ -6,7 +6,9 @@ with PPPM and the Si NEP model. Two-lane cases move either lane; three-lane
 cases move lanes 0 and 2 while lane 1 stays fixed, or move all lanes. Moving
 lanes end at different positions, crossing from beyond the cutoff plus the
 1 Å skin to at least 1 Å inside the cutoff. The sequence is sampled,
-unsampled, sampled. Forces are compared at every step; atomic potential energy,
+unsampled, sampled, then an energy report without a HAC sample. The energy
+report is checked against the full single-frame atomic energies and must
+preserve the virial sentinel. Forces are compared at every step; atomic potential energy,
 all nine atomic virials, and the five `compute_heat` outputs are compared on
 sampled steps. The non-sampled virial buffer must retain its sentinel. The
 absolute and relative comparison tolerances are both 1e-4.

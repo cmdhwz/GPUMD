@@ -273,7 +273,7 @@ static __global__ void find_force_charge_reciprocal_space(
       const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
       const float GSE = G * (S_real * cos_kr - S_imag * sin_kr);
       const float qGSE = q * GSE;
-      temp_energy_sum += qGSE;
+      if (g_pe) temp_energy_sum += qGSE;
       if (g_virial) {
         const float alpha_k_factor = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
         temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx); // xx
@@ -288,7 +288,7 @@ static __global__ void find_force_charge_reciprocal_space(
       temp_force_sum[1] += ky * imag_term;
       temp_force_sum[2] += kz * imag_term;
     }
-    g_pe[n] += K_C_SP * temp_energy_sum;
+    if (g_pe) g_pe[n] += K_C_SP * temp_energy_sum;
     if (g_virial) {
       g_virial[n + 0 * N] += K_C_SP * temp_virial_sum[0];
       g_virial[n + 1 * N] += K_C_SP * temp_virial_sum[1];
@@ -543,6 +543,6 @@ void Ewald::find_force(
     force_per_atom.data() + N,
     force_per_atom.data() + N * 2,
     box.batch_nve && !box.batch_sample_virial ? nullptr : virial_per_atom.data(),
-    potential_per_atom.data());
+    box.needs_potential() ? potential_per_atom.data() : nullptr);
   GPU_CHECK_KERNEL
 }

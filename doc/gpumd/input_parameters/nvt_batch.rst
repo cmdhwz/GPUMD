@@ -55,8 +55,11 @@ positions are currently unsupported in batch XYZ output.
 In ``gpumd-wpe``, homogeneous batches (at most 128 trajectories with identical
 atom counts, cells, periodic boundaries, and per-atom type order) use WPE's
 PIMD force queue with single-cell cross-checks at evaluations 1, 2, 11, 101,
-and every ``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations (default 1000). A single
-trajectory uses an ordinary WPE force evaluation.
+and every ``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations (default 10000).
+Each real trajectory has a fresh independent single-cell reference; force,
+per-atom potential and atomic virial errors are compared on the GPU. The
+comparison summary is written to ``batch_diagnostics.out``. A single trajectory
+uses an ordinary WPE force evaluation.
 
 Standard ``gpumd`` uses the native batch backend. In ``gpumd-wpe``, batches
 incompatible with the WPE queue, including batches differing in cell, periodic

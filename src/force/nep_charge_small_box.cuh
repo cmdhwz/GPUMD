@@ -254,7 +254,7 @@ static __global__ void find_descriptor_small_box(
         charge,
         charge_derivative);
 
-      g_pe[n1] += F;
+      if (g_pe) g_pe[n1] += F;
       g_charge[n1] = charge;
 
       for (int d = 0; d < annmb.dim; ++d) {
@@ -312,7 +312,7 @@ static __global__ void find_force_charge_real_space_small_box(
 
       float erfc_r = erfc(charge_para.alpha * d12) * d12inv;
       D_real += q2 * erfc_r;
-      s_pe += 0.5f * qq * erfc_r;
+      if (g_pe) s_pe += 0.5f * qq * erfc_r;
       float f2 = erfc_r + charge_para.two_alpha_over_sqrt_pi * exp(-charge_para.alpha * charge_para.alpha * d12 * d12);
       f2 *= -0.5f * K_C_SP * qq * d12inv * d12inv;
       float f12[3] = {r12[0] * f2, r12[1] * f2, r12[2] * f2};
@@ -348,7 +348,7 @@ static __global__ void find_force_charge_real_space_small_box(
       g_virial[n1 + 8 * N] += s_szy;
     }
     g_D_real[n1] += K_C_SP * D_real;
-    g_pe[n1] += K_C_SP * s_pe;
+    if (g_pe) g_pe[n1] += K_C_SP * s_pe;
   }
 }
 
@@ -936,8 +936,8 @@ static __global__ void find_force_ZBL_small_box(
         atomicAdd(&g_virial[n2 + 7 * N], double(-r12[2] * f12[0]));
         atomicAdd(&g_virial[n2 + 8 * N], double(-r12[2] * f12[1]));
       }
-      s_pe += f * 0.5f;
+      if (g_pe) s_pe += f * 0.5f;
     }
-    g_pe[n1] += s_pe;
+    if (g_pe) g_pe[n1] += s_pe;
   }
 }

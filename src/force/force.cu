@@ -29,6 +29,7 @@ The driver class calculating force and related quantities.
 #include <climits>
 #ifdef GPUMD_WPE_ENABLED
 #include "wpe_adapter.cuh"
+#include "utilities/batch_diagnostics.cuh"
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
@@ -231,9 +232,11 @@ void Force::parse_potential(
     potentials.push_back(std::move(wpe_potential));
     return;
   }
-  printf(
-    "nvt_batch: WPE queue incompatible or capacity exceeded (%d trajectories); using native GPUMD batch force evaluation.\n",
-    box.batch_count);
+  if (!nvt_batch_boxes_.empty()) {
+    printf(
+      "nvt_batch: WPE queue incompatible or capacity exceeded (%d trajectories); using native GPUMD batch force evaluation.\n",
+      box.batch_count);
+  }
 #else
   if (box.batch_mode && box.batch_boxes_host != nullptr) {
     printf(
@@ -345,7 +348,7 @@ static __global__ void initialize_properties(
     g_fx[n1] = 0.0;
     g_fy[n1] = 0.0;
     g_fz[n1] = 0.0;
-    g_pe[n1] = 0.0;
+    if (g_pe) g_pe[n1] = 0.0;
     if (g_virial) {
       g_virial[n1 + 0 * N] = 0.0;
       g_virial[n1 + 1 * N] = 0.0;
@@ -489,7 +492,7 @@ void Force::prepare_compute(
     force_per_atom.data(),
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + number_of_atoms * 2,
-    potential_per_atom.data(),
+    box.needs_potential() ? potential_per_atom.data() : nullptr,
     (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }
@@ -584,70 +587,131 @@ static __global__ void wpe_batch_unpack(
   }
 }
 
+struct WpeComparisonError {
+  double absolute, relative, actual, expected;
+  unsigned long long first;
+};
+
+static __device__ WpeComparisonError wpe_merge_error(WpeComparisonError a, WpeComparisonError b)
+{
+  a.absolute = fmax(a.absolute, b.absolute);
+  a.relative = fmax(a.relative, b.relative);
+  if (b.first < a.first) {
+    a.first = b.first;
+    a.actual = b.actual;
+    a.expected = b.expected;
+  }
+  return a;
+}
+
+static __global__ void wpe_compare_blocks(
+  int n, int blocks, const WpeBatchPointers* batch, const WpeBatchPointers* reference,
+  WpeComparisonError* partial)
+{
+  __shared__ WpeComparisonError errors[128];
+  const int property = blockIdx.y, lane = blockIdx.z;
+  const unsigned long long length = (property == 0 ? 3ULL : property == 1 ? 1ULL : 9ULL) * n;
+  WpeComparisonError error = {0.0, 0.0, 0.0, 0.0, ULLONG_MAX};
+  for (unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < length; i += static_cast<unsigned long long>(gridDim.x) * blockDim.x) {
+    const WpeBatchPointers a = batch[lane], b = reference[lane];
+    const double actual = property == 0 ? a.force[i] : property == 1 ? a.potential[i] : a.virial[i];
+    const double expected = property == 0 ? b.force[i] : property == 1 ? b.potential[i] : b.virial[i];
+    const bool finite = isfinite(actual) && isfinite(expected);
+    const double difference = finite ? fabs(actual - expected) : INFINITY;
+    error.absolute = fmax(error.absolute, difference);
+    error.relative = fmax(error.relative, finite ? difference / fmax(fabs(expected), 1e-3) : INFINITY);
+    const unsigned long long index = static_cast<unsigned long long>(lane) * length + i;
+    if ((!finite || difference > __dadd_rn(1e-3, __dmul_rn(1e-4, fabs(expected)))) &&
+        index < error.first) {
+      error.first = index;
+      error.actual = actual;
+      error.expected = expected;
+    }
+  }
+  errors[threadIdx.x] = error;
+  __syncthreads();
+  for (int stride = 64; stride; stride /= 2) {
+    if (threadIdx.x < stride)
+      errors[threadIdx.x] = wpe_merge_error(errors[threadIdx.x], errors[threadIdx.x + stride]);
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) partial[(property * gridDim.z + lane) * blocks + blockIdx.x] = errors[0];
+}
+
+static __global__ void wpe_compare_finish(int count, const WpeComparisonError* partial, WpeComparisonError* result)
+{
+  const int property = blockIdx.x;
+  WpeComparisonError error = {0.0, 0.0, 0.0, 0.0, ULLONG_MAX};
+  for (int i = threadIdx.x; i < count; i += blockDim.x)
+    error = wpe_merge_error(error, partial[property * count + i]);
+  __shared__ WpeComparisonError errors[128];
+  errors[threadIdx.x] = error;
+  __syncthreads();
+  for (int stride = 64; stride; stride /= 2) {
+    if (threadIdx.x < stride)
+      errors[threadIdx.x] = wpe_merge_error(errors[threadIdx.x], errors[threadIdx.x + stride]);
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) result[property] = errors[0];
+}
+
 // Compare each real trajectory against a fresh ordinary WPE context.
 void Force::check_wpe_batch(WpeBatchBuffers& buffers, const int real_lanes, const int n)
 {
-  struct Error {
-    double absolute = 0.0, relative = 0.0, actual = 0.0, expected = 0.0;
-    size_t index = 0;
-    int lane = 0;
-    bool failed = false;
+  struct Reference {
+    GPU_Vector<double> pe, force, virial;
+    Reference(int n) : pe(n, 0.0), force(3 * n, 0.0), virial(9 * n, 0.0) {}
   };
-  Error errors[3];
-  auto compare = [](Error& error, int lane, GPU_Vector<double>& batched, GPU_Vector<double>& single) {
-    std::vector<double> actual(batched.size()), expected(single.size());
-    batched.copy_to_host(actual.data());
-    single.copy_to_host(expected.data());
-    for (size_t i = 0; i < actual.size(); ++i) {
-      const bool finite = std::isfinite(actual[i]) && std::isfinite(expected[i]);
-      if ((!finite || std::abs(actual[i] - expected[i]) > 1e-3 + 1e-4 * std::abs(expected[i])) &&
-          !error.failed) {
-        error.failed = true;
-        error.lane = lane;
-        error.index = i;
-        error.actual = actual[i];
-        error.expected = expected[i];
-      }
-      if (!finite) {
-        error.absolute = error.relative = INFINITY;
-        continue;
-      }
-      const double difference = std::abs(actual[i] - expected[i]);
-      error.absolute = std::max(error.absolute, difference);
-      error.relative = std::max(error.relative, difference / std::max(std::abs(expected[i]), 1e-3));
-    }
-  };
+  std::vector<std::unique_ptr<Reference>> references;
+  std::vector<WpeBatchPointers> pointers;
   for (int b = 0; b < real_lanes; ++b) {
     auto& lane = *buffers.lanes[b];
-    GPU_Vector<double> pe(n, 0.0), force(3 * n, 0.0), virial(9 * n, 0.0);
+    std::unique_ptr<Reference> reference(new Reference(n));
     WpePotential single(batch_model_file_.c_str(), n);
     single.activate_wpe_stage(batch_reference_stage_);
     CHECK(gpuDeviceSynchronize());
-    single.compute(lane.box, buffers.shared_type, lane.position, pe, force, virial);
+    single.compute(lane.box, buffers.shared_type, lane.position,
+      reference->pe, reference->force, reference->virial);
     CHECK(gpuDeviceSynchronize());
-    compare(errors[0], b, lane.force, force);
-    compare(errors[1], b, lane.potential, pe);
-    compare(errors[2], b, lane.virial, virial);
+    pointers.push_back({nullptr, reference->pe.data(), reference->force.data(), reference->virial.data()});
+    references.push_back(std::move(reference));
   }
-  printf("%s WPE comparison at force evaluation %llu (%d trajectories; relative denominator max(|single|, 1e-3)):\n",
+  GPU_Vector<WpeBatchPointers> reference_pointers(real_lanes);
+  reference_pointers.copy_from_host(pointers.data());
+  const int blocks = static_cast<int>(std::min(64ULL, (9ULL * n + 127) / 128));
+  GPU_Vector<WpeComparisonError> partial(3 * real_lanes * blocks), result(3);
+  wpe_compare_blocks<<<dim3(blocks, 3, real_lanes), 128>>>(
+    n, blocks, buffers.pointers.data(), reference_pointers.data(), partial.data());
+  GPU_CHECK_KERNEL
+  wpe_compare_finish<<<3, 128>>>(real_lanes * blocks, partial.data(), result.data());
+  GPU_CHECK_KERNEL
+  WpeComparisonError errors[3];
+  result.copy_to_host(errors);
+  FILE* diagnostics = batch_diagnostics_file();
+  fprintf(diagnostics, "%s WPE comparison at force evaluation %llu (%d trajectories; relative denominator max(|single|, 1e-3)):\n",
     nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch", wpe_batch_evaluations_, real_lanes);
   const char* names[] = {"force", "potential", "atomic virial"};
   for (int i = 0; i < 3; ++i)
-    printf("  %s: max absolute %.6g, max relative %.6g%s\n", names[i],
-      errors[i].absolute, errors[i].relative, errors[i].failed ? " (FAIL)" : "");
-  if (errors[0].failed || errors[1].failed || errors[2].failed) {
-    fflush(stdout);
+    fprintf(diagnostics, "  %s: max absolute %.6g, max relative %.6g%s\n", names[i],
+      errors[i].absolute, errors[i].relative, errors[i].first != ULLONG_MAX ? " (FAIL)" : "");
+  if (errors[0].first != ULLONG_MAX || errors[1].first != ULLONG_MAX || errors[2].first != ULLONG_MAX) {
+    fflush(diagnostics);
     for (int i = 0; i < 3; ++i)
-      if (errors[i].failed)
+      if (errors[i].first != ULLONG_MAX) {
+        const size_t length = (i == 0 ? 3 : i == 1 ? 1 : 9) * static_cast<size_t>(n);
+        const size_t index = errors[i].first % length;
         fprintf(stderr, "batch lane %d, atom %zu, %s component %zu: batched %.10g, single %.10g\n",
-          errors[i].lane + 1, errors[i].index % n + 1, names[i], errors[i].index / n,
+          static_cast<int>(errors[i].first / length) + 1, index % n + 1, names[i], index / n,
           errors[i].actual, errors[i].expected);
+      }
     fflush(stderr);
     PRINT_INPUT_ERROR("WPE batch and single-cell evaluations disagree.");
   }
   if (wpe_batch_evaluations_ == 1)
-    printf("%s: initial WPE force, potential and atomic virial checked for %d trajectories.\n",
+    fprintf(diagnostics, "%s: initial WPE force, potential and atomic virial checked for %d trajectories.\n",
       nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch", real_lanes);
+  fflush(diagnostics);
 }
 
 void Force::compute_wpe_batch(

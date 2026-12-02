@@ -648,7 +648,7 @@ static __global__ void find_descriptor(
         charge,
         charge_derivative);
 
-      g_pe[n1] += F;
+      if (g_pe) g_pe[n1] += F;
       g_charge[n1] = charge;
 
       for (int d = 0; d < annmb.dim; ++d) {
@@ -1272,7 +1272,7 @@ static __global__ void find_force_ZBL(
         s_szy -= r12[2] * f12[1];
         s_szz -= r12[2] * f12[2];
       }
-      s_pe += f * 0.5f;
+      if (g_pe) s_pe += f * 0.5f;
     }
     g_fx[n1] += s_fx;
     g_fy[n1] += s_fy;
@@ -1288,7 +1288,7 @@ static __global__ void find_force_ZBL(
       g_virial[n1 + 7 * N] += s_szx;
       g_virial[n1 + 8 * N] += s_szy;
     }
-    g_pe[n1] += s_pe;
+    if (g_pe) g_pe[n1] += s_pe;
   }
 }
 
@@ -1347,7 +1347,7 @@ static __global__ void find_force_charge_real_space(
 
       float erfc_r = erfc(charge_para.alpha * d12) * d12inv;
       D_real += q2 * erfc_r;
-      s_pe += 0.5f * qq * erfc_r;
+      if (g_pe) s_pe += 0.5f * qq * erfc_r;
       float f2 = erfc_r + charge_para.two_alpha_over_sqrt_pi * exp(-charge_para.alpha * charge_para.alpha * d12 * d12);
       f2 *= -0.5f * K_C_SP * qq * d12inv * d12inv;
       float f12[3] = {r12[0] * f2, r12[1] * f2, r12[2] * f2};
@@ -1383,7 +1383,7 @@ static __global__ void find_force_charge_real_space(
       g_virial[n1 + 8 * N] += s_szy;
     }
     g_D_real[n1] += K_C_SP * D_real;
-    g_pe[n1] += K_C_SP * s_pe;
+    if (g_pe) g_pe[n1] += K_C_SP * s_pe;
   }
 }
 
@@ -1397,6 +1397,7 @@ void NEP_Charge::compute_large_box(
   GPU_Vector<double>& virial_per_atom)
 {
   double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1460,7 +1461,7 @@ void NEP_Charge::compute_large_box(
     position_per_atom.data(),
     position_per_atom.data() + N,
     position_per_atom.data() + N * 2,
-    potential_per_atom.data(),
+    potential_output,
     nep_data.Fp.data(),
     nep_data.charge.data(),
     nep_data.charge_derivative.data(),
@@ -1569,7 +1570,7 @@ void NEP_Charge::compute_large_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data(),
+      potential_output,
       nep_data.D_real.data());
     GPU_CHECK_KERNEL
   }
@@ -1653,7 +1654,7 @@ void NEP_Charge::compute_large_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data());
+      potential_output);
     GPU_CHECK_KERNEL
   }
 }
@@ -1668,6 +1669,7 @@ void NEP_Charge::compute_small_box(
   GPU_Vector<double>& virial_per_atom)
 {
   double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
+  double* potential_output = box.needs_potential() ? potential_per_atom.data() : nullptr;
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1739,7 +1741,7 @@ void NEP_Charge::compute_small_box(
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
     small_box_data.r12.data() + size_x12 * 5,
-    potential_per_atom.data(),
+    potential_output,
     nep_data.Fp.data(),
     nep_data.charge.data(),
     nep_data.charge_derivative.data(),
@@ -1846,7 +1848,7 @@ void NEP_Charge::compute_small_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data(),
+      potential_output,
       nep_data.D_real.data());
     GPU_CHECK_KERNEL
   }
@@ -1916,7 +1918,7 @@ void NEP_Charge::compute_small_box(
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
       virial_output,
-      potential_per_atom.data());
+      potential_output);
     GPU_CHECK_KERNEL
   }
 }

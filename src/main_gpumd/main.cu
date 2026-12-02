@@ -374,10 +374,24 @@ static bool execute_nve_batch(const RunInput& input)
   }
   int batch_size = 0;
   double temperature = 0;
-  if (command->tokens.size() != 4 || !is_valid_int(command->tokens[1], &batch_size) ||
+  if ((command->tokens.size() != 4 && command->tokens.size() != 5) || !is_valid_int(command->tokens[1], &batch_size) ||
       batch_size <= 0 || batch_size > 65535 || !is_valid_real(command->tokens[3], &temperature) ||
       !std::isfinite(temperature) || temperature <= 0)
-    PRINT_INPUT_ERROR("Use nve_batch <positive batch size> <restart directory> <positive T_ref>.");
+    PRINT_INPUT_ERROR("Use nve_batch <positive batch size> <restart directory> <positive T_ref> [wpe|native].");
+#ifdef GPUMD_WPE_ENABLED
+  bool native_backend = false;
+#else
+  bool native_backend = true;
+#endif
+  if (command->tokens.size() == 5) {
+    if (command->tokens[4] == "native") native_backend = true;
+    else if (command->tokens[4] == "wpe") native_backend = false;
+    else PRINT_INPUT_ERROR("nve_batch backend must be wpe or native.");
+  }
+#ifndef GPUMD_WPE_ENABLED
+  if (!native_backend) PRINT_INPUT_ERROR("nve_batch wpe backend requires a WPE build.");
+#endif
+  printf("nve_batch force backend: %s\n", native_backend ? "native" : "wpe");
   std::vector<std::string> lines;
   int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0;
   for (const auto& line : input.lines()) {
@@ -497,13 +511,13 @@ static bool execute_nve_batch(const RunInput& input)
   }
   RunInput batch_input(lines);
 #ifdef GPUMD_WPE_ENABLED
-  batch_size = std::min(batch_size, WPE_MAX_QUEUE_LANES);
+  if (!native_backend) batch_size = std::min(batch_size, WPE_MAX_QUEUE_LANES);
 #endif
   for (size_t first = 0; first < files.size(); first += batch_size) {
     const size_t last = std::min(first + static_cast<size_t>(batch_size), files.size());
     std::vector<std::string> paths(files.begin() + first, files.begin() + last);
     std::vector<std::string> output_names(outputs.begin() + first, outputs.begin() + last);
-    Run run(batch_input, paths, output_names, temperature, files.front());
+    Run run(batch_input, paths, output_names, temperature, files.front(), native_backend);
   }
   return true;
 }

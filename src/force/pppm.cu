@@ -319,7 +319,8 @@ __global__ void find_force_from_field(
   float* g_D_real,
   double* g_fx,
   double* g_fy,
-  double* g_fz)
+  double* g_fz,
+  double* g_pe)
 {
   const int lane_size = (N2 - N1) / box.batch_count;
   const int n = blockIdx.x * blockDim.x + threadIdx.x + N1 + blockIdx.y * lane_size;
@@ -368,6 +369,7 @@ __global__ void find_force_from_field(
       }
     }
     g_D_real[n] = 2.0f * K_C_SP * D_real;
+    if (g_pe) g_pe[n] += (K_C_SP * g_charge[n]) * D_real;
     g_fx[n] += q * E[0];
     g_fy[n] += q * E[1];
     g_fz[n] += q * E[2];
@@ -1759,7 +1761,8 @@ void PPPM::find_force(
       D_real.data(),
       force_per_atom.data(),
       force_per_atom.data() + N,
-      force_per_atom.data() + N * 2);
+      force_per_atom.data() + N * 2,
+      box.batch_nve && box.batch_report_energy ? potential_per_atom.data() : nullptr);
     GPU_CHECK_KERNEL
 
     // then get average potential and virial when needed by the caller

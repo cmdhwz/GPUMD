@@ -46,7 +46,7 @@ void evaluate(Potential& p, Box& box, Frame& f, const std::vector<int>& types,
   f.type.copy_from_host(types.data());
   f.pos.copy_from_host(positions.data());
   f.velocity.copy_from_host(velocity.data());
-  f.pe.fill(0.0);
+  f.pe.fill(box.batch_nve && !box.batch_sample_virial && !box.batch_report_energy ? 123.0 : 0.0);
   f.force.fill(0.0);
   f.virial.fill(box.batch_sample_virial ? 0.0 : 123.0);
   p.compute(box, f.type, f.pos, f.pe, f.force, f.virial);
@@ -91,8 +91,9 @@ void run(const char* model, bool charged, double cutoff, int lane_count, unsigne
 
   // Atom 2 starts beyond cutoff + 1 A skin relative to atom 0, then crosses
   // into cutoff; selected lanes move more than skin/2 by different distances.
-  for (int stage = 0; stage < 3; ++stage) {
-    batch_box.batch_sample_virial = stage != 1;
+  for (int stage = 0; stage < 4; ++stage) {
+    batch_box.batch_sample_virial = stage == 0 || stage == 2;
+    batch_box.batch_report_energy = stage == 3;
     std::vector<double> bp(3*lane_count*atoms), bv(3*lane_count*atoms);
     std::vector<std::vector<double>> lp(lane_count), lv(lane_count);
     for (int lane = 0; lane < lane_count; ++lane) {
@@ -108,6 +109,14 @@ void run(const char* model, bool charged, double cutoff, int lane_count, unsigne
       }
     }
     evaluate(*batch_model, batch_box, batch, bt, bp, bv);
+    if (!batch_box.batch_sample_virial && !batch_box.batch_report_energy) {
+      std::vector<double> untouched(lane_count * atoms);
+      batch.pe.copy_to_host(untouched.data());
+      if (!std::all_of(untouched.begin(), untouched.end(), [](double pe) { return pe == 123.0; })) {
+        std::fprintf(stderr, "ordinary step wrote atomic potential energy\n");
+        std::exit(1);
+      }
+    }
     if (!batch_box.batch_sample_virial) {
       std::vector<double> untouched(9*lane_count*atoms);
       batch.virial.copy_to_host(untouched.data());
@@ -119,8 +128,9 @@ void run(const char* model, bool charged, double cutoff, int lane_count, unsigne
     for (int lane = 0; lane < lane_count; ++lane) {
       evaluate(*singles[lane], single_box[lane], *lanes[lane], t, lp[lane], lv[lane]);
       compare("force", batch.force, lanes[lane]->force, 3, lane, lane_count, stage);
-      if (batch_box.batch_sample_virial) {
+      if (batch_box.batch_sample_virial || batch_box.batch_report_energy)
         compare("potential", batch.pe, lanes[lane]->pe, 1, lane, lane_count, stage);
+      if (batch_box.batch_sample_virial) {
         compare("virial", batch.virial, lanes[lane]->virial, 9, lane, lane_count, stage);
         compare("heat", batch.heat, lanes[lane]->heat, 5, lane, lane_count, stage);
       }

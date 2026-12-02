@@ -14,7 +14,11 @@ files. This must be the first effective command in ``run.in``::
   run 100000
 
 The arguments are the maximum batch size (1--65535), the backup directory,
-and the positive reference temperature in kelvin for HAC normalization.
+the positive reference temperature in kelvin for HAC normalization, and an optional
+backend (``wpe`` or ``native``). A WPE build defaults to ``wpe``; ordinary
+GPUMD defaults to ``native`` and rejects ``wpe``. Native batch supports NEP4
+and qNEP charge1/charge2, including ZBL; charge3 requires WPE. WPE batches
+are limited to 128 trajectories and larger requests are split.
 All top-level regular files ending in ``.xyz`` are processed in filename order;
 the final batch may be smaller. ``restart_step_XXXXXXXXXX.xyz`` produces
 ``hac_step_XXXXXXXXXX.out``; other files produce ``hac_file_<stem>.out`` in the
@@ -30,5 +34,13 @@ file in filename order is the reference. Only one each of ``potential``,
 Use a temperature-independent NEP4 or qNEP model, optionally with ZBL.
 For qNEP, both Ewald and PPPM use independent electrostatics per trajectory.
 Other commands and DFT-D3 are unsupported. WPE batch execution is experimental.
+For multi-trajectory WPE batches, every real trajectory is checked against a fresh independent
+single-cell WPE evaluation on force evaluations 1, 2, 11 and 101, and every
+``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations thereafter (default 10000).
+Force, per-atom potential and atomic virial errors are compared in parallel on
+the GPU. The working directory's ``batch_diagnostics.out`` records these
+comparisons, initial center-of-mass velocities and per-trajectory energy
+reports for all batches in the invocation. Each new invocation starts a new
+diagnostics file. Step progress is printed to the main log.
 This mode uses one GPU. The cell is
 shared but interactions and HAC are computed independently for each trajectory.
