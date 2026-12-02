@@ -48,6 +48,55 @@
 
 void print_welcome_information();
 
+#if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
+// WPE writes its mesh announcement directly to libc stdout and has no logging callback.
+class BatchMeshLog {
+  FILE* destination = stdout;
+  FILE* filter = nullptr;
+  std::set<std::string> meshes;
+  bool line_start = true;
+
+  static ssize_t write(void* cookie, const char* data, size_t size)
+  {
+    auto& log = *static_cast<BatchMeshLog*>(cookie);
+    const char* end = data + size;
+    while (data < end) {
+      const char* newline = static_cast<const char*>(std::memchr(data, '\n', end - data));
+      size_t length = newline ? size_t(newline + 1 - data) : size_t(end - data);
+      constexpr char prefix[] = "PPPM mesh: ";
+      bool duplicate = log.line_start && newline && length >= sizeof(prefix) &&
+        std::memcmp(data, prefix, sizeof(prefix) - 1) == 0 &&
+        !log.meshes.emplace(data, length).second;
+      if (!duplicate && std::fwrite(data, 1, length, log.destination) != length) return 0;
+      log.line_start = newline != nullptr;
+      data += length;
+    }
+    return std::fflush(log.destination) == 0 ? static_cast<ssize_t>(size) : 0;
+  }
+
+public:
+  explicit BatchMeshLog(bool enabled)
+  {
+    if (!enabled) return;
+    cookie_io_functions_t io{};
+    io.write = write;
+    filter = fopencookie(this, "w", io);
+    if (filter) {
+      std::fflush(destination);
+      std::setvbuf(filter, nullptr, _IOLBF, 0);
+      stdout = filter;
+    }
+  }
+  ~BatchMeshLog()
+  {
+    if (filter) {
+      stdout = destination;
+      std::fclose(filter);
+    }
+  }
+};
+#endif
+
 static void ensure_batch_directory(const std::string& path)
 {
 #ifdef _WIN32
@@ -473,6 +522,9 @@ int main(int argc, char* argv[])
   const auto time_begin = std::chrono::high_resolution_clock::now();
 
   RunInput run_input("run.in");
+#if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
+  BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch"));
+#endif
   Deposition deposition;
   if (execute_nvt_batch(run_input) || execute_nve_batch(run_input)) {
     // Each batch has already been run with a fresh Run and potential.

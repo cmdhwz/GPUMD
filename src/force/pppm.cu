@@ -27,6 +27,8 @@ The k-space part of the PPPM method.
 #include <cstdio>
 #include <iostream>
 #include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace{
@@ -1250,7 +1252,8 @@ void PPPM::find_para(const int N, const Box& box)
 void PPPM::print_mesh(const int N1, const int N2, const Box& box, const GPU_Vector<float>& charge)
 {
   const double volume = box.get_volume();
-  printf(
+  char mesh_line[256];
+  std::snprintf(mesh_line, sizeof(mesh_line),
     "PPPM mesh: %d x %d x %d (target spacing %.17g A; actual spacing %.17g %.17g %.17g A).\n",
     para.K[0],
     para.K[1],
@@ -1259,6 +1262,8 @@ void PPPM::print_mesh(const int N1, const int N2, const Box& box, const GPU_Vect
     volume / box.get_area(0) / para.K[0],
     volume / box.get_area(1) / para.K[1],
     volume / box.get_area(2) / para.K[2]);
+  static std::set<std::string> batch_meshes;
+  if (!box.batch_mode || batch_meshes.insert(mesh_line).second) std::fputs(mesh_line, stdout);
 
   // Root-mean-square force error for ik differentiation and five-point charge assignment
   // with the optimal influence function, Eq. (38) of M. Deserno and C. Holm, JCP 109, 7694 (1998).
