@@ -264,6 +264,9 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   } else {
     initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
     box.batch_mode = true;
+#ifndef GPUMD_WPE_ENABLED
+    box.batch_nve = true;
+#endif
     box.batch_count = batch_files.size();
     atom.batch_outputs = batch_outputs;
     integrate.set_batch_temperature(batch_temperature);

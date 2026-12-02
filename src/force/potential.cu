@@ -102,15 +102,17 @@ static __global__ void gpu_find_force_many_body(
       s_fz += f12z - f21z;
 
       // per-atom virial
-      s_sxx += x12 * f21x;
-      s_sxy += x12 * f21y;
-      s_sxz += x12 * f21z;
-      s_syx += y12 * f21x;
-      s_syy += y12 * f21y;
-      s_syz += y12 * f21z;
-      s_szx += z12 * f21x;
-      s_szy += z12 * f21y;
-      s_szz += z12 * f21z;
+      if (g_virial) {
+        s_sxx += x12 * f21x;
+        s_sxy += x12 * f21y;
+        s_sxz += x12 * f21z;
+        s_syx += y12 * f21x;
+        s_syy += y12 * f21y;
+        s_syz += y12 * f21z;
+        s_szx += z12 * f21x;
+        s_szy += z12 * f21y;
+        s_szz += z12 * f21z;
+      }
     }
 
     // save force
@@ -122,15 +124,17 @@ static __global__ void gpu_find_force_many_body(
     // xx xy xz    0 3 4
     // yx yy yz    6 1 5
     // zx zy zz    7 8 2
-    g_virial[n1 + 0 * number_of_particles] += s_sxx;
-    g_virial[n1 + 1 * number_of_particles] += s_syy;
-    g_virial[n1 + 2 * number_of_particles] += s_szz;
-    g_virial[n1 + 3 * number_of_particles] += s_sxy;
-    g_virial[n1 + 4 * number_of_particles] += s_sxz;
-    g_virial[n1 + 5 * number_of_particles] += s_syz;
-    g_virial[n1 + 6 * number_of_particles] += s_syx;
-    g_virial[n1 + 7 * number_of_particles] += s_szx;
-    g_virial[n1 + 8 * number_of_particles] += s_szy;
+    if (g_virial) {
+      g_virial[n1 + 0 * number_of_particles] += s_sxx;
+      g_virial[n1 + 1 * number_of_particles] += s_syy;
+      g_virial[n1 + 2 * number_of_particles] += s_szz;
+      g_virial[n1 + 3 * number_of_particles] += s_sxy;
+      g_virial[n1 + 4 * number_of_particles] += s_sxz;
+      g_virial[n1 + 5 * number_of_particles] += s_syz;
+      g_virial[n1 + 6 * number_of_particles] += s_syx;
+      g_virial[n1 + 7 * number_of_particles] += s_szx;
+      g_virial[n1 + 8 * number_of_particles] += s_szy;
+    }
   }
 }
 
@@ -164,7 +168,7 @@ void Potential::find_properties_many_body(
     force_per_atom.data(),
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + 2 * number_of_atoms,
-    virial_per_atom.data());
+    (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }
 
@@ -256,15 +260,17 @@ static __global__ void gpu_find_force_many_body(
       s_fz += f12z - f21z;
 
       // per-atom virial
-      s_sxx += x12 * f21x;
-      s_syy += y12 * f21y;
-      s_szz += z12 * f21z;
-      s_sxy += x12 * f21y;
-      s_sxz += x12 * f21z;
-      s_syx += y12 * f21x;
-      s_syz += y12 * f21z;
-      s_szx += z12 * f21x;
-      s_szy += z12 * f21y;
+      if (g_virial) {
+        s_sxx += x12 * f21x;
+        s_syy += y12 * f21y;
+        s_szz += z12 * f21z;
+        s_sxy += x12 * f21y;
+        s_sxz += x12 * f21z;
+        s_syx += y12 * f21x;
+        s_syz += y12 * f21z;
+        s_szx += z12 * f21x;
+        s_szy += z12 * f21y;
+      }
     }
 
     // save force
@@ -276,15 +282,17 @@ static __global__ void gpu_find_force_many_body(
     // xx xy xz    0 3 4
     // yx yy yz    6 1 5
     // zx zy zz    7 8 2
-    g_virial[n1 + 0 * number_of_particles] += s_sxx;
-    g_virial[n1 + 1 * number_of_particles] += s_syy;
-    g_virial[n1 + 2 * number_of_particles] += s_szz;
-    g_virial[n1 + 3 * number_of_particles] += s_sxy;
-    g_virial[n1 + 4 * number_of_particles] += s_sxz;
-    g_virial[n1 + 5 * number_of_particles] += s_syz;
-    g_virial[n1 + 6 * number_of_particles] += s_syx;
-    g_virial[n1 + 7 * number_of_particles] += s_szx;
-    g_virial[n1 + 8 * number_of_particles] += s_szy;
+    if (g_virial) {
+      g_virial[n1 + 0 * number_of_particles] += s_sxx;
+      g_virial[n1 + 1 * number_of_particles] += s_syy;
+      g_virial[n1 + 2 * number_of_particles] += s_szz;
+      g_virial[n1 + 3 * number_of_particles] += s_sxy;
+      g_virial[n1 + 4 * number_of_particles] += s_sxz;
+      g_virial[n1 + 5 * number_of_particles] += s_syz;
+      g_virial[n1 + 6 * number_of_particles] += s_syx;
+      g_virial[n1 + 7 * number_of_particles] += s_szx;
+      g_virial[n1 + 8 * number_of_particles] += s_szy;
+    }
   }
 }
 
@@ -318,6 +326,6 @@ void Potential::find_properties_many_body(
     force_per_atom.data(),
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + 2 * number_of_atoms,
-    virial_per_atom.data());
+    (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }

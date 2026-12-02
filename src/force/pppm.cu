@@ -219,11 +219,13 @@ void __global__ ik_times_mesh_times_G(
   const float* g_kz,
   const float* g_G,
   const gpufftComplex* g_mesh_fft,
+  gpufftComplex* g_mesh_G,
   gpufftComplex* g_mesh_fft_x,
   gpufftComplex* g_mesh_fft_y,
   gpufftComplex* g_mesh_fft_z)
 {
   g_mesh_fft += size_t(blockIdx.y) * para.K0K1K2;
+  g_mesh_G += size_t(blockIdx.y) * para.K0K1K2;
   g_mesh_fft_x += size_t(blockIdx.y) * para.K0K1K2;
   g_mesh_fft_y += size_t(blockIdx.y) * para.K0K1K2;
   g_mesh_fft_z += size_t(blockIdx.y) * para.K0K1K2;
@@ -234,25 +236,10 @@ void __global__ ik_times_mesh_times_G(
     const float kz = g_kz[n];
     const float G = g_G[n];
     gpufftComplex mesh_fft = g_mesh_fft[n];
+    g_mesh_G[n] = {mesh_fft.x * G, mesh_fft.y * G};
     g_mesh_fft_x[n] = {mesh_fft.y * kx * G, -mesh_fft.x * kx * G};
     g_mesh_fft_y[n] = {mesh_fft.y * ky * G, -mesh_fft.x * ky * G};
     g_mesh_fft_z[n] = {mesh_fft.y * kz * G, -mesh_fft.x * kz * G};
-  }
-}
-
-void __global__ find_mesh_G(
-  const PPPM::Para para,
-  const float* g_G,
-  const gpufftComplex* g_mesh,
-  gpufftComplex* g_mesh_G)
-{
-  g_mesh += size_t(blockIdx.y) * para.K0K1K2;
-  g_mesh_G += size_t(blockIdx.y) * para.K0K1K2;
-  const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < para.K0K1K2) {
-    const float G = g_G[n];
-    gpufftComplex mesh = g_mesh[n];
-    g_mesh_G[n] = {mesh.x * G, mesh.y * G};
   }
 }
 
@@ -1185,6 +1172,7 @@ void PPPM::destroy_plans()
 void PPPM::allocate_memory(const bool batch_mode)
 {
   destroy_plans();
+  nve_k_valid_ = false;
   kx.resize(para.K0K1K2);
   ky.resize(para.K0K1K2);
   kz.resize(para.K0K1K2);
@@ -1219,6 +1207,7 @@ void PPPM::initialize(
   const float alpha_input, const bool need_peratom_virial_input, const double mesh_spacing_input)
 {
   destroy_plans();
+  nve_k_valid_ = false;
   para = {};
   mesh_spacing = mesh_spacing_input;
   need_peratom_virial = need_peratom_virial_input;
@@ -1632,6 +1621,7 @@ void PPPM::find_force(
   GPU_Vector<double>& potential_per_atom)
 {
   if (box.batch_boxes_host != nullptr) {
+    nve_k_valid_ = false;
     find_force_heterogeneous(
       N, N1, N2, box, charge, position_per_atom, D_real,
       force_per_atom, virial_per_atom, potential_per_atom);
@@ -1647,13 +1637,15 @@ void PPPM::find_force(
     print_mesh(N1, N1 + lane_size, box, charge);
   }
 
-  find_k_and_G_opt<<<(para.K0K1K2 - 1) / 64 + 1, 64>>>(
-    para, 
-    kx.data(), 
-    ky.data(), 
-    kz.data(), 
-    G.data());
-  GPU_CHECK_KERNEL
+  bool reuse_k = box.batch_nve && nve_k_valid_;
+  for (int i = 0; i < 18 && reuse_k; ++i) reuse_k = nve_cell_[i] == box.cpu_h[i];
+  if (!reuse_k) {
+    find_k_and_G_opt<<<(para.K0K1K2 - 1) / 64 + 1, 64>>>(
+      para, kx.data(), ky.data(), kz.data(), G.data());
+    GPU_CHECK_KERNEL
+    nve_k_valid_ = box.batch_nve;
+    for (int i = 0; i < 18; ++i) nve_cell_[i] = box.cpu_h[i];
+  }
 
   set_mesh_to_zero<<<dim3((para.K0K1K2 - 1) / 64 + 1, batch_count), 64>>>(para, mesh.data());
   GPU_CHECK_KERNEL
@@ -1682,16 +1674,10 @@ void PPPM::find_force(
     kz.data(),
     G.data(),
     mesh.data(),
+    mesh_fields.data() + 0 * batch_mesh,
     mesh_fields.data() + 1 * batch_mesh,
     mesh_fields.data() + 2 * batch_mesh,
     mesh_fields.data() + 3 * batch_mesh);
-  GPU_CHECK_KERNEL
-
-  find_mesh_G<<<dim3((para.K0K1K2 - 1) / 64 + 1, batch_count), 64>>>(
-    para,
-    G.data(),
-    mesh.data(),
-    mesh_fields.data() + 0 * batch_mesh);
   GPU_CHECK_KERNEL
 
   if (full_virial) {
@@ -1771,20 +1757,22 @@ void PPPM::find_force(
       force_per_atom.data() + N * 2);
     GPU_CHECK_KERNEL
 
-    // then get average potential and virial
-    find_potential_and_virial<<<dim3(7, batch_count), 1024>>>(
-      N,
-      batch_count == 1 ? 0 : N1,
-      batch_count == 1 ? N : N2,
-      batch_count,
-      para,
-      mesh.data(),
-      kx.data(),
-      ky.data(),
-      kz.data(),
-      G.data(),
-      virial_per_atom.data(),
-      potential_per_atom.data());
-    GPU_CHECK_KERNEL
+    // then get average potential and virial when needed by the caller
+    if (!box.batch_nve) {
+      find_potential_and_virial<<<dim3(7, batch_count), 1024>>>(
+        N,
+        batch_count == 1 ? 0 : N1,
+        batch_count == 1 ? N : N2,
+        batch_count,
+        para,
+        mesh.data(),
+        kx.data(),
+        ky.data(),
+        kz.data(),
+        G.data(),
+        virial_per_atom.data(),
+        potential_per_atom.data());
+      GPU_CHECK_KERNEL
+    }
   }
 }

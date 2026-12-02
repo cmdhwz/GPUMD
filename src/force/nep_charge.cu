@@ -1043,15 +1043,17 @@ static __global__ void find_force_radial(
       s_fx += f12[0] - f21[0];
       s_fy += f12[1] - f21[1];
       s_fz += f12[2] - f21[2];
-      s_sxx += r12[0] * f21[0];
-      s_syy += r12[1] * f21[1];
-      s_szz += r12[2] * f21[2];
-      s_sxy += r12[0] * f21[1];
-      s_sxz += r12[0] * f21[2];
-      s_syx += r12[1] * f21[0];
-      s_syz += r12[1] * f21[2];
-      s_szx += r12[2] * f21[0];
-      s_szy += r12[2] * f21[1];
+      if (g_virial) {
+        s_sxx += r12[0] * f21[0];
+        s_syy += r12[1] * f21[1];
+        s_szz += r12[2] * f21[2];
+        s_sxy += r12[0] * f21[1];
+        s_sxz += r12[0] * f21[2];
+        s_syx += r12[1] * f21[0];
+        s_syz += r12[1] * f21[2];
+        s_szx += r12[2] * f21[0];
+        s_szy += r12[2] * f21[1];
+      }
     }
     g_fx[n1] += s_fx;
     g_fy[n1] += s_fy;
@@ -1060,15 +1062,17 @@ static __global__ void find_force_radial(
     // xx xy xz    0 3 4
     // yx yy yz    6 1 5
     // zx zy zz    7 8 2
-    g_virial[n1 + 0 * N] += s_sxx;
-    g_virial[n1 + 1 * N] += s_syy;
-    g_virial[n1 + 2 * N] += s_szz;
-    g_virial[n1 + 3 * N] += s_sxy;
-    g_virial[n1 + 4 * N] += s_sxz;
-    g_virial[n1 + 5 * N] += s_syz;
-    g_virial[n1 + 6 * N] += s_syx;
-    g_virial[n1 + 7 * N] += s_szx;
-    g_virial[n1 + 8 * N] += s_szy;
+    if (g_virial) {
+      g_virial[n1 + 0 * N] += s_sxx;
+      g_virial[n1 + 1 * N] += s_syy;
+      g_virial[n1 + 2 * N] += s_szz;
+      g_virial[n1 + 3 * N] += s_sxy;
+      g_virial[n1 + 4 * N] += s_sxz;
+      g_virial[n1 + 5 * N] += s_syz;
+      g_virial[n1 + 6 * N] += s_syx;
+      g_virial[n1 + 7 * N] += s_szx;
+      g_virial[n1 + 8 * N] += s_szy;
+    }
   }
 }
 
@@ -1257,29 +1261,33 @@ static __global__ void find_force_ZBL(
       s_fx += f12[0] - f21[0];
       s_fy += f12[1] - f21[1];
       s_fz += f12[2] - f21[2];
-      s_sxx -= r12[0] * f12[0];
-      s_sxy -= r12[0] * f12[1];
-      s_sxz -= r12[0] * f12[2];
-      s_syx -= r12[1] * f12[0];
-      s_syy -= r12[1] * f12[1];
-      s_syz -= r12[1] * f12[2];
-      s_szx -= r12[2] * f12[0];
-      s_szy -= r12[2] * f12[1];
-      s_szz -= r12[2] * f12[2];
+      if (g_virial) {
+        s_sxx -= r12[0] * f12[0];
+        s_sxy -= r12[0] * f12[1];
+        s_sxz -= r12[0] * f12[2];
+        s_syx -= r12[1] * f12[0];
+        s_syy -= r12[1] * f12[1];
+        s_syz -= r12[1] * f12[2];
+        s_szx -= r12[2] * f12[0];
+        s_szy -= r12[2] * f12[1];
+        s_szz -= r12[2] * f12[2];
+      }
       s_pe += f * 0.5f;
     }
     g_fx[n1] += s_fx;
     g_fy[n1] += s_fy;
     g_fz[n1] += s_fz;
-    g_virial[n1 + 0 * N] += s_sxx;
-    g_virial[n1 + 1 * N] += s_syy;
-    g_virial[n1 + 2 * N] += s_szz;
-    g_virial[n1 + 3 * N] += s_sxy;
-    g_virial[n1 + 4 * N] += s_sxz;
-    g_virial[n1 + 5 * N] += s_syz;
-    g_virial[n1 + 6 * N] += s_syx;
-    g_virial[n1 + 7 * N] += s_szx;
-    g_virial[n1 + 8 * N] += s_szy;
+    if (g_virial) {
+      g_virial[n1 + 0 * N] += s_sxx;
+      g_virial[n1 + 1 * N] += s_syy;
+      g_virial[n1 + 2 * N] += s_szz;
+      g_virial[n1 + 3 * N] += s_sxy;
+      g_virial[n1 + 4 * N] += s_sxz;
+      g_virial[n1 + 5 * N] += s_syz;
+      g_virial[n1 + 6 * N] += s_syx;
+      g_virial[n1 + 7 * N] += s_szx;
+      g_virial[n1 + 8 * N] += s_szy;
+    }
     g_pe[n1] += s_pe;
   }
 }
@@ -1348,28 +1356,32 @@ static __global__ void find_force_charge_real_space(
       s_fx += f12[0] - f21[0];
       s_fy += f12[1] - f21[1];
       s_fz += f12[2] - f21[2];
-      s_sxx -= r12[0] * f12[0];
-      s_sxy -= r12[0] * f12[1];
-      s_sxz -= r12[0] * f12[2];
-      s_syx -= r12[1] * f12[0];
-      s_syy -= r12[1] * f12[1];
-      s_syz -= r12[1] * f12[2];
-      s_szx -= r12[2] * f12[0];
-      s_szy -= r12[2] * f12[1];
-      s_szz -= r12[2] * f12[2];
+      if (g_virial) {
+        s_sxx -= r12[0] * f12[0];
+        s_sxy -= r12[0] * f12[1];
+        s_sxz -= r12[0] * f12[2];
+        s_syx -= r12[1] * f12[0];
+        s_syy -= r12[1] * f12[1];
+        s_syz -= r12[1] * f12[2];
+        s_szx -= r12[2] * f12[0];
+        s_szy -= r12[2] * f12[1];
+        s_szz -= r12[2] * f12[2];
+      }
     }
     g_fx[n1] += s_fx;
     g_fy[n1] += s_fy;
     g_fz[n1] += s_fz;
-    g_virial[n1 + 0 * N] += s_sxx;
-    g_virial[n1 + 1 * N] += s_syy;
-    g_virial[n1 + 2 * N] += s_szz;
-    g_virial[n1 + 3 * N] += s_sxy;
-    g_virial[n1 + 4 * N] += s_sxz;
-    g_virial[n1 + 5 * N] += s_syz;
-    g_virial[n1 + 6 * N] += s_syx;
-    g_virial[n1 + 7 * N] += s_szx;
-    g_virial[n1 + 8 * N] += s_szy;
+    if (g_virial) {
+      g_virial[n1 + 0 * N] += s_sxx;
+      g_virial[n1 + 1 * N] += s_syy;
+      g_virial[n1 + 2 * N] += s_szz;
+      g_virial[n1 + 3 * N] += s_sxy;
+      g_virial[n1 + 4 * N] += s_sxz;
+      g_virial[n1 + 5 * N] += s_syz;
+      g_virial[n1 + 6 * N] += s_syx;
+      g_virial[n1 + 7 * N] += s_szx;
+      g_virial[n1 + 8 * N] += s_szy;
+    }
     g_D_real[n1] += K_C_SP * D_real;
     g_pe[n1] += K_C_SP * s_pe;
   }
@@ -1384,6 +1396,7 @@ void NEP_Charge::compute_large_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
+  double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1451,7 +1464,7 @@ void NEP_Charge::compute_large_box(
     nep_data.Fp.data(),
     nep_data.charge.data(),
     nep_data.charge_derivative.data(),
-    virial_per_atom.data(),
+    virial_output,
     nep_data.sum_fxyz.data());
   GPU_CHECK_KERNEL
 
@@ -1555,7 +1568,7 @@ void NEP_Charge::compute_large_box(
       force_per_atom.data(),
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
-      virial_per_atom.data(),
+      virial_output,
       potential_per_atom.data(),
       nep_data.D_real.data());
     GPU_CHECK_KERNEL
@@ -1585,7 +1598,7 @@ void NEP_Charge::compute_large_box(
     force_per_atom.data(),
     force_per_atom.data() + N,
     force_per_atom.data() + N * 2,
-    virial_per_atom.data());
+    virial_output);
   GPU_CHECK_KERNEL
 
   find_partial_force_angular<<<grid_size, BLOCK_SIZE>>>(
@@ -1639,7 +1652,7 @@ void NEP_Charge::compute_large_box(
       force_per_atom.data(),
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
-      virial_per_atom.data(),
+      virial_output,
       potential_per_atom.data());
     GPU_CHECK_KERNEL
   }
@@ -1654,6 +1667,7 @@ void NEP_Charge::compute_small_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
+  double* virial_output = (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data();
   const int BLOCK_SIZE = 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
@@ -1729,7 +1743,7 @@ void NEP_Charge::compute_small_box(
     nep_data.Fp.data(),
     nep_data.charge.data(),
     nep_data.charge_derivative.data(),
-    virial_per_atom.data(),
+    virial_output,
     nep_data.sum_fxyz.data());
   GPU_CHECK_KERNEL
 
@@ -1831,7 +1845,7 @@ void NEP_Charge::compute_small_box(
       force_per_atom.data(),
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
-      virial_per_atom.data(),
+      virial_output,
       potential_per_atom.data(),
       nep_data.D_real.data());
     GPU_CHECK_KERNEL
@@ -1860,7 +1874,7 @@ void NEP_Charge::compute_small_box(
     force_per_atom.data(),
     force_per_atom.data() + N,
     force_per_atom.data() + N * 2,
-    virial_per_atom.data());
+    virial_output);
   GPU_CHECK_KERNEL
 
   find_force_angular_small_box<<<grid_size, BLOCK_SIZE>>>(
@@ -1882,7 +1896,7 @@ void NEP_Charge::compute_small_box(
     force_per_atom.data(),
     force_per_atom.data() + N,
     force_per_atom.data() + N * 2,
-    virial_per_atom.data());
+    virial_output);
   GPU_CHECK_KERNEL
 
   if (zbl.enabled) {
@@ -1901,7 +1915,7 @@ void NEP_Charge::compute_small_box(
       force_per_atom.data(),
       force_per_atom.data() + N,
       force_per_atom.data() + N * 2,
-      virial_per_atom.data(),
+      virial_output,
       potential_per_atom.data());
     GPU_CHECK_KERNEL
   }

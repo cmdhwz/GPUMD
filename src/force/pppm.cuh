@@ -56,6 +56,8 @@ public:
   };
 private:
   Para para = {};
+  bool nve_k_valid_ = false;
+  double nve_cell_[18] = {};
   double mesh_spacing = 1.0;
   GPU_Vector<float> kx;
   GPU_Vector<float> ky;

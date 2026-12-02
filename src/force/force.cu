@@ -346,15 +346,17 @@ static __global__ void initialize_properties(
     g_fy[n1] = 0.0;
     g_fz[n1] = 0.0;
     g_pe[n1] = 0.0;
-    g_virial[n1 + 0 * N] = 0.0;
-    g_virial[n1 + 1 * N] = 0.0;
-    g_virial[n1 + 2 * N] = 0.0;
-    g_virial[n1 + 3 * N] = 0.0;
-    g_virial[n1 + 4 * N] = 0.0;
-    g_virial[n1 + 5 * N] = 0.0;
-    g_virial[n1 + 6 * N] = 0.0;
-    g_virial[n1 + 7 * N] = 0.0;
-    g_virial[n1 + 8 * N] = 0.0;
+    if (g_virial) {
+      g_virial[n1 + 0 * N] = 0.0;
+      g_virial[n1 + 1 * N] = 0.0;
+      g_virial[n1 + 2 * N] = 0.0;
+      g_virial[n1 + 3 * N] = 0.0;
+      g_virial[n1 + 4 * N] = 0.0;
+      g_virial[n1 + 5 * N] = 0.0;
+      g_virial[n1 + 6 * N] = 0.0;
+      g_virial[n1 + 7 * N] = 0.0;
+      g_virial[n1 + 8 * N] = 0.0;
+    }
   }
 }
 
@@ -488,7 +490,7 @@ void Force::prepare_compute(
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + number_of_atoms * 2,
     potential_per_atom.data(),
-    virial_per_atom.data());
+    (box.batch_nve && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
   GPU_CHECK_KERNEL
 }
 

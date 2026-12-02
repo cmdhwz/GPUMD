@@ -34,7 +34,9 @@ void find_cell_list(
   GPU_Vector<int>& cell_count,
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
-  GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr);
+  GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr,
+  const int* active_lanes = nullptr,
+  int active_count = 0);
 
 void find_neighbor(
   const int N1,
@@ -49,7 +51,9 @@ void find_neighbor(
   GPU_Vector<int>& NN,
   GPU_Vector<int>& NL,
   const int* rebuild_lane = nullptr,
-  GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr);
+  GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr,
+  const int* active_lanes = nullptr,
+  int active_count = 0);
 
 // For ILP
 void find_neighbor_ilp(
@@ -140,9 +144,11 @@ static __global__ void gpu_sort_neighbor_list(
   int* NL,
   const int* rebuild_lane = nullptr,
   int lane_size = 0,
-  const int* atom_lane = nullptr)
+  const int* atom_lane = nullptr,
+  const int* active_lanes = nullptr)
 {
-  int bid = blockIdx.x;
+  int bid = active_lanes ? active_lanes[blockIdx.x / lane_size] * lane_size + blockIdx.x % lane_size
+                         : blockIdx.x;
   if (rebuild_lane) {
     const int lane = atom_lane ? atom_lane[bid] : (bid / lane_size);
     if (!rebuild_lane[lane]) return;
@@ -190,6 +196,7 @@ public:
 private:
   double skin = 1.0;              // skin distance
   GPU_Vector<int> rebuild_lane;
+  GPU_Vector<int> active_lanes;
   GPU_Vector<BatchCellInfo> lane_cell_info;
   GPU_Vector<int> cell_count;     // for cell list
   GPU_Vector<int> cell_count_sum; // for cell list
