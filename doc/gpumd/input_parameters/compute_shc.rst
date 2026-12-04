@@ -94,6 +94,9 @@ means that
 
 Caveats
 -------
+For three independent drive directions in a single ``hnemd_batch`` run, see
+:ref:`the batch input example and output layout <hnemd_batch_shc_output>`.
+
 This computation can be memory consuming.
 
 If you want to use the in-out decomposition for 2D materials, you need to make the basal plane in the :math:`xy` directions.

@@ -544,6 +544,7 @@ static bool execute_hnemd_batch(const RunInput& input)
   const bool native_backend = batch_native_backend(command->tokens, 2);
   std::vector<std::string> lines;
   int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0;
+  bool has_shc = false;
   double temperature = 0;
   for (const auto& line : input.lines()) {
     if (line.tokens.empty() || &line == command) continue;
@@ -569,6 +570,15 @@ static bool execute_hnemd_batch(const RunInput& input)
           !is_valid_real(t[2], &field) || !is_valid_real(t[3], &y) || !is_valid_real(t[4], &z) ||
           !std::isfinite(field) || !std::isfinite(y) || !std::isfinite(z) || field <= 0 || y != 0 || z != 0)
         PRINT_INPUT_ERROR("hnemd_batch requires compute_hnemd <positive interval> <positive F> 0 0.");
+    } else if (t[0] == "compute_shc") {
+      if (has_shc) PRINT_INPUT_ERROR("hnemd_batch accepts only one compute_shc per run.");
+      int direction = -1;
+      double omega = 0;
+      if (t.size() != 6 || !is_valid_int(t[3], &direction) || direction != 0)
+        PRINT_INPUT_ERROR("Use compute_shc <sample_interval> <Nc> 0 <num_omega> <max_omega> for the three whole-cell drive directions.");
+      if (!is_valid_real(t[5], &omega) || !std::isfinite(omega))
+        PRINT_INPUT_ERROR("SHC max_omega must be finite.");
+      has_shc = true;
     } else if (t[0] == "run") {
       ++runs;
       int steps = 0;

@@ -34,3 +34,34 @@ In the next :attr:`num_omega` rows:
 Only the potential part of the heat current has been included.
 
 If :attr:`group_id` is -1, then the file follows the above rules and will contain :math:`K(t)` and :math:`J_q(\omega)` for each group id except for group id 0. And the contents of the :attr: 'group_id' are arranged from smallest to largest.
+
+.. _hnemd_batch_shc_output:
+
+Three-direction HNEMD batch
+---------------------------
+
+Add one whole-system ``compute_shc`` command to the production run, for example::
+
+  hnemd_batch restart.xyz native
+  potential nep_BaTiS3_iter03_new.txt
+  time_step 1.0
+  ensemble nvt_nhc 300 300 100
+  compute_hnemd 1000 0.00005 0 0
+  compute_shc 4 250 0 1000 150.0
+  run 2000000
+
+In batch mode the direction argument is 0. Each trajectory measures the
+response parallel to its own applied field. At the end of the run the x, y
+and z trajectories append their respective blocks to ``shc_x.out``,
+``shc_y.out`` and ``shc_z.out`` in the working directory. Each block has the
+three columns described above. The time and frequency sections both have
+three columns, so split them by row count after reading the comment header.
+
+In this example the first 499 numeric rows give the windowed correlation
+at intervals of 0.004 ps from -0.996 to +0.996 ps (zero is row 250).
+The next 1000 numeric rows give the spectral heat current at angular
+frequencies from 0.15 to 150 rad/ps. Divide angular frequency by
+:math:`2\pi` for ordinary frequency in THz. Add columns 2 and 3 for the
+total response, including for the z trajectory. The frequency-domain
+values still require volume, temperature, field and unit normalization to
+obtain spectral thermal conductivity.

@@ -69,6 +69,7 @@ public:
   void average_k();
 
 private:
+  bool batch = false;
   int num_time_origins;                        // number of time origins for ensemble average
   int group_size;                              // number of atoms in group_id
   GPU_Vector<double> vx, vy, vz;               // Nc frames of velocity data
