@@ -113,6 +113,13 @@ protected:
     GPU_Vector<double>& velocity_per_atom);
 
 private:
+  GPU_Vector<double> batch_pos_nhc_;
+  GPU_Vector<double> batch_vel_nhc_;
+  GPU_Vector<double> batch_mas_nhc_;
+  GPU_Vector<double> batch_kinetic_parts_;
+  GPU_Vector<double> batch_factors_;
+  void thermostat_batch(const double time_step, Atom& atom);
+
   void parse(
     const std::vector<std::string>& tokens, const std::vector<Group>& group);
   void parse_heat_groups(

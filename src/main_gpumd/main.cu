@@ -359,13 +359,32 @@ static bool execute_nvt_batch(const RunInput& input)
   return true;
 }
 
+static bool batch_native_backend(const std::vector<std::string>& tokens, size_t backend_index)
+{
+  const std::string& name = tokens[0];
+#if defined(USE_NEPCG)
+  PRINT_INPUT_ERROR((name + " is not supported by the NEPCG backend.").c_str());
+#endif
+#ifdef GPUMD_WPE_ENABLED
+  bool native = false;
+#else
+  bool native = true;
+#endif
+  if (tokens.size() > backend_index) {
+    if (tokens[backend_index] == "native") native = true;
+    else if (tokens[backend_index] == "wpe") native = false;
+    else PRINT_INPUT_ERROR((name + " backend must be wpe or native.").c_str());
+  }
+#ifndef GPUMD_WPE_ENABLED
+  if (!native) PRINT_INPUT_ERROR((name + " wpe backend requires a WPE build.").c_str());
+#endif
+  return native;
+}
+
 static bool execute_nve_batch(const RunInput& input)
 {
   const auto* command = input.find_first("nve_batch");
   if (!command) return false;
-#if defined(USE_NEPCG)
-  PRINT_INPUT_ERROR("nve_batch is not supported by the NEPCG backend.");
-#endif
   for (const auto& line : input.lines()) {
     if (!line.tokens.empty()) {
       if (&line != command) PRINT_INPUT_ERROR("nve_batch must be the first effective command.");
@@ -378,19 +397,7 @@ static bool execute_nve_batch(const RunInput& input)
       batch_size <= 0 || batch_size > 65535 || !is_valid_real(command->tokens[3], &temperature) ||
       !std::isfinite(temperature) || temperature <= 0)
     PRINT_INPUT_ERROR("Use nve_batch <positive batch size> <restart directory> <positive T_ref> [wpe|native].");
-#ifdef GPUMD_WPE_ENABLED
-  bool native_backend = false;
-#else
-  bool native_backend = true;
-#endif
-  if (command->tokens.size() == 5) {
-    if (command->tokens[4] == "native") native_backend = true;
-    else if (command->tokens[4] == "wpe") native_backend = false;
-    else PRINT_INPUT_ERROR("nve_batch backend must be wpe or native.");
-  }
-#ifndef GPUMD_WPE_ENABLED
-  if (!native_backend) PRINT_INPUT_ERROR("nve_batch wpe backend requires a WPE build.");
-#endif
+  const bool native_backend = batch_native_backend(command->tokens, 4);
   printf("nve_batch force backend: %s\n", native_backend ? "native" : "wpe");
   std::vector<std::string> lines;
   int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0;
@@ -522,6 +529,78 @@ static bool execute_nve_batch(const RunInput& input)
   return true;
 }
 
+static bool execute_hnemd_batch(const RunInput& input)
+{
+  const auto* command = input.find_first("hnemd_batch");
+  if (!command) return false;
+  for (const auto& line : input.lines()) {
+    if (!line.tokens.empty()) {
+      if (&line != command) PRINT_INPUT_ERROR("hnemd_batch must be the first effective command.");
+      break;
+    }
+  }
+  if (command->tokens.size() != 2 && command->tokens.size() != 3)
+    PRINT_INPUT_ERROR("Use hnemd_batch <restart.xyz> [wpe|native].");
+  const bool native_backend = batch_native_backend(command->tokens, 2);
+  std::vector<std::string> lines;
+  int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0;
+  double temperature = 0;
+  for (const auto& line : input.lines()) {
+    if (line.tokens.empty() || &line == command) continue;
+    const auto& t = line.tokens;
+    if (runs) PRINT_INPUT_ERROR("run must be the last hnemd_batch command.");
+    if (t[0] == "potential") {
+      ++potentials;
+      if (t.size() != 2) PRINT_INPUT_ERROR("hnemd_batch potential requires exactly one file.");
+    } else if (t[0] == "ensemble") {
+      ++ensembles;
+      double end_temperature = 0, tau = 0;
+      if (t.size() != 5 || t[1] != "nvt_nhc" ||
+          !is_valid_real(t[2], &temperature) || !is_valid_real(t[3], &end_temperature) ||
+          !is_valid_real(t[4], &tau) || !std::isfinite(temperature) ||
+          !std::isfinite(end_temperature) || !std::isfinite(tau) ||
+          temperature <= 0 || end_temperature != temperature || tau < 1)
+        PRINT_INPUT_ERROR("hnemd_batch requires ensemble nvt_nhc T T tau with T > 0 and tau >= 1.");
+    } else if (t[0] == "compute_hnemd") {
+      ++hnemds;
+      int interval = 0;
+      double field = 0, y = 0, z = 0;
+      if (t.size() != 5 || !is_valid_int(t[1], &interval) || interval <= 0 ||
+          !is_valid_real(t[2], &field) || !is_valid_real(t[3], &y) || !is_valid_real(t[4], &z) ||
+          !std::isfinite(field) || !std::isfinite(y) || !std::isfinite(z) || field <= 0 || y != 0 || z != 0)
+        PRINT_INPUT_ERROR("hnemd_batch requires compute_hnemd <positive interval> <positive F> 0 0.");
+    } else if (t[0] == "run") {
+      ++runs;
+      int steps = 0;
+      if (t.size() != 2 || !is_valid_int(t[1], &steps) || steps <= 0)
+        PRINT_INPUT_ERROR("hnemd_batch requires a positive run length.");
+    } else if (t[0] == "time_step") {
+      ++timesteps;
+      double dt = 0;
+      if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
+        PRINT_INPUT_ERROR("hnemd_batch requires a fixed positive time_step.");
+    } else if (t[0] == "kspace") {
+      ++kspaces;
+      double spacing = 0;
+      if (t.size() < 2 || t.size() > 3 ||
+          (t[1] != "ewald" && t[1] != "pppm") ||
+          (t[1] == "ewald" && t.size() != 2) ||
+          (t.size() == 3 && (!is_valid_real(t[2], &spacing) || !(spacing >= 0.2 && spacing <= 2.0))))
+        PRINT_INPUT_ERROR("kspace requires ewald or pppm [spacing between 0.2 and 2.0].");
+    }
+    else PRINT_INPUT_ERROR("Command is not supported with hnemd_batch.");
+    lines.push_back(line.raw_line);
+  }
+  if (potentials != 1 || ensembles != 1 || runs != 1 || hnemds != 1 || timesteps > 1 || kspaces > 1)
+    PRINT_INPUT_ERROR("hnemd_batch requires one potential, ensemble, compute_hnemd and run, and at most one time_step and kspace.");
+  printf("hnemd_batch force backend: %s\n", native_backend ? "native" : "wpe");
+  RunInput batch_input(lines);
+  const std::vector<std::string> files(3, command->tokens[1]);
+  const std::vector<std::string> outputs = {"x", "y", "z"};
+  Run run(batch_input, files, outputs, temperature, command->tokens[1], native_backend, true);
+  return true;
+}
+
 int main(int argc, char* argv[])
 {
   print_welcome_information();
@@ -537,10 +616,10 @@ int main(int argc, char* argv[])
 
   RunInput run_input("run.in");
 #if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
-  BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch"));
+  BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch") || run_input.contains("hnemd_batch"));
 #endif
   Deposition deposition;
-  if (execute_nvt_batch(run_input) || execute_nve_batch(run_input)) {
+  if (execute_hnemd_batch(run_input) || execute_nvt_batch(run_input) || execute_nve_batch(run_input)) {
     // Each batch has already been run with a fresh Run and potential.
   } else if (!deposition.has_deposition(run_input)) {
     Run run(run_input);

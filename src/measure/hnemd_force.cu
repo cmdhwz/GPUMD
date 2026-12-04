@@ -100,6 +100,59 @@ static __global__ void gpu_correct_force(
   }
 }
 
+static __global__ void gpu_batch_force_blocks(
+  int N, int lane_atoms, int blocks, double fe, const double* virial, double* force, double* partial)
+{
+  int lane = blockIdx.y;
+  int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  int i = lane * lane_atoms + atom;
+  __shared__ double sum[3][128];
+  const int indices[9] = {0, 3, 4, 6, 1, 5, 7, 8, 2};
+  for (int c = 0; c < 3; ++c) {
+    double value = 0.0;
+    if (atom < lane_atoms) {
+      value = force[c * N + i] + fe * virial[indices[3 * lane + c] * N + i];
+      force[c * N + i] = value;
+    }
+    sum[c][threadIdx.x] = value;
+  }
+  __syncthreads();
+  for (int offset = 64; offset > 0; offset /= 2) {
+    if (threadIdx.x < offset) {
+      for (int c = 0; c < 3; ++c) sum[c][threadIdx.x] += sum[c][threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    for (int c = 0; c < 3; ++c) partial[(lane * 3 + c) * blocks + blockIdx.x] = sum[c][0];
+  }
+}
+
+static __global__ void gpu_batch_mean_force(int blocks, int lane_atoms, const double* partial, double* means)
+{
+  int index = blockIdx.x;
+  __shared__ double values[128];
+  double value = 0.0;
+  for (int i = threadIdx.x; i < blocks; i += blockDim.x) value += partial[index * blocks + i];
+  values[threadIdx.x] = value;
+  __syncthreads();
+  for (int offset = 64; offset > 0; offset /= 2) {
+    if (threadIdx.x < offset) values[threadIdx.x] += values[threadIdx.x + offset];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) means[index] = values[0] / lane_atoms;
+}
+
+static __global__ void gpu_batch_correct_force(int N, int lane_atoms, double* force, const double* means)
+{
+  int lane = blockIdx.y;
+  int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom < lane_atoms) {
+    int i = lane * lane_atoms + atom;
+    for (int c = 0; c < 3; ++c) force[c * N + i] -= means[lane * 3 + c];
+  }
+}
+
 void apply_hnemd_force(
   const int number_of_atoms,
   const double fe_x,
@@ -107,8 +160,23 @@ void apply_hnemd_force(
   const double fe_z,
   GPU_Vector<double>& virial_per_atom,
   GPU_Vector<double>& force_per_atom,
-  GPU_Vector<double>& force_sum)
+  GPU_Vector<double>& force_sum,
+  const int lane_count)
 {
+  if (lane_count == 3) {
+    const int lane_atoms = number_of_atoms / 3;
+    const int blocks = (lane_atoms + 127) / 128;
+    gpu_batch_force_blocks<<<dim3(blocks, 3), 128>>>(
+      number_of_atoms, lane_atoms, blocks, fe_x,
+      virial_per_atom.data(), force_per_atom.data(), force_sum.data() + 9);
+    GPU_CHECK_KERNEL
+    gpu_batch_mean_force<<<9, 128>>>(blocks, lane_atoms, force_sum.data() + 9, force_sum.data());
+    GPU_CHECK_KERNEL
+    gpu_batch_correct_force<<<dim3(blocks, 3), 128>>>(
+      number_of_atoms, lane_atoms, force_per_atom.data(), force_sum.data());
+    GPU_CHECK_KERNEL
+    return;
+  }
   // the virial tensor:
   // xx xy xz    0 3 4
   // yx yy yz    6 1 5

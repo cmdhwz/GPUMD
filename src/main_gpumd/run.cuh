@@ -36,7 +36,7 @@ class RunInput;
 class Run
 {
 public:
-  Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false);
+  Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature);
 

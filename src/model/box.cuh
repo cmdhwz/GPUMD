@@ -20,6 +20,7 @@ class Box
 public:
   bool native_force_batch = false;          // native fixed-cell trajectory batch
   bool batch_mode = false;         // also true for a one-trajectory tail batch
+  bool hnemd_batch = false;
   int batch_count = 1;             // equal-sized trajectories sharing this cell geometry
   bool batch_sample_virial = true; // request per-atom PPPM virial on this step
   bool batch_report_energy = false; // native NVE diagnostics also need PE between HAC samples

@@ -253,7 +253,7 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   execute_run_in(run_input);
 }
 
-Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch)
+Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch, bool hnemd_batch)
 {
   print_line_1();
   printf("Started initializing positions and related parameters.\n");
@@ -267,6 +267,7 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   } else {
     initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
     box.batch_mode = true;
+    box.hnemd_batch = hnemd_batch;
     box.native_force_batch = native_batch;
 #ifdef GPUMD_WPE_ENABLED
     force.set_nve_batch_native(native_batch);
@@ -299,8 +300,8 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
         for (int d = 0; d < 3; ++d)
           momentum[d] += atom.cpu_mass[i] * atom.cpu_velocity_per_atom[d * total + i];
       }
-      fprintf(batch_diagnostics_file(), "nve_batch lane %d (%s): v_cm = (%.10g, %.10g, %.10g) A/fs\n",
-        b + 1, atom.batch_outputs[b].c_str(), momentum[0] / mass / TIME_UNIT_CONVERSION,
+      fprintf(batch_diagnostics_file(), "%s lane %d (%s): v_cm = (%.10g, %.10g, %.10g) A/fs\n",
+        box.hnemd_batch ? "hnemd_batch" : "nve_batch", b + 1, atom.batch_outputs[b].c_str(), momentum[0] / mass / TIME_UNIT_CONVERSION,
         momentum[1] / mass / TIME_UNIT_CONVERSION, momentum[2] / mass / TIME_UNIT_CONVERSION);
     }
   } else if (has_velocity_in_xyz) {
@@ -401,8 +402,8 @@ void Run::perform_a_run(const int number_of_steps)
     }
   } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
-  if (box.batch_mode) box.batch_sample_virial = false;
-  box.batch_report_energy = box.native_force_batch && !nvt_batch_;
+  if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch;
+  box.batch_report_energy = box.native_force_batch && !nvt_batch_ && !box.hnemd_batch;
   // setup force for the first integrate step
   compute_force();
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
@@ -415,7 +416,7 @@ void Run::perform_a_run(const int number_of_steps)
     measure.setup_force(time_step, integrate, group, atom, box, force);
   }
 
-  const bool nve_batch = box.batch_mode && !nvt_batch_;
+  const bool nve_batch = box.batch_mode && !nvt_batch_ && !box.hnemd_batch;
   GPU_Vector<double> batch_energy;
   std::vector<double> energy_values, initial_energy;
   if (nve_batch) {
@@ -448,7 +449,7 @@ void Run::perform_a_run(const int number_of_steps)
 
   const auto time_begin = std::chrono::high_resolution_clock::now();
 
-  const int batch_hac_interval = box.batch_mode ? measure.hac_sample_interval() : 0;
+  const int batch_hac_interval = nve_batch ? measure.hac_sample_interval() : 0;
   for (int step = 0; step < number_of_steps; ++step) {
 
     velocity.correct_velocity(step, group, atom);
@@ -469,6 +470,8 @@ void Run::perform_a_run(const int number_of_steps)
     if (box.batch_mode) {
       if (nvt_batch_) {
         box.batch_sample_virial = (output_fields & Batch_Output::thermodynamics) != 0;
+      } else if (box.hnemd_batch) {
+        box.batch_sample_virial = true;
       } else {
         box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
         box.batch_report_energy = box.native_force_batch && report_energy;

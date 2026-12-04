@@ -186,7 +186,7 @@ double Ensemble_NHC::get_temperature2() const
 }
 
 void Ensemble_NHC::initialize_run(
-  const double time_step, Atom& atom, Box&, const std::vector<Group>& group)
+  const double time_step, Atom& atom, Box& box, const std::vector<Group>& group)
 {
   if (type == EnsembleType::NVT_NHC) {
     // position and momentum variables for one NHC
@@ -201,6 +201,26 @@ void Ensemble_NHC::initialize_run(
       mas_nhc1[i] = kT * tau * tau;
     }
     mas_nhc1[0] *= dN;
+    if (box.hnemd_batch) {
+      const int count = 3 * NOSE_HOOVER_CHAIN_LENGTH;
+      double pos[count], vel[count], mas[count];
+      for (int lane = 0; lane < 3; ++lane) {
+        for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
+          const int j = lane * NOSE_HOOVER_CHAIN_LENGTH + i;
+          pos[j] = pos_nhc1[i];
+          vel[j] = vel_nhc1[i];
+          mas[j] = kT * tau * tau * (i == 0 ? dN / 3.0 : 1.0);
+        }
+      }
+      batch_pos_nhc_.resize(count);
+      batch_vel_nhc_.resize(count);
+      batch_mas_nhc_.resize(count);
+      batch_kinetic_parts_.resize(3 * ((atom.number_of_atoms / 3 + 255) / 256));
+      batch_factors_.resize(3);
+      batch_pos_nhc_.copy_from_host(pos);
+      batch_vel_nhc_.copy_from_host(vel);
+      batch_mas_nhc_.copy_from_host(mas);
+    }
     return;
   }
 
@@ -231,9 +251,8 @@ void Ensemble_NHC::initialize_run(
 }
 
 // The Nose-Hover thermostat integrator
-// Run it on the CPU, which requires copying the kinetic energy
-// from the GPU to the CPU
-static double nhc(
+// The single-trajectory path runs on the CPU; batch chains run on the GPU.
+static __host__ __device__ double nhc(
   int M,
   double* pos_eta,
   double* vel_eta,
@@ -305,6 +324,88 @@ static double nhc(
     }
   }
   return factor;
+}
+
+static __global__ void gpu_nhc_batch_kinetic(
+  const int n, const int blocks_per_lane, const double* mass,
+  const double* velocity, double* parts)
+{
+  const int lane = blockIdx.x / blocks_per_lane;
+  const int part = blockIdx.x % blocks_per_lane;
+  const int tid = threadIdx.x;
+  const int lane_n = n / 3;
+  __shared__ double sum[256];
+  double ek2 = 0.0;
+  const int j = part * blockDim.x + tid;
+  if (j < lane_n) {
+    const int i = lane * lane_n + j;
+    const double vx = velocity[i];
+    const double vy = velocity[i + n];
+    const double vz = velocity[i + 2 * n];
+    ek2 += mass[i] * (vx * vx + vy * vy + vz * vz);
+  }
+  sum[tid] = ek2;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (tid < stride) sum[tid] += sum[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) parts[blockIdx.x] = sum[0];
+}
+
+static __global__ void gpu_nhc_batch_chains(
+  const int lane_n, const int blocks_per_lane, const double kT, const double dt2,
+  const double* parts, double* pos, double* vel, const double* mas, double* factors)
+{
+  const int lane = blockIdx.x * blockDim.x + threadIdx.x;
+  if (lane < 3) {
+    double ek2 = 0.0;
+    for (int i = 0; i < blocks_per_lane; ++i) ek2 += parts[lane * blocks_per_lane + i];
+    double local_pos[NOSE_HOOVER_CHAIN_LENGTH];
+    double local_vel[NOSE_HOOVER_CHAIN_LENGTH];
+    double local_mas[NOSE_HOOVER_CHAIN_LENGTH];
+    const int offset = lane * NOSE_HOOVER_CHAIN_LENGTH;
+    for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
+      local_pos[i] = pos[offset + i];
+      local_vel[i] = vel[offset + i];
+      local_mas[i] = mas[offset + i];
+    }
+    factors[lane] = nhc(NOSE_HOOVER_CHAIN_LENGTH, local_pos, local_vel,
+                        local_mas, ek2, kT, DIM * lane_n, dt2);
+    for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
+      pos[offset + i] = local_pos[i];
+      vel[offset + i] = local_vel[i];
+    }
+  }
+}
+
+static __global__ void gpu_nhc_batch_scale(
+  const int n, const double* factors, double* velocity)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const double factor = factors[i / (n / 3)];
+    velocity[i] *= factor;
+    velocity[i + n] *= factor;
+    velocity[i + 2 * n] *= factor;
+  }
+}
+
+void Ensemble_NHC::thermostat_batch(const double time_step, Atom& atom)
+{
+  const int n = atom.number_of_atoms;
+  const int blocks_per_lane = (n / 3 + 255) / 256;
+  gpu_nhc_batch_kinetic<<<3 * blocks_per_lane, 256>>>(
+    n, blocks_per_lane, atom.mass.data(), atom.velocity_per_atom.data(), batch_kinetic_parts_.data());
+  GPU_CHECK_KERNEL
+  gpu_nhc_batch_chains<<<1, 32>>>(
+    n / 3, blocks_per_lane, K_B * temperature, time_step * 0.5,
+    batch_kinetic_parts_.data(), batch_pos_nhc_.data(), batch_vel_nhc_.data(),
+    batch_mas_nhc_.data(), batch_factors_.data());
+  GPU_CHECK_KERNEL
+  gpu_nhc_batch_scale<<<(n + 255) / 256, 256>>>(
+    n, batch_factors_.data(), atom.velocity_per_atom.data());
+  GPU_CHECK_KERNEL
 }
 
 void Ensemble_NHC::integrate_nvt_nhc_1(
@@ -543,7 +644,11 @@ void Ensemble_NHC::compute1(
   Atom& atom,
   GPU_Vector<double>& thermo)
 {
-  if (type == EnsembleType::NVT_NHC) {
+  if (type == EnsembleType::NVT_NHC && box.hnemd_batch) {
+    thermostat_batch(time_step, atom);
+    velocity_verlet(true, time_step, group, atom.mass, atom.force_per_atom,
+                    atom.position_per_atom, atom.velocity_per_atom);
+  } else if (type == EnsembleType::NVT_NHC) {
     integrate_nvt_nhc_1(
       time_step,
       box.get_volume(),
@@ -584,7 +689,11 @@ void Ensemble_NHC::compute2(
   GPU_Vector<double>& thermo,
   Force& force)
 {
-  if (type == EnsembleType::NVT_NHC) {
+  if (type == EnsembleType::NVT_NHC && box.hnemd_batch) {
+    velocity_verlet(false, time_step, group, atom.mass, atom.force_per_atom,
+                    atom.position_per_atom, atom.velocity_per_atom);
+    thermostat_batch(time_step, atom);
+  } else if (type == EnsembleType::NVT_NHC) {
     integrate_nvt_nhc_2(
       time_step,
       box.get_volume(),

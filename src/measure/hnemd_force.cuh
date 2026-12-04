@@ -24,4 +24,5 @@ void apply_hnemd_force(
   const double fe_z,
   GPU_Vector<double>& virial_per_atom,
   GPU_Vector<double>& force_per_atom,
-  GPU_Vector<double>& force_sum);
+  GPU_Vector<double>& force_sum,
+  const int lane_count = 1);

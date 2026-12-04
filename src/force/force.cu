@@ -303,7 +303,14 @@ void Force::wpe_process_command(
   if (wpe_stage_state_.process_command(tokens, n, stage)) {
     if (box.batch_mode) {
       batch_reference_stage_ = stage;
-      batch_reference_stage_.ensemble_name = nvt_batch_boxes_.empty() ? "nve" : "nvt_lan";
+      if (box.hnemd_batch) {
+        batch_reference_stage_.ensemble_name = "nvt_nhc";
+        // The queue supplies conservative forces and atomic virials only.
+        // GPUMD applies the three external fields after the queue completes.
+        stage.facts &= ~static_cast<uint64_t>(WPE_STAGE_HAS_HNEMD);
+      } else {
+        batch_reference_stage_.ensemble_name = nvt_batch_boxes_.empty() ? "nve" : "nvt_lan";
+      }
       batch_reference_stage_.pimd_beads = 0;
       batch_reference_stage_.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       const bool queued = box.batch_count > 1;
@@ -314,7 +321,10 @@ void Force::wpe_process_command(
       else if (nvt_batch_boxes_.empty()) stage.ensemble_name = "nve";
       stage.pimd_beads = queued ? wpe_batch_request_count_ : 0;
       stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
-      if (!nvt_batch_boxes_.empty() && queued)
+      if (box.hnemd_batch)
+        printf("Experimental WPE hnemd_batch: x, y, z drives using %d WPE force lanes.\n",
+               wpe_batch_request_count_);
+      else if (!nvt_batch_boxes_.empty() && queued)
         printf("Experimental WPE nvt_batch: %d independent NVT trajectories requesting %d WPE PIMD force lanes.\n",
                box.batch_count, wpe_batch_request_count_);
       else if (!nvt_batch_boxes_.empty())
@@ -657,7 +667,7 @@ static __global__ void wpe_compare_finish(int count, const WpeComparisonError* p
 }
 
 // Compare each real trajectory against a fresh ordinary WPE context.
-void Force::check_wpe_batch(WpeBatchBuffers& buffers, const int real_lanes, const int n)
+void Force::check_wpe_batch(WpeBatchBuffers& buffers, const int real_lanes, const int n, const char* mode)
 {
   struct Reference {
     GPU_Vector<double> pe, force, virial;
@@ -690,7 +700,7 @@ void Force::check_wpe_batch(WpeBatchBuffers& buffers, const int real_lanes, cons
   result.copy_to_host(errors);
   FILE* diagnostics = batch_diagnostics_file();
   fprintf(diagnostics, "%s WPE comparison at force evaluation %llu (%d trajectories; relative denominator max(|single|, 1e-3)):\n",
-    nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch", wpe_batch_evaluations_, real_lanes);
+    mode, wpe_batch_evaluations_, real_lanes);
   const char* names[] = {"force", "potential", "atomic virial"};
   for (int i = 0; i < 3; ++i)
     fprintf(diagnostics, "  %s: max absolute %.6g, max relative %.6g%s\n", names[i],
@@ -710,7 +720,7 @@ void Force::check_wpe_batch(WpeBatchBuffers& buffers, const int real_lanes, cons
   }
   if (wpe_batch_evaluations_ == 1)
     fprintf(diagnostics, "%s: initial WPE force, potential and atomic virial checked for %d trajectories.\n",
-      nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch", real_lanes);
+      mode, real_lanes);
   fflush(diagnostics);
 }
 
@@ -778,10 +788,13 @@ void Force::compute_wpe_batch(
       potentials[0]->compute(lane.box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
   }
   CHECK(gpuDeviceSynchronize());
-  if (compare_batch)
-    check_wpe_batch(buffers, box.batch_count, n);
+  if (compare_batch) {
+    const char* mode = box.hnemd_batch ? "hnemd_batch" : (nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch");
+    check_wpe_batch(buffers, box.batch_count, n, mode);
+  }
+  const bool copy_potential = !box.hnemd_batch && (nvt_batch_boxes_.empty() || box.batch_sample_virial);
   wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
-    n, total, buffers.pointers.data(), nvt_batch_boxes_.empty() || box.batch_sample_virial, box.batch_sample_virial,
+    n, total, buffers.pointers.data(), copy_potential, box.batch_sample_virial,
     pe.data(), force.data(), virial.data());
   GPU_CHECK_KERNEL
 }

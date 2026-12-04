@@ -76,4 +76,5 @@ public:
 
 private:
   GPU_Vector<double> force_sum_;
+  GPU_Vector<double> heat_blocks_;
 };

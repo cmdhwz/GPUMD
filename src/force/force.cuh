@@ -125,7 +125,7 @@ private:
     GPU_Vector<int> shared_type;
     GPU_Vector<WpeBatchPointers> pointers;
   } wpe_queue_buffers_;
-  void check_wpe_batch(WpeBatchBuffers& buffers, int real_lanes, int atoms_per_lane);
+  void check_wpe_batch(WpeBatchBuffers& buffers, int real_lanes, int atoms_per_lane, const char* mode);
   void compute_wpe_batch(Box&, GPU_Vector<double>&, GPU_Vector<int>&,
     GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&);
 #endif
