@@ -212,16 +212,18 @@ static void check_batch_output_directories(const std::vector<BatchInput>& inputs
 #endif
 }
 
-static bool execute_nvt_batch(const RunInput& input)
+static bool execute_structure_batch(const RunInput& input)
 {
-  const auto* command = input.find_first("nvt_batch");
+  const auto* command = input.find_first("npt_batch");
+  const bool npt = command != nullptr;
+  if (!npt) command = input.find_first("nvt_batch");
   if (!command) return false;
 #if defined(USE_NEPCG)
-  PRINT_INPUT_ERROR("nvt_batch is not supported by the NEPCG backend.");
+  PRINT_INPUT_ERROR("Structure batch is not supported by the NEPCG backend.");
 #endif
   for (const auto& line : input.lines()) {
     if (!line.tokens.empty()) {
-      if (&line != command) PRINT_INPUT_ERROR("nvt_batch must be the first effective command.");
+      if (&line != command) PRINT_INPUT_ERROR("Structure batch must be the first effective command.");
       break;
     }
   }
@@ -232,10 +234,10 @@ static bool execute_nvt_batch(const RunInput& input)
     errno = 0;
     const long requested = std::strtol(value, &end, 0);
     if (errno || end == value || *end || requested < 1 || requested > 65535)
-      PRINT_INPUT_ERROR("nvt_batch size must be an integer in [1, 65535].");
+      PRINT_INPUT_ERROR("Structure batch size must be an integer in [1, 65535].");
     maximum = static_cast<size_t>(requested);
   } else if (command->tokens.size() != 2) {
-    PRINT_INPUT_ERROR("Use nvt_batch [batch size] <parent directory or multiframe.xyz>.");
+    PRINT_INPUT_ERROR("Use nvt_batch or npt_batch with [batch size] <parent directory or multiframe.xyz>.");
   }
   std::vector<std::string> lines;
   int potentials = 0, ensembles = 0, runs = 0;
@@ -257,56 +259,67 @@ static bool execute_nvt_batch(const RunInput& input)
       if ((t[0] == "dump_thermo" && t.size() != 2) ||
           (t[0] == "dump_restart" && t.size() != 2 && t.size() != 3) ||
           !is_valid_int(t[1], &interval) || interval <= 0)
-        PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
+        PRINT_INPUT_ERROR("Invalid batch output command.");
       bool& seen = t[0] == "dump_thermo" ? thermo_seen : restart_seen;
-      if (seen) PRINT_INPUT_ERROR("Duplicate nvt_batch output command.");
+      if (seen) PRINT_INPUT_ERROR(("Duplicate " + command->tokens[0] + " output command.").c_str());
       seen = true;
       if (t[0] == "dump_restart" && t.size() == 3) {
         backup_directory = batch_output_name(t[2]);
         if (backup_directory.empty() || backup_directory == "." || backup_directory == ".." ||
             backup_directory.find_first_of("/\\:") != std::string::npos ||
             backup_directory.back() == '.' || backup_directory.back() == ' ')
-          PRINT_INPUT_ERROR("Invalid nvt_batch restart backup directory.");
+          PRINT_INPUT_ERROR("Invalid batch restart backup directory.");
         for (unsigned char c : backup_directory) if (c < 32)
-          PRINT_INPUT_ERROR("Invalid nvt_batch restart backup directory.");
+          PRINT_INPUT_ERROR("Invalid batch restart backup directory.");
         if (!backup_directories.insert(backup_directory).second)
-          PRINT_INPUT_ERROR("nvt_batch restart backup directory must differ between runs.");
+          PRINT_INPUT_ERROR("Structure batch restart backup directory must differ between runs.");
       }
     } else if (t[0] == "dump_xyz") {
       if (t.size() < 3 || t[2].empty() || t[2].find_first_of("/\\:") != std::string::npos || t[2].back() == '.' || t[2].back() == ' ')
-        PRINT_INPUT_ERROR("nvt_batch dump_xyz requires a filename without a directory.");
+        PRINT_INPUT_ERROR("Structure batch dump_xyz requires a filename without a directory.");
       const std::string name = batch_output_name(t[2]);
       int interval = 0;
-      if (!is_valid_int(t[1], &interval) || interval <= 0) PRINT_INPUT_ERROR("Invalid nvt_batch output interval.");
+      if (!is_valid_int(t[1], &interval) || interval <= 0) PRINT_INPUT_ERROR("Invalid batch output interval.");
       output_names.push_back({name, interval});
     }
     if (t[0] == "potential") {
       ++potentials;
-      if (t.size() != 2 || potentials != 1 || runs) PRINT_INPUT_ERROR("nvt_batch requires one potential file before the first run.");
+      if (t.size() != 2 || potentials != 1 || runs) PRINT_INPUT_ERROR("Structure batch requires one potential file before the first run.");
     } else if (t[0] == "ensemble") {
       ++ensembles;
-      if (t.size() != 5 || t[1] != "nvt_lan") PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
-      if (ensembles != 1) PRINT_INPUT_ERROR("nvt_batch requires one ensemble per run.");
+      if (npt) {
+        if ((t.size() != 8 && t.size() != 12 && t.size() != 18) ||
+            (t[1] != "npt_ber" && t[1] != "npt_scr"))
+          PRINT_INPUT_ERROR("npt_batch requires ensemble npt_ber or npt_scr with 1, 3 or 6 pressures.");
+        for (size_t i = 5; i < t.size(); ++i) {
+          double value;
+          if (!is_valid_real(t[i], &value) || !std::isfinite(value))
+            PRINT_INPUT_ERROR("Nonfinite npt_batch pressure parameter.");
+        }
+      } else if (t.size() != 5 || t[1] != "nvt_lan") {
+        PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
+      }
+      if (ensembles != 1) PRINT_INPUT_ERROR("Structure batch requires one ensemble per run.");
       for (int i = 2; i < 5; ++i) {
         double value = 0;
         if (!is_valid_real(t[i], &value) || !std::isfinite(value) || value <= 0 || (i == 4 && value < 1))
-          PRINT_INPUT_ERROR("Invalid nvt_batch ensemble parameters.");
+          PRINT_INPUT_ERROR("Invalid batch ensemble parameters.");
       }
     } else if (t[0] == "run") {
       ++runs;
       if (t.size() != 2 || !is_valid_int(t[1], &run_steps) || run_steps <= 0)
-        PRINT_INPUT_ERROR("Invalid nvt_batch run length.");
-      if (potentials != 1 || ensembles != 1) PRINT_INPUT_ERROR("nvt_batch requires a potential and ensemble before each run.");
+        PRINT_INPUT_ERROR("Invalid batch run length.");
+      if (potentials != 1 || ensembles != 1) PRINT_INPUT_ERROR("Structure batch requires a potential and ensemble before each run.");
       if (!backup_directory.empty()) output_names.push_back({backup_directory, 0});
       for (size_t i = 3; i < output_names.size(); ++i) {
         for (size_t j = 0; j < i; ++j)
           if (batch_output_names_overlap(output_names[i], run_steps, output_names[j], run_steps))
-            PRINT_INPUT_ERROR("Conflicting nvt_batch output filenames.");
+            PRINT_INPUT_ERROR(("Conflicting " + command->tokens[0] + " output filenames.").c_str());
         for (const auto& old : previous_outputs)
           if ((output_names[i].name != old.first.name || output_names[i].interval == 0 ||
                old.first.interval == 0 || output_names[i].name.back() == '*') &&
               batch_output_names_overlap(output_names[i], run_steps, old.first, old.second))
-            PRINT_INPUT_ERROR("Conflicting nvt_batch output filenames across runs.");
+            PRINT_INPUT_ERROR(("Conflicting " + command->tokens[0] + " output filenames across runs.").c_str());
         previous_outputs.push_back({output_names[i], run_steps});
       }
       output_names.resize(3);
@@ -317,23 +330,23 @@ static bool execute_nvt_batch(const RunInput& input)
     } else if (t[0] == "time_step") {
       double dt = 0;
       if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
-        PRINT_INPUT_ERROR("nvt_batch requires a fixed positive time_step.");
+        PRINT_INPUT_ERROR("Structure batch requires a fixed positive time_step.");
     } else if (t[0] == "velocity") {
-      if (runs || velocity_seen) PRINT_INPUT_ERROR("nvt_batch velocity must occur at most once before the first run.");
+      if (runs || velocity_seen) PRINT_INPUT_ERROR("Structure batch velocity must occur at most once before the first run.");
       velocity_seen = true;
       if ((t.size() != 2 && t.size() != 4) || !is_valid_real(t[1], &initial_temperature) ||
           !std::isfinite(initial_temperature) || initial_temperature <= 0)
-        PRINT_INPUT_ERROR("Invalid nvt_batch velocity command.");
+        PRINT_INPUT_ERROR("Invalid batch velocity command.");
       chosen_seed = 0;
       if (t.size() == 4 && (t[2] != "seed" || !is_valid_int(t[3], &chosen_seed) || chosen_seed <= 0))
-        PRINT_INPUT_ERROR("Invalid nvt_batch velocity seed.");
+        PRINT_INPUT_ERROR("Invalid batch velocity seed.");
     } else if (t[0] != "dump_xyz" && t[0] != "dump_thermo" && t[0] != "dump_restart" && t[0] != "kspace") {
-      PRINT_INPUT_ERROR("Command is not supported with nvt_batch.");
+      PRINT_INPUT_ERROR("Command is not supported in this structure batch.");
     }
     lines.push_back(line.raw_line);
   }
   if (potentials != 1 || !runs || pending)
-    PRINT_INPUT_ERROR("nvt_batch requires a potential and complete ensemble/run segments.");
+    PRINT_INPUT_ERROR("Structure batch requires a potential and complete ensemble/run segments.");
   RunInput batch_input(lines);
   const auto& source = command->tokens.back();
   const auto inputs = discover_batch_inputs(source);
@@ -342,7 +355,7 @@ static bool execute_nvt_batch(const RunInput& input)
     for (const auto& frame : inputs) ensure_batch_directory(frame.output_dir);
   }
   check_batch_output_directories(inputs);
-  printf("nvt_batch: %zu structures, up to %zu trajectories per GPU batch.\n",
+  printf("%s: %zu structures, up to %zu trajectories per GPU batch.\n", command->tokens[0].c_str(),
          inputs.size(), std::min(maximum, inputs.size()));
   const unsigned long long base_seed = chosen_seed ? chosen_seed :
     (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
@@ -354,7 +367,7 @@ static bool execute_nvt_batch(const RunInput& input)
       ids.push_back(static_cast<int>(i));
       selected.push_back(inputs[i]);
     }
-    Run run(batch_input, selected, ids, base_seed, initial_temperature);
+    Run run(batch_input, selected, ids, base_seed, initial_temperature, npt);
   }
   return true;
 }
@@ -626,10 +639,10 @@ int main(int argc, char* argv[])
 
   RunInput run_input("run.in");
 #if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
-  BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch") || run_input.contains("hnemd_batch"));
+  BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch") || run_input.contains("npt_batch") || run_input.contains("hnemd_batch"));
 #endif
   Deposition deposition;
-  if (execute_hnemd_batch(run_input) || execute_nvt_batch(run_input) || execute_nve_batch(run_input)) {
+  if (execute_hnemd_batch(run_input) || execute_structure_batch(run_input) || execute_nve_batch(run_input)) {
     // Each batch has already been run with a fresh Run and potential.
   } else if (!deposition.has_deposition(run_input)) {
     Run run(run_input);

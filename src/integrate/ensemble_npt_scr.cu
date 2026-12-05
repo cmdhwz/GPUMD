@@ -21,6 +21,7 @@ J. Chem. Phys. 153, 114107 (2020).
 ------------------------------------------------------------------------------*/
 
 #include "ensemble_npt_scr.cuh"
+#include "batch_npt.cuh"
 #include "npt_utilities.cuh"
 #include "svr_utilities.cuh"
 #include "utilities/common.cuh"
@@ -442,6 +443,11 @@ void Ensemble_NPT_SCR::compute2(
     atom.force_per_atom,
     atom.position_per_atom,
     atom.velocity_per_atom);
+
+  if (batch_npt) {
+    batch_npt->apply(*this, atom, box);
+    return;
+  }
 
   int N_fixed = (fixed_group == -1) ? 0 : group[fixed_grouping_method].cpu_size[fixed_group];
   find_thermo(

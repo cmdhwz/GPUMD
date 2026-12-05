@@ -16,6 +16,8 @@
 #pragma once
 #include "utilities/gpu_vector.cuh"
 
+class Box;
+
 class Thermo
 {
 public:
@@ -26,7 +28,7 @@ public:
     const GPU_Vector<double>& potential_per_atom,
     const GPU_Vector<double>& velocity_per_atom,
     const GPU_Vector<double>& virial_per_atom,
-    GPU_Vector<double>& thermo);
+    GPU_Vector<double>& thermo, const Box* batch = nullptr);
 
 private:
   GPU_Vector<double> partial_;

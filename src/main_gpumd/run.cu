@@ -155,7 +155,7 @@ static bool parse_initial_replicate(
 }
 
 Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
-         unsigned long long seed, double initial_temperature)
+         unsigned long long seed, double initial_temperature, bool npt)
   : nvt_batch_(true), nvt_ids_(ids), nvt_seed_(seed)
 {
   nvt_lane_offsets_.resize(inputs.size() + 1, 0);
@@ -230,7 +230,8 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   nvt_lane_offsets_gpu_.resize(nvt_lane_offsets_.size());
   nvt_lane_offsets_gpu_.copy_from_host(nvt_lane_offsets_.data());
   box.batch_count = static_cast<int>(inputs.size());
-  if (inputs.size() > 1 && (!same_cell || !same_size)) {
+  box.npt_batch = npt;
+  if (npt || (inputs.size() > 1 && (!same_cell || !same_size))) {
     nvt_boxes_gpu_.resize(nvt_boxes_.size());
     nvt_boxes_gpu_.copy_from_host(nvt_boxes_.data());
     nvt_atom_lane_gpu_.resize(total);
@@ -241,12 +242,13 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
     box.batch_lane_offsets_host = nvt_lane_offsets_.data();
     box.batch_lane_offsets_device = nvt_lane_offsets_gpu_.data();
   }
+  if (npt) npt_.reset(new Batch_NPT(nvt_boxes_, nvt_boxes_gpu_, ids, seed));
   atom.cpu_type_size.assign(number_of_types, 0);
   for (int type : atom.cpu_type) ++atom.cpu_type_size[type];
   first_potential_filename_ = get_first_potential_filename(run_input);
   allocate_memory_gpu(group, atom, thermo);
 #ifdef GPUMD_WPE_ENABLED
-  box.native_force_batch = force.set_nvt_batch_info(nvt_boxes_, same_cell && same_size && same_type);
+  box.native_force_batch = force.set_nvt_batch_info(nvt_boxes_, !npt && same_cell && same_size && same_type);
 #else
   box.native_force_batch = true;
 #endif
@@ -392,7 +394,8 @@ void Run::compute_force()
 
 void Run::perform_a_run(const int number_of_steps)
 {
-  if (nvt_batch_) integrate.set_batch_rng(nvt_seed_, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data());
+  if (npt_) integrate.set_batch_npt(*npt_);
+  else if (nvt_batch_) integrate.set_batch_rng(nvt_seed_, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data());
   integrate.initialize(time_step, atom, box, group);
   std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
   if (nvt_batch_) {
@@ -402,7 +405,8 @@ void Run::perform_a_run(const int number_of_steps)
     }
   } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
-  if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch;
+  if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch || box.npt_batch;
+  box.batch_pppm_total_only = box.npt_batch;
   box.batch_report_energy = box.native_force_batch && !nvt_batch_ && !box.hnemd_batch;
   // setup force for the first integrate step
   compute_force();
@@ -469,7 +473,8 @@ void Run::perform_a_run(const int number_of_steps)
     const int output_fields = nvt_batch_ ? batch_outputs.front()->fields_at_step(step) : 0;
     if (box.batch_mode) {
       if (nvt_batch_) {
-        box.batch_sample_virial = (output_fields & Batch_Output::thermodynamics) != 0;
+        box.batch_sample_virial = box.npt_batch || (output_fields & Batch_Output::thermodynamics) != 0;
+        box.batch_pppm_total_only = box.npt_batch && !(output_fields & Batch_Output::atomic_energy_or_virial);
       } else if (box.hnemd_batch) {
         box.batch_sample_virial = true;
       } else {
@@ -493,7 +498,8 @@ void Run::perform_a_run(const int number_of_steps)
     if (nvt_batch_) {
       if (output_fields) {
         for (int b = 0; b < box.batch_count; ++b)
-          batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields);
+          batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields,
+            npt_ ? npt_->thermo(b) : nullptr);
       }
     } else measure.end_of_step(
       number_of_steps,

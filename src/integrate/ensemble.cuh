@@ -79,6 +79,8 @@ inline bool is_pimd(const EnsembleType type)
          type == EnsembleType::PIMD;
 }
 
+class Batch_NPT;
+
 class Ensemble
 {
 public:
@@ -140,6 +142,7 @@ public:
   int get_number_of_atoms_for_temperature(
     const int number_of_atoms, const std::vector<Group>& group) const;
 
+  Batch_NPT* batch_npt = nullptr;
   EnsembleType type = EnsembleType::UNKNOWN;
   int source;
   int sink;

@@ -919,9 +919,11 @@ void Neighbor::find_neighbor_global(
     }
   }
 
-  const int active_count = is_first_time ? 0 : check_atom_distance(box, x, y, z);
-  if (is_first_time || active_count) {
-    const int* flags = is_first_time || box.batch_count == 1 ? nullptr : rebuild_lane.data();
+  // A changing lattice can bring periodic images inside the cutoff even at zero atomic displacement.
+  const bool rebuild_all = is_first_time || box.npt_batch;
+  const int active_count = rebuild_all ? 0 : check_atom_distance(box, x, y, z);
+  if (rebuild_all || active_count) {
+    const int* flags = rebuild_all || box.batch_count == 1 ? nullptr : rebuild_lane.data();
     const int* compact_lanes = nullptr;
     if (flags && box.native_force_batch && box.batch_boxes_host == nullptr &&
         box.batch_atom_lane == nullptr && active_count < box.batch_count) {

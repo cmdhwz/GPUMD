@@ -1295,7 +1295,6 @@ void PPPM::setup_heterogeneous(
   const Box& box,
   const GPU_Vector<float>& charge)
 {
-  destroy_heterogeneous_groups();
   (void)charge;
   const float two_pi = 6.2831853f;
   const int total_atoms = N2 - N1;
@@ -1306,19 +1305,26 @@ void PPPM::setup_heterogeneous(
   std::vector<int> lane_counts(box.batch_count);
   std::map<std::array<int, 3>, std::vector<int>> mesh_groups;
 
+  // As in single-cell find_para(), retain each trajectory's mesh on compression.
+  // Its history follows the physical lane when a change of mesh regroups the FFTs.
+  if (box.npt_batch) {
+    for (const auto& group : het_groups_)
+      for (int lane : group->lanes)
+        std::copy_n(group->K, 3, lane_paras[lane].K);
+  }
   for (int b = 0; b < box.batch_count; ++b) {
     const Box& lane_box = box.batch_boxes_host[b];
     const int lane_begin = N1 + get_lane_begin_host(box, b, total_atoms);
     const int lane_count = get_lane_size_host(box, b, total_atoms);
 
-    Para lane_para = {};
+    Para& lane_para = lane_paras[b];
     lane_para.alpha = para.alpha;
     lane_para.alpha_factor = para.alpha_factor;
     const double volume = lane_box.get_volume();
     lane_para.two_pi_over_V = two_pi / volume;
     for (int d = 0; d < 3; ++d) {
       const double required = volume / lane_box.get_area(d) / mesh_spacing;
-      lane_para.K[d] = get_best_K(required);
+      if (required > lane_para.K[d]) lane_para.K[d] = get_best_K(required);
       lane_para.K_half[d] = lane_para.K[d] / 2;
       lane_para.two_pi_over_K[d] = two_pi / lane_para.K[d];
     }
@@ -1336,7 +1342,6 @@ void PPPM::setup_heterogeneous(
       lane_para.b[2][d] = two_pi * (float)lane_box.cpu_h[15 + d];
     }
 
-    lane_paras[b] = lane_para;
     lane_boxes[b] = lane_box;
     lane_starts[b] = lane_begin;
     lane_counts[b] = lane_count;
@@ -1344,6 +1349,35 @@ void PPPM::setup_heterogeneous(
     mesh_groups[key].push_back(b);
   }
 
+  auto refresh_geometry = [&](HeterogeneousGroup& g, const std::vector<int>& lanes) {
+    std::vector<Para> parameters;
+    std::vector<Box> cells;
+    parameters.reserve(lanes.size());
+    cells.reserve(lanes.size());
+    for (int b : lanes) {
+      parameters.push_back(lane_paras[b]);
+      cells.push_back(lane_boxes[b]);
+    }
+    g.paras.copy_from_host(parameters.data());
+    g.boxes.copy_from_host(cells.data());
+    find_k_and_G_opt_het<<<dim3((g.K0K1K2 - 1) / 64 + 1, g.count), 64>>>(
+      g.K0K1K2, g.paras.data(), g.kx.data(), g.ky.data(), g.kz.data(), g.G.data());
+    GPU_CHECK_KERNEL
+  };
+
+  bool reuse = het_initialized_ && het_groups_.size() == mesh_groups.size();
+  size_t index = 0;
+  for (const auto& entry : mesh_groups) {
+    if (!reuse) break;
+    const auto& group = *het_groups_[index++];
+    reuse = group.lanes == entry.second && std::equal(entry.first.begin(), entry.first.end(), group.K);
+  }
+  if (reuse) {
+    for (auto& group : het_groups_) refresh_geometry(*group, group->lanes);
+    return;
+  }
+  const bool first_layout = !het_initialized_;
+  destroy_heterogeneous_groups();
   CHECK(gpuEventCreateWithFlags(&het_start_event_, gpuEventDisableTiming));
   het_start_event_initialized_ = true;
 
@@ -1358,24 +1392,19 @@ void PPPM::setup_heterogeneous(
     g->K0K1K2 = g->K0K1 * key[2];
     g->count = static_cast<int>(lanes.size());
 
-    std::vector<Para> group_paras(g->count);
-    std::vector<Box> group_boxes(g->count);
+    g->lanes = lanes;
     std::vector<int> group_starts(g->count);
     std::vector<int> group_counts(g->count);
     int max_atoms = 1;
     for (int i = 0; i < g->count; ++i) {
       const int b = lanes[i];
-      group_paras[i] = lane_paras[b];
-      group_boxes[i] = lane_boxes[b];
       group_starts[i] = lane_starts[b];
       group_counts[i] = lane_counts[b];
       max_atoms = std::max(max_atoms, lane_counts[b]);
     }
     g->max_atoms_in_lane = max_atoms;
     g->paras.resize(g->count);
-    g->paras.copy_from_host(group_paras.data());
     g->boxes.resize(g->count);
-    g->boxes.copy_from_host(group_boxes.data());
     g->atom_starts.resize(g->count);
     g->atom_starts.copy_from_host(group_starts.data());
     g->atom_counts.resize(g->count);
@@ -1419,11 +1448,9 @@ void PPPM::setup_heterogeneous(
       exit(1);
     }
 
-    find_k_and_G_opt_het<<<dim3((g->K0K1K2 - 1) / 64 + 1, g->count), 64>>>(
-      g->K0K1K2, g->paras.data(), g->kx.data(), g->ky.data(), g->kz.data(), g->G.data());
-    GPU_CHECK_KERNEL
+    refresh_geometry(*g, lanes);
 
-    printf(
+    if (first_layout || !box.npt_batch) printf(
       "PPPM heterogeneous batch group (%d trajectories): mesh %d x %d x %d (target spacing %.17g A).\n",
       g->count,
       g->K[0],
@@ -1449,10 +1476,11 @@ void PPPM::find_force_heterogeneous(
   GPU_Vector<double>& virial_per_atom,
   GPU_Vector<double>& potential_per_atom)
 {
-  if (!het_initialized_) {
+  if (!het_initialized_ || box.npt_batch) {
     setup_heterogeneous(N1, N2, box, charge);
   }
-  const bool full_virial = box.batch_mode ? box.batch_sample_virial : need_peratom_virial;
+  const bool full_virial = box.batch_mode ? box.batch_sample_virial && !box.batch_pppm_total_only
+                                        : need_peratom_virial;
 
   CHECK(gpuEventRecord(het_start_event_, 0));
 
@@ -1571,7 +1599,7 @@ void PPPM::find_force_heterogeneous(
         force_per_atom.data() + N * 2);
       GPU_CHECK_KERNEL
 
-      if (!box.native_force_batch) {
+      if (!box.native_force_batch || box.batch_pppm_total_only) {
         find_potential_and_virial_het<<<dim3(7, g.count), 1024, 0, g.stream>>>(
           N,
           g.paras.data(),

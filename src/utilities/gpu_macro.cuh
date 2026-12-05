@@ -64,6 +64,7 @@
 
 // random numbers
 #define gpurandState hiprandState
+#define gpurand_uniform_double hiprand_uniform_double
 #define gpurand_normal_double hiprand_normal_double
 #define gpurand_normal hiprand_normal
 #define gpurand_init hiprand_init
@@ -162,6 +163,7 @@
 
 // random numbers
 #define gpurandState curandState
+#define gpurand_uniform_double curand_uniform_double
 #define gpurand_normal_double curand_normal_double
 #define gpurand_normal curand_normal
 #define gpurand_init curand_init

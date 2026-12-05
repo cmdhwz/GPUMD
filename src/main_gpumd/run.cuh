@@ -22,6 +22,7 @@ class RunInput;
 
 #include "force/force.cuh"
 #include "integrate/integrate.cuh"
+#include "integrate/batch_npt.cuh"
 #include "measure/measure.cuh"
 #include "model/atom.cuh"
 #include "model/box.cuh"
@@ -38,7 +39,7 @@ class Run
 public:
   Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
-      unsigned long long seed, double initial_temperature);
+      unsigned long long seed, double initial_temperature, bool npt);
 
 private:
   void execute_run_in(const RunInput& run_input);
@@ -70,7 +71,8 @@ private:
   Velocity velocity;
   Box box;
   std::vector<Group> group;
-  bool nvt_batch_ = false;
+  bool nvt_batch_ = false; // shared structure-batch inputs and per-case outputs
+  std::unique_ptr<Batch_NPT> npt_;
   std::vector<Box> nvt_boxes_;
   std::vector<int> nvt_lane_offsets_;
   GPU_Vector<Box> nvt_boxes_gpu_;

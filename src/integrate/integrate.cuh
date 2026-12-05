@@ -54,6 +54,7 @@ private:
 
 public:
   void set_batch_temperature(double value) { temperature1 = temperature2 = temperature = value; }
+  void set_batch_npt(Batch_NPT& batch);
   void set_batch_rng(
     unsigned long long seed,
     const std::vector<int>& trajectory_ids,

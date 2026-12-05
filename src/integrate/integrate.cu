@@ -18,6 +18,7 @@ The driver class for the various integrators.
 ------------------------------------------------------------------------------*/
 
 #include "ensemble_bao.cuh"
+#include "batch_npt.cuh"
 #include "ensemble_bdp.cuh"
 #include "ensemble_ber.cuh"
 #include "ensemble_lan.cuh"
@@ -52,6 +53,12 @@ The driver class for the various integrators.
 bool Integrate::has_ensemble() const
 {
   return ensemble_ != nullptr;
+}
+
+void Integrate::set_batch_npt(Batch_NPT& batch)
+{
+  batch.validate(*ensemble_);
+  ensemble_->batch_npt = &batch;
 }
 
 void Integrate::set_batch_rng(

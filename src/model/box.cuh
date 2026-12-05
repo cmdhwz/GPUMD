@@ -21,8 +21,10 @@ public:
   bool native_force_batch = false;          // native fixed-cell trajectory batch
   bool batch_mode = false;         // also true for a one-trajectory tail batch
   bool hnemd_batch = false;
+  bool npt_batch = false; // each physical lane owns a changing cell
   int batch_count = 1;             // equal-sized trajectories sharing this cell geometry
   bool batch_sample_virial = true; // request per-atom PPPM virial on this step
+  bool batch_pppm_total_only = false; // NPT pressure and thermo need the per-lane sum
   bool batch_report_energy = false; // native NVE diagnostics also need PE between HAC samples
   bool needs_potential() const { return !native_force_batch || batch_sample_virial || batch_report_energy; }
   const Box* batch_boxes_host = nullptr;          // host array[batch_count] (each with batch_mode=false, batch_count=1)

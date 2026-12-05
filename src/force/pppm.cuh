@@ -85,6 +85,7 @@ private:
     int K0K1K2 = 0;
     int count = 0;
     int max_atoms_in_lane = 0;
+    std::vector<int> lanes;
     GPU_Vector<Para> paras;
     GPU_Vector<Box> boxes;
     GPU_Vector<int> atom_starts;

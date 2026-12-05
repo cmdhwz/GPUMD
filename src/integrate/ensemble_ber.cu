@@ -19,6 +19,7 @@ The Berendsen thermostat and barostat:
 ------------------------------------------------------------------------------*/
 
 #include "ensemble_ber.cuh"
+#include "batch_npt.cuh"
 #include "npt_utilities.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
@@ -439,6 +440,11 @@ void Ensemble_BER::compute2(
     atom.force_per_atom,
     atom.position_per_atom,
     atom.velocity_per_atom);
+
+  if (batch_npt) {
+    batch_npt->apply(*this, atom, box);
+    return;
+  }
 
   find_thermo(
     box.get_volume(),

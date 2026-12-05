@@ -18,6 +18,7 @@ Calculate global thermodynamic properties from basic per-atom data.
 ------------------------------------------------------------------------------*/
 
 #include "thermo.cuh"
+#include "model/box.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
@@ -25,9 +26,9 @@ Calculate global thermodynamic properties from basic per-atom data.
 
 // g_thermo[0-7] = T, U, s_xx, s_yy, s_zz, s_xy, s_xz, s_yz
 static __global__ void gpu_find_thermo_single(
-  const int N,
-  const int N_temperature,
-  const double volume,
+  int N,
+  int N_temperature,
+  double volume,
   const double* g_mass,
   const double* g_potential,
   const double* g_vx,
@@ -39,8 +40,22 @@ static __global__ void gpu_find_thermo_single(
   const double* g_sxy,
   const double* g_sxz,
   const double* g_syz,
-  double* g_thermo)
+  double* g_thermo, const int* offsets, const Box* cells)
 {
+  if (offsets) {
+    const int lane = blockIdx.y;
+    const int start = offsets[lane];
+    N = N_temperature = offsets[lane + 1] - start;
+    g_mass += start;
+    g_potential += start;
+    g_vx += start; g_vy += start; g_vz += start;
+    g_sxx += start; g_syy += start; g_szz += start;
+    g_sxy += start; g_sxz += start; g_syz += start;
+    g_thermo += 8 * lane;
+    const double* h = cells[lane].cpu_h;
+    volume = fabs(h[0] * (h[4] * h[8] - h[5] * h[7]) +
+                  h[1] * (h[5] * h[6] - h[3] * h[8]) + h[2] * (h[3] * h[7] - h[4] * h[6]));
+  }
   const int tid = threadIdx.x;
   const int quantity = blockIdx.x;
   const int number_of_batches = (N - 1) / blockDim.x + 1;
@@ -299,7 +314,7 @@ void Thermo::compute(
   const GPU_Vector<double>& potential_per_atom,
   const GPU_Vector<double>& velocity_per_atom,
   const GPU_Vector<double>& virial_per_atom,
-  GPU_Vector<double>& thermo)
+  GPU_Vector<double>& thermo, const Box* batch)
 {
   const int number_of_atoms = mass.size();
 
@@ -312,8 +327,9 @@ void Thermo::compute(
   // Use a two-stage reduction once 16 or more 256-thread partial blocks are
   // available. Smaller systems avoid the extra kernel launch.
   int number_of_partial_blocks = (number_of_atoms + 255) / 256;
-  if (number_of_partial_blocks < 16) {
-    gpu_find_thermo_single<<<8, block_size>>>(
+  if (batch || number_of_partial_blocks < 16) {
+    const dim3 grid(8, batch ? batch->batch_count : 1);
+    gpu_find_thermo_single<<<grid, block_size>>>(
       number_of_atoms,
       number_of_atoms_for_temperature,
       volume,
@@ -328,7 +344,8 @@ void Thermo::compute(
       virial_per_atom.data() + number_of_atoms * 3,
       virial_per_atom.data() + number_of_atoms * 4,
       virial_per_atom.data() + number_of_atoms * 5,
-      thermo.data());
+      thermo.data(), batch ? batch->batch_lane_offsets_device : nullptr,
+      batch ? batch->batch_boxes_device : nullptr);
     GPU_CHECK_KERNEL
     return;
   }

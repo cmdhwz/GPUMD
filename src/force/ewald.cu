@@ -175,16 +175,16 @@ void Ewald::setup_heterogeneous(const Box& box)
   offsets[box.batch_count] = int(cpu_kx.size());
   het_total_kpoints_ = int(cpu_kx.size());
 
-  het_kpoint_offsets_.resize(box.batch_count + 1);
+  if (het_kpoint_offsets_.size() != offsets.size()) het_kpoint_offsets_.resize(offsets.size());
   het_kpoint_offsets_.copy_from_host(offsets.data());
   if (het_total_kpoints_ > 0) {
-    kx.resize(het_total_kpoints_);
-    ky.resize(het_total_kpoints_);
-    kz.resize(het_total_kpoints_);
-    G.resize(het_total_kpoints_);
-    het_kpoint_lane_.resize(het_total_kpoints_);
-    S_real.resize(het_total_kpoints_);
-    S_imag.resize(het_total_kpoints_);
+    if (kx.size() < cpu_kx.size()) kx.resize(cpu_kx.size());
+    if (ky.size() < cpu_kx.size()) ky.resize(cpu_kx.size());
+    if (kz.size() < cpu_kx.size()) kz.resize(cpu_kx.size());
+    if (G.size() < cpu_kx.size()) G.resize(cpu_kx.size());
+    if (het_kpoint_lane_.size() < cpu_kx.size()) het_kpoint_lane_.resize(cpu_kx.size());
+    if (S_real.size() < cpu_kx.size()) S_real.resize(cpu_kx.size());
+    if (S_imag.size() < cpu_kx.size()) S_imag.resize(cpu_kx.size());
     kx.copy_from_host(cpu_kx.data(), het_total_kpoints_);
     ky.copy_from_host(cpu_ky.data(), het_total_kpoints_);
     kz.copy_from_host(cpu_kz.data(), het_total_kpoints_);
@@ -445,7 +445,7 @@ void Ewald::find_force(
 {
   if (box.batch_boxes_host != nullptr) {
     batch_k_valid_ = false;
-    if (!het_initialized_) {
+    if (!het_initialized_ || box.npt_batch) {
       setup_heterogeneous(box);
     }
     if (het_total_kpoints_ > 0) {

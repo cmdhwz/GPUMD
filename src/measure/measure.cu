@@ -111,6 +111,7 @@ Batch_Output::Batch_Output(
       auto* dump = new Dump_XYZ(tokens, group_, atom_, false);
       fields = positions | thermodynamics; // The extended XYZ header includes stress and energy.
       if (dump->writes_force()) fields |= forces;
+      if (dump->writes_atomic_energy_or_virial()) fields |= atomic_energy_or_virial;
       action.reset(dump);
     } else {
       PRINT_INPUT_ERROR("Unsupported nvt_batch output command.");
@@ -148,7 +149,7 @@ int Batch_Output::fields_at_step(int step) const
 }
 
 void Batch_Output::end_of_step(int steps, int step, double global_time, Integrate& integrate,
-  Box& box, Atom& batch_atom, Force& force, int fields)
+  Box& box, Atom& batch_atom, Force& force, int fields, const double* npt_thermo)
 {
   const int n = atom_.number_of_atoms;
   const int offset = atom_offset_;
@@ -158,12 +159,16 @@ void Batch_Output::end_of_step(int steps, int step, double global_time, Integrat
       sizeof(double) * batch_size_, row_bytes, components, gpuMemcpyDeviceToDevice));
   };
   if (fields & positions) copy_lane(batch_atom.position_per_atom, atom_.position_per_atom, 3);
-  copy_lane(batch_atom.velocity_per_atom, atom_.velocity_per_atom, 3);
+  if (!npt_thermo || (fields & positions))
+    copy_lane(batch_atom.velocity_per_atom, atom_.velocity_per_atom, 3);
   if (fields & forces) copy_lane(batch_atom.force_per_atom, atom_.force_per_atom, 3);
   if (fields & thermodynamics) {
-    copy_lane(batch_atom.virial_per_atom, atom_.virial_per_atom, 9);
-    copy_lane(batch_atom.potential_per_atom, atom_.potential_per_atom, 1);
-    integrate.find_thermo(box.get_volume(), group_, atom_.mass, atom_.potential_per_atom,
+    if (!npt_thermo || (fields & positions))
+      copy_lane(batch_atom.virial_per_atom, atom_.virial_per_atom, 9);
+    if (!npt_thermo || (fields & atomic_energy_or_virial))
+      copy_lane(batch_atom.potential_per_atom, atom_.potential_per_atom, 1);
+    if (npt_thermo) thermo_.copy_from_device(npt_thermo, 8);
+    else integrate.find_thermo(box.get_volume(), group_, atom_.mass, atom_.potential_per_atom,
       atom_.velocity_per_atom, atom_.virial_per_atom, thermo_);
   }
   for (auto& entry : actions_)

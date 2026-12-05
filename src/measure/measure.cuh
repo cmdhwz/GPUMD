@@ -116,14 +116,14 @@ private:
 class Batch_Output
 {
 public:
-  enum Fields { positions = 1, forces = 2, thermodynamics = 4 };
+  enum Fields { positions = 1, forces = 2, thermodynamics = 4, atomic_energy_or_virial = 8 };
   int fields_at_step(int step) const;
   Batch_Output(const std::vector<std::vector<std::string>>& commands, const std::string& directory,
     const Atom& batch_atom, int atom_offset, int atoms_in_trajectory,
     std::vector<Group>& frame_group);
   void pre_run(int steps, double dt, Integrate& integrate, Box& box, Force& force);
   void end_of_step(int steps, int step, double global_time, Integrate& integrate,
-    Box& box, Atom& batch_atom, Force& force, int fields);
+    Box& box, Atom& batch_atom, Force& force, int fields, const double* npt_thermo);
   void post_run(int steps, double dt, Integrate& integrate, Box& box);
 
 private:
