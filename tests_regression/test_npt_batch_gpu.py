@@ -16,7 +16,7 @@ def with_velocities(frame):
     return "\n".join(lines) + "\n"
 
 
-def run(exe, work, frames, width, mode, method):
+def run(exe, work, frames, width, mode, method, pressure_lines=("", ""), expected_error=None):
     work.mkdir()
     shutil.copyfile(QNEP_MODELS / f"qnep_mode{mode}_water.txt", work / "nep.txt")
     outputs = []
@@ -33,11 +33,16 @@ def run(exe, work, frames, width, mode, method):
     for stage, pressure in enumerate((-3, 9)):
         lines.append(f"ensemble {method} 300 300 100 {pressure} {pressure} {pressure} 0 0 0 "
                      "100 100 100 100 100 100 50\n"
+                     f"{pressure_lines[stage]}\n"
                      "dump_thermo 1\ndump_xyz 2 trajectory.xyz mass velocity force potential virial precision double\n"
                      f"dump_restart 4 backup_{stage}\nrun 4\n")
     (work / "run.in").write_text("".join(lines))
     proc = subprocess.run([str(exe)], cwd=work, text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=180)
+    if expected_error is not None:
+        assert proc.returncode != 0 and expected_error in proc.stdout, proc.stdout
+        assert all(not (case / "thermo.out").exists() for case in outputs)
+        return
     assert proc.returncode == 0, (work, proc.stdout)
     if width == 2:
         assert "native GPUMD batch force evaluation" in proc.stdout
@@ -56,8 +61,54 @@ def compare(reference, actual, tolerance=1e-4):
                 rel_tol=5 * tolerance, abs_tol=tolerance)
 
 
+def check_pressure_schedule(exe, root, frames):
+    # Two different ramps in stage 1. Only the second case has an override in stage 2.
+    for label, line, error in [
+        ("unknown", "npt_pressure case_9 0 1", "Unknown npt_pressure case"),
+        ("duplicate", "npt_pressure case_1 0 1\nnpt_pressure case_1 2 3", "Duplicate npt_pressure"),
+        ("nan", "npt_pressure case_1 nan 1", "pressures must be finite"),
+        ("arity", "npt_pressure case_1 0 1 2", "starting and stopping pressures"),
+    ]:
+        run(exe, root / label, frames, 1, 2, "npt_ber", ("", line), expected_error=error)
+
+    stage1 = "npt_pressure case_1 3 2 1 .3 .2 .1 -3 -2 -1 -.3 -.2 -.1\nnpt_pressure case_0 0 12"
+    stage2 = "npt_pressure case_1 -4 -4"
+    outputs = run(exe, root / "pressure_cases", frames, 2, 2, "npt_ber", (stage1, stage2))
+    serial = run(exe, root / "pressure_chunks", frames, 1, 2, "npt_ber", (stage1, stage2))
+    for b, (out, ref) in enumerate(zip(outputs, serial)):
+        compare(ref, out)
+        old, _ = xyz(out / "model.xyz")[0]
+        rows = [list(map(float, row.split())) for row in (out / "thermo.out").read_text().splitlines()
+                if row.strip() and not row.lstrip().startswith("#")]
+        assert len(rows) == 8
+        for i, row in enumerate(rows):
+            fraction = (i % 4) / 4
+            if i < 4 and b == 1:
+                target = [p * (1 - 2 * fraction) for p in (3, 2, 1, .3, .2, .1)]
+            else:
+                p = 12 * fraction if i < 4 else (-4 if b == 1 else 9)
+                target = [p, p, p, 0, 0, 0]
+            # Independent Berendsen reference, using the measured pre-rescale stress (GPa)
+            # and the previous cell. thermo.out lists lattice vectors consecutively.
+            scale = [(pressure - goal) / (3 * 50 * 100) for pressure, goal in zip(row[3:9], target)]
+            xx, yy, zz, yz, xz, xy = scale
+            mu = ((1 + xx, xy, xz), (xy, 1 + yy, yz), (xz, yz, 1 + zz))
+            expected = [sum(mu[d][k] * old[3*a+k] for k in range(3)) for a in range(3) for d in range(3)]
+            actual = row[9:18]
+            assert max(abs(a-e) for a, e in zip(actual, expected)) < 1e-7, (b, i, actual, expected)
+            old = actual
+
+    # Change one case's pressure and keep the other case on exactly the same stochastic path.
+    baseline = run(exe, root / "pressure_scr", frames, 2, 2, "npt_scr", (stage1, stage2))
+    changed = run(exe, root / "pressure_scr_changed", frames, 2, 2, "npt_scr",
+                  (stage1.replace("case_0 0 12", "case_0 20 4"), stage2))
+    compare(baseline[1], changed[1], tolerance=1e-6)
+    assert xyz(baseline[0] / "restart.xyz")[0][0] != xyz(changed[0] / "restart.xyz")[0][0]
+
+
 def check(exe, root):
     frames = [with_velocities(qnep_frames()[i]) for i in (0, 2)]
+    check_pressure_schedule(exe, root, frames)
     for mode in (1, 2):
         multi = run(exe, root / f"ber_{mode}", frames, 2, mode, "npt_ber")
         for i, output in enumerate(multi):

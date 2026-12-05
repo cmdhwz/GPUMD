@@ -47,6 +47,7 @@ __device__ double chi_square(int df, gpurandState* rng)
 }
 
 __global__ void update_cells(int lanes, const int* offsets, const double* rows, Controls c,
+                             const NptPressureRange* pressures, double progress,
                              gpurandState* rng, Box* cells, double* scales)
 {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -67,7 +68,16 @@ __global__ void update_cells(int lanes, const int* offsets, const double* rows, 
   }
   if (!isfinite(velocity_scale)) { cell.cpu_h[0] = nan(""); return; }
   scale[9] = velocity_scale;
-  update_batch_cell(cell, c.components, c.target, c.coupling, row, c.temperature,
+  double ramped_target[6];
+  const double* target = c.target;
+  if (pressures) {
+    for (int d = 0; d < c.components; ++d) {
+      const double start = pressures[b].start[d];
+      ramped_target[d] = start + progress * (pressures[b].stop[d] - start);
+    }
+    target = ramped_target;
+  }
+  update_batch_cell(cell, c.components, target, c.coupling, row, c.temperature,
                     c.stochastic ? rng + 2*b + 1 : nullptr, scale);
   const double* g = cell.cpu_h + 9;
   cell.thickness_x = 1.0 / sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]);
@@ -89,9 +99,9 @@ __global__ void rescale_atoms(int n, const int* lane_id, const double* scales, d
 } // namespace
 
 Batch_NPT::Batch_NPT(std::vector<Box>& cells, GPU_Vector<Box>& device_cells,
-                     const std::vector<int>& ids, unsigned long long seed)
+                     const std::vector<int>& ids, unsigned long long seed, const NptPressureSchedule& pressures)
   : cells_(cells), device_cells_(device_cells), rng_(2*ids.size()),
-    thermo_rows_(8*ids.size()), scales_(10*ids.size())
+    thermo_rows_(8*ids.size()), scales_(10*ids.size()), ids_(ids), pressures_(pressures)
 {
   GPU_Vector<int> device_ids(ids.size());
   device_ids.copy_from_host(ids.data());
@@ -99,7 +109,7 @@ Batch_NPT::Batch_NPT(std::vector<Box>& cells, GPU_Vector<Box>& device_cells,
   GPU_CHECK_KERNEL
 }
 
-void Batch_NPT::validate(const Ensemble& ensemble) const
+void Batch_NPT::begin_run(const Ensemble& ensemble)
 {
   const int components = ensemble.num_target_pressure_components;
   for (const Box& cell : cells_) {
@@ -109,9 +119,30 @@ void Batch_NPT::validate(const Ensemble& ensemble) const
     if (components != 3 && !(cell.pbc_x && cell.pbc_y && cell.pbc_z))
       PRINT_INPUT_ERROR("Isotropic and six-component npt_batch pressure require full periodicity.");
   }
+
+  const auto& stage = pressures_.at(next_run_++);
+  active_pressures_ = nullptr;
+  if (stage.empty()) return;
+  std::vector<NptPressureRange> ranges(cells_.size());
+  bool any_override = false;
+  for (size_t b = 0; b < cells_.size(); ++b) {
+    const auto entry = stage.find(ids_[b]);
+    if (entry != stage.end()) {
+      ranges[b] = entry->second;
+      any_override = true;
+    } else {
+      std::copy_n(ensemble.target_pressure, components, ranges[b].start);
+      std::copy_n(ensemble.target_pressure, components, ranges[b].stop);
+    }
+  }
+  if (any_override) {
+    if (device_pressures_.size() != ranges.size()) device_pressures_.resize(ranges.size());
+    device_pressures_.copy_from_host(ranges.data());
+    active_pressures_ = device_pressures_.data();
+  }
 }
 
-void Batch_NPT::apply(const Ensemble& ensemble, Atom& atom, Box& outer)
+void Batch_NPT::apply(const Ensemble& ensemble, Atom& atom, Box& outer, int step, int steps)
 {
   reducer_.compute(atom.number_of_atoms, 0.0, atom.mass, atom.potential_per_atom,
                    atom.velocity_per_atom, atom.virial_per_atom, thermo_rows_, &outer);
@@ -123,7 +154,8 @@ void Batch_NPT::apply(const Ensemble& ensemble, Atom& atom, Box& outer)
   std::copy_n(ensemble.target_pressure, c.components, c.target);
   std::copy_n(ensemble.pressure_coupling, c.components, c.coupling);
   update_cells<<<(outer.batch_count+63)/64,64>>>(outer.batch_count, outer.batch_lane_offsets_device,
-    thermo_rows_.data(), c, rng_.data(), device_cells_.data(), scales_.data());
+    thermo_rows_.data(), c, active_pressures_, static_cast<double>(step) / steps,
+    rng_.data(), device_cells_.data(), scales_.data());
   GPU_CHECK_KERNEL
   // WPE requests, native reciprocal-space setup and XYZ output all consume the live host cells.
   device_cells_.copy_to_host(cells_.data());

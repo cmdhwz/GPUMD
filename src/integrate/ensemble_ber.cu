@@ -442,7 +442,7 @@ void Ensemble_BER::compute2(
     atom.velocity_per_atom);
 
   if (batch_npt) {
-    batch_npt->apply(*this, atom, box);
+    batch_npt->apply(*this, atom, box, step, number_of_steps);
     return;
   }
 

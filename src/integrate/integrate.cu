@@ -57,7 +57,7 @@ bool Integrate::has_ensemble() const
 
 void Integrate::set_batch_npt(Batch_NPT& batch)
 {
-  batch.validate(*ensemble_);
+  batch.begin_run(*ensemble_);
   ensemble_->batch_npt = &batch;
 }
 
@@ -216,11 +216,19 @@ void Integrate::initialize(
   ensemble.deform_xz = deform_xz;
   ensemble.deform_yz = deform_yz;
   ensemble.initialize_run(time_step, atom, box, group);
+  if (pimd_replica_seeded_ && !pimd_rng_state_.empty()) {
+    auto* pimd = dynamic_cast<Ensemble_PIMD*>(ensemble_.get());
+    if (pimd) pimd->set_rng_state(pimd_rng_state_);
+  }
 }
 
 void Integrate::finalize(const Atom& atom, const Box& box)
 {
   if (has_ensemble()) {
+    if (pimd_replica_seeded_) {
+      auto* pimd = dynamic_cast<Ensemble_PIMD*>(ensemble_.get());
+      if (pimd) pimd_rng_state_ = pimd->get_rng_state();
+    }
     ensemble_->finalize_run(atom, box);
   }
   ensemble_.reset();
@@ -409,6 +417,7 @@ void Integrate::parse_ensemble(
     tokens[1] == "rpmd" || tokens[1] == "trpmd" || tokens[1] == "pimd" ||
     tokens[1] == "pimd_scr") {
     auto ensemble_pimd = std::make_unique<Ensemble_PIMD>(tokens, box);
+    if (pimd_replica_seeded_) ensemble_pimd->set_replica_seed(pimd_replica_seed_);
     type = ensemble_pimd->type;
     number_of_beads = ensemble_pimd->get_number_of_beads();
     if (type == EnsembleType::PIMD) {
@@ -568,4 +577,88 @@ void Integrate::parse_move(
   for (int d = 0; d < 3; ++d) {
     move_velocity[d] *= TIME_UNIT_CONVERSION; // natural to A/fs
   }
+}
+
+void Integrate::set_pimd_replica_seed(unsigned long long seed)
+{
+  pimd_replica_seeded_ = true;
+  pimd_replica_seed_ = seed;
+  auto* pimd = dynamic_cast<Ensemble_PIMD*>(ensemble_.get());
+  if (pimd) pimd->set_replica_seed(pimd_replica_seed_);
+}
+
+std::string Integrate::get_pimd_rng_state()
+{
+  auto* pimd = dynamic_cast<Ensemble_PIMD*>(ensemble_.get());
+  return pimd ? pimd->get_rng_state() : pimd_rng_state_;
+}
+
+void Integrate::set_pimd_rng_state(const std::string& state)
+{
+  pimd_rng_state_ = state;
+}
+
+void Integrate::pimd_batch_compute1(double dt, int step, int steps, const std::vector<Group>& group, const std::vector<Integrate*>& lanes, const std::vector<Atom*>& atoms, const std::vector<Box*>& boxes, const std::vector<GPU_Vector<double>*>& thermos)
+{
+  if (lanes.empty() || atoms.size() != lanes.size() || boxes.size() != lanes.size() || thermos.size() != lanes.size())
+    PRINT_INPUT_ERROR("Invalid PIMD batch dimensions.");
+  std::vector<Ensemble_PIMD*> pimds;
+  for (size_t k = 0; k < lanes.size(); ++k) {
+    auto* lane = lanes[k];
+    auto* pimd = dynamic_cast<Ensemble_PIMD*>(lane->ensemble_.get());
+    if (!pimd) PRINT_INPUT_ERROR("PIMD batch requires a PIMD ensemble in each lane.");
+    pimds.push_back(pimd);
+    pimd->temperature = lane->type == EnsembleType::PIMD ? lane->temperature1 + (lane->temperature2 - lane->temperature1) * double(step) / steps : lane->temperature2;
+    if (step == 0) pimd->initialize_before_first_step(dt, steps, group, *boxes[k], *atoms[k], *thermos[k]);
+    pimd->batch_set_temperature();
+  }
+  Ensemble_PIMD::batch_langevin(dt, pimds, atoms);
+  Ensemble_PIMD::batch_half_kick(dt, pimds, atoms);
+  bool has_pressure = false;
+  for (auto* p : pimds) has_pressure = has_pressure || p->get_num_target_pressure_components() > 0;
+  if (has_pressure) {
+    Ensemble_PIMD::batch_update_thermo(pimds, atoms, thermos, true, lanes.front()->pimd_batch_boxes_.data());
+    Ensemble_PIMD::batch_barostat(step, steps, pimds, atoms, thermos, lanes.front()->pimd_batch_boxes_.data());
+  }
+  Ensemble_PIMD::batch_propagate(dt, pimds);
+}
+
+void Integrate::pimd_batch_compute2(double dt, int step, int steps, const std::vector<Group>& group, const std::vector<Integrate*>& lanes, const std::vector<Atom*>& atoms, const std::vector<Box*>& boxes, const std::vector<GPU_Vector<double>*>& thermos, bool sample_centroid)
+{
+  if (lanes.empty() || atoms.size() != lanes.size() || boxes.size() != lanes.size() || thermos.size() != lanes.size())
+    PRINT_INPUT_ERROR("Invalid PIMD batch dimensions.");
+  std::vector<Ensemble_PIMD*> pimds;
+  for (size_t k = 0; k < lanes.size(); ++k) {
+    auto* lane = lanes[k];
+    auto* pimd = dynamic_cast<Ensemble_PIMD*>(lane->ensemble_.get());
+    if (!pimd) PRINT_INPUT_ERROR("PIMD batch requires a PIMD ensemble in each lane.");
+    pimds.push_back(pimd);
+    pimd->temperature = lane->type == EnsembleType::PIMD ? lane->temperature1 + (lane->temperature2 - lane->temperature1) * double(step) / steps : lane->temperature2;
+  }
+  Ensemble_PIMD::batch_half_kick(dt, pimds, atoms);
+  Ensemble_PIMD::batch_langevin(dt, pimds, atoms);
+  if (sample_centroid) Ensemble_PIMD::batch_update_thermo(pimds, atoms, thermos, false, lanes.front()->pimd_batch_boxes_.data());
+}
+
+void Integrate::pimd_batch_initialize_boxes(const std::vector<Box*>& boxes)
+{
+  std::vector<Box> host;
+  for (const Box* box : boxes) host.push_back(*box);
+  pimd_batch_boxes_.resize(host.size());
+  pimd_batch_boxes_.copy_from_host(host.data(), host.size());
+}
+
+void Integrate::pimd_batch_sync_boxes(const std::vector<Box*>& boxes)
+{
+  if (pimd_batch_boxes_.size() != boxes.size()) PRINT_INPUT_ERROR("Invalid PIMD batch box count.");
+  std::vector<Box> host(boxes.size());
+  pimd_batch_boxes_.copy_to_host(host.data(), host.size());
+  for (size_t i = 0; i < boxes.size(); ++i) *boxes[i] = host[i];
+}
+
+void Integrate::pimd_batch_lift_legacy(Box& box, Atom& atom)
+{
+  auto* pimd = dynamic_cast<Ensemble_PIMD*>(ensemble_.get());
+  if (!pimd) PRINT_INPUT_ERROR("PIMD batch requires an initialized PIMD ensemble.");
+  pimd->batch_lift_legacy(box, atom);
 }

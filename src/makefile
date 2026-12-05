@@ -39,6 +39,13 @@ LDFLAGS =
 LIBS = -lcublas -lcusolver -lcufft
 NEP_LIBS =
 GNEP_LIBS =
+# Opt in when the DeepMD library provides the canonical graph API.
+# Add -DUSE_DEEPMD and the DeepMD include/link flags as for a standard DP build.
+ifeq ($(GPUMD_DP_CANONICAL),1)
+override CFLAGS += -DGPUMD_DP_CANONICAL_METADATA
+override INC += $(DP_METADATA_INC)
+DP_METADATA_LIBS ?= -larchive -ljson-c
+endif
 ifndef OS
 NEP_LIBS += -ldl
 GNEP_LIBS += -lpthread
@@ -111,7 +118,7 @@ gpumd_replica:
 	$(MAKE) -C main_replica CC="$(CC)" CUDA_ARCH="$(CUDA_ARCH)"
 
 gpumd: $(OBJ_GPUMD)
-	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS)
+	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS) $(DP_METADATA_LIBS)
 	@echo =================================================
 	@echo The gpumd executable is successfully compiled!
 	@echo =================================================

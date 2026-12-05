@@ -64,6 +64,7 @@ Below you can find a listing of keywords for the ``run.in`` input file.
    nve_batch
    nvt_batch
    npt_batch
+   pimd_batch
    compute_hac
    compute_hnema
    compute_hnemd

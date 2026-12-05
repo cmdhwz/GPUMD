@@ -14,6 +14,8 @@
 */
 
 #include "deposition.cuh"
+#include "batch_pressure.cuh"
+#include "pimd_batch.cuh"
 #include "run.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
@@ -97,7 +99,7 @@ public:
 };
 #endif
 
-static void ensure_batch_directory(const std::string& path)
+void ensure_batch_directory(const std::string& path)
 {
 #ifdef _WIN32
   if (!CreateDirectoryA(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
@@ -184,7 +186,7 @@ static bool batch_output_names_overlap(const BatchOutputName& left, int left_ste
   return false;
 }
 
-static void check_batch_output_directories(const std::vector<BatchInput>& inputs)
+void check_batch_output_directories(const std::vector<BatchInput>& inputs)
 {
 #ifdef _WIN32
   std::set<std::pair<DWORD, unsigned long long>> seen;
@@ -210,6 +212,17 @@ static void check_batch_output_directories(const std::vector<BatchInput>& inputs
       PRINT_INPUT_ERROR("Batch output directories refer to the same directory.");
   }
 #endif
+}
+
+static NptPressureRange parse_npt_pressure(const std::vector<std::string>& tokens, int components)
+{
+  const auto targets = batch_pressure_targets(tokens, components);
+  NptPressureRange range{};
+  for (int d = 0; d < components; ++d) {
+    range.start[d] = get_double_from_token(targets[d], __FILE__, __LINE__) / PRESSURE_UNIT_CONVERSION;
+    range.stop[d] = get_double_from_token(targets[components + d], __FILE__, __LINE__) / PRESSURE_UNIT_CONVERSION;
+  }
+  return range;
 }
 
 static bool execute_structure_batch(const RunInput& input)
@@ -239,6 +252,16 @@ static bool execute_structure_batch(const RunInput& input)
   } else if (command->tokens.size() != 2) {
     PRINT_INPUT_ERROR("Use nvt_batch or npt_batch with [batch size] <parent directory or multiframe.xyz>.");
   }
+  const auto& source = command->tokens.back();
+  const auto inputs = discover_batch_inputs(source);
+  NptPressureSchedule pressures;
+  std::map<std::string, int> case_ids;
+  if (npt && input.contains("npt_pressure")) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      case_ids.emplace(batch_case_name(inputs[i].output_dir), static_cast<int>(i));
+    }
+  }
+  int pressure_components = 0;
   std::vector<std::string> lines;
   int potentials = 0, ensembles = 0, runs = 0;
   int chosen_seed = 0;
@@ -296,6 +319,8 @@ static bool execute_structure_batch(const RunInput& input)
           if (!is_valid_real(t[i], &value) || !std::isfinite(value))
             PRINT_INPUT_ERROR("Nonfinite npt_batch pressure parameter.");
         }
+        pressure_components = (t.size() - 6) / 2;
+        pressures.emplace_back();
       } else if (t.size() != 5 || t[1] != "nvt_lan") {
         PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
       }
@@ -305,6 +330,19 @@ static bool execute_structure_batch(const RunInput& input)
         if (!is_valid_real(t[i], &value) || !std::isfinite(value) || value <= 0 || (i == 4 && value < 1))
           PRINT_INPUT_ERROR("Invalid batch ensemble parameters.");
       }
+    } else if (t[0] == "npt_pressure" && npt) {
+      if (ensembles != 1 || t.size() < 2)
+        PRINT_INPUT_ERROR("Place npt_pressure <case> <start> <stop> after ensemble and before run.");
+      const auto id = case_ids.find(t[1]);
+      if (id == case_ids.end()) PRINT_INPUT_ERROR(("Unknown npt_pressure case: " + t[1]).c_str());
+      const auto range = parse_npt_pressure(t, pressure_components);
+      if (!pressures.back().emplace(id->second, range).second)
+        PRINT_INPUT_ERROR(("Duplicate npt_pressure for case " + t[1] + " in one run.").c_str());
+      printf("npt_batch run %d, %s target pressure (GPa):", runs + 1, t[1].c_str());
+      for (int d = 0; d < pressure_components; ++d)
+        printf(" %g->%g", range.start[d] * PRESSURE_UNIT_CONVERSION, range.stop[d] * PRESSURE_UNIT_CONVERSION);
+      printf("\n");
+      continue; // This is an integrator schedule, not a potential-engine command.
     } else if (t[0] == "run") {
       ++runs;
       if (t.size() != 2 || !is_valid_int(t[1], &run_steps) || run_steps <= 0)
@@ -348,8 +386,6 @@ static bool execute_structure_batch(const RunInput& input)
   if (potentials != 1 || !runs || pending)
     PRINT_INPUT_ERROR("Structure batch requires a potential and complete ensemble/run segments.");
   RunInput batch_input(lines);
-  const auto& source = command->tokens.back();
-  const auto inputs = discover_batch_inputs(source);
   if (inputs.front().xyz_path == source) {
     ensure_batch_directory(source + ".frames");
     for (const auto& frame : inputs) ensure_batch_directory(frame.output_dir);
@@ -367,7 +403,7 @@ static bool execute_structure_batch(const RunInput& input)
       ids.push_back(static_cast<int>(i));
       selected.push_back(inputs[i]);
     }
-    Run run(batch_input, selected, ids, base_seed, initial_temperature, npt);
+    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures);
   }
   return true;
 }
@@ -642,7 +678,7 @@ int main(int argc, char* argv[])
   BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch") || run_input.contains("npt_batch") || run_input.contains("hnemd_batch"));
 #endif
   Deposition deposition;
-  if (execute_hnemd_batch(run_input) || execute_structure_batch(run_input) || execute_nve_batch(run_input)) {
+  if (execute_pimd_batch(run_input) || execute_hnemd_batch(run_input) || execute_structure_batch(run_input) || execute_nve_batch(run_input)) {
     // Each batch has already been run with a fresh Run and potential.
   } else if (!deposition.has_deposition(run_input)) {
     Run run(run_input);

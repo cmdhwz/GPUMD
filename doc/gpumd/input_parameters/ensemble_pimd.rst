@@ -41,6 +41,10 @@ It can be used in the following ways::
     ensemble pimd_scr <num_beads> <T_1> <T_2> <T_coup> {<pressure_control_parameters>} eco <omega_max>
 
 The pressure-control parameters have the same meaning and support the same isotropic, orthogonal, and triclinic forms as in the pressure-controlled :attr:`pimd` case.
+For a pressure ramp, provide all starting pressures followed by all stopping
+pressures, then the moduli and pressure coupling time. The six components for
+a fully periodic cell follow ``xx yy zz yz xz xy`` order. See
+:ref:`kw_pimd_batch` for isotropic and shear-ramp examples.
 The difference is that :attr:`pimd` uses the Berendsen barostat, whereas :attr:`pimd_scr` uses stochastic cell rescaling.
 The ``eco`` option has the same meaning as described above for :attr:`pimd`.
 

@@ -21,6 +21,8 @@
 #include <stdio.h>
 #include <vector>
 #include <cstddef>
+#include <cstdint>
+#include <string>
 
 namespace deepmd_compat = deepmd;
 
@@ -43,6 +45,8 @@ enum {
   GHOST_XYZ = 6     // 0b111
 };
 
+struct DPFrameCells { int nx, ny, nz, base; };
+
 class DP : public Potential
 {
 public:
@@ -56,9 +60,23 @@ public:
     GPU_Vector<double>& potential,
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
+  bool compute_frame_batch(
+    const std::vector<Box>& boxes, const std::vector<int>& offsets,
+    const GPU_Vector<int>& type, const GPU_Vector<double>& position,
+    GPU_Vector<double>& potential, GPU_Vector<double>& force, GPU_Vector<double>& virial,
+    const Box* device_replica_boxes = nullptr, int beads_per_replica = 1);
+  bool compute_frame_reference(
+    const std::vector<Box>& boxes, const std::vector<int>& offsets,
+    const GPU_Vector<int>& type, const GPU_Vector<double>& position,
+    GPU_Vector<double>& potential, GPU_Vector<double>& force, GPU_Vector<double>& virial);
+  bool matches_type_map(const std::vector<std::string>& names);
   void initialize_dp(const char* filename_dp);
 
 protected:
+  void compute_impl(
+    Box& box, const GPU_Vector<int>& type, const GPU_Vector<double>& position,
+    GPU_Vector<double>& potential, GPU_Vector<double>& force, GPU_Vector<double>& virial,
+    bool force_reference);
   // dp coeff
   double ener_unit_cvt_factor;
   double dist_unit_cvt_factor;
@@ -103,6 +121,24 @@ protected:
   GPU_Vector<int> danger_flag;      // 1 if dangerous, 0 if not, number_of_atoms x 1
   GPU_Vector<int> danger_list;      // for each local atom: -1 or dense index in dangerous atom list
   GPU_Vector<int> danger_atoms;     // reverse map: dangerous atom list -> local atom index
+
+  GPU_Vector<int> batch_excluded, batch_src_count;
+  GPU_Vector<int> batch_source, batch_source_order, batch_head, batch_next, batch_invalid, batch_frame_offsets;
+  GPU_Vector<int> batch_sorted_source, batch_edge_sequence;
+  GPU_Vector<Box> batch_boxes;
+  GPU_Vector<DPFrameCells> batch_cells;
+  GPU_Vector<char> batch_cub_scratch;
+  GPU_Vector<int64_t> batch_edge_total;
+  GPU_Vector<int64_t> batch_counts, batch_edge_offsets, batch_model_type;
+  GPU_Vector<int64_t> batch_dest_rows, batch_source_rows, batch_node_counts, batch_local_counts;
+  GPU_Vector<float> batch_edge_vec;
+  GPU_Vector<double> batch_energy, batch_force_rm, batch_virial_rm;
+  std::vector<int> batch_excluded_host, batch_offsets_host;
+  int batch_max_frame_atoms = 0;
+  std::vector<Box> batch_boxes_host_cache;
+  std::string batch_model_path;
+  GPU_Vector<int> frame_type;
+  GPU_Vector<double> frame_position, frame_energy, frame_force, frame_virial;
 
   // dp instance
   deepmd_compat::DeepPot deep_pot;

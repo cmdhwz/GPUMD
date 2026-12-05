@@ -155,9 +155,10 @@ static bool parse_initial_replicate(
 }
 
 Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
-         unsigned long long seed, double initial_temperature, bool npt)
+         unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures)
   : nvt_batch_(true), nvt_ids_(ids), nvt_seed_(seed)
 {
+  const bool npt = !pressures.empty();
   nvt_lane_offsets_.resize(inputs.size() + 1, 0);
   int total = 0;
   for (size_t b = 0; b < inputs.size(); ++b) {
@@ -242,7 +243,7 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
     box.batch_lane_offsets_host = nvt_lane_offsets_.data();
     box.batch_lane_offsets_device = nvt_lane_offsets_gpu_.data();
   }
-  if (npt) npt_.reset(new Batch_NPT(nvt_boxes_, nvt_boxes_gpu_, ids, seed));
+  if (npt) npt_.reset(new Batch_NPT(nvt_boxes_, nvt_boxes_gpu_, nvt_ids_, seed, pressures));
   atom.cpu_type_size.assign(number_of_types, 0);
   for (int type : atom.cpu_type) ++atom.cpu_type_size[type];
   first_potential_filename_ = get_first_potential_filename(run_input);

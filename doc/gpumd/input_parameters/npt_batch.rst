@@ -33,6 +33,46 @@ GPa. Supply six pressure components for triclinic cells. The one-component
 and six-component forms require full periodicity. qNEP requires full
 periodicity in every lane.
 
+Per-trajectory pressure schedules
+---------------------------------
+
+To set a different pressure range for each trajectory, add one line per case
+between its stage's ``ensemble`` and ``run`` commands. The following example
+uses four child directories named ``case_A`` through ``case_D``::
+
+  npt_batch 4 .
+  potential qnep.txt
+  kspace pppm 0.5
+  time_step 0.5
+  ensemble npt_scr 300 300 100 0 100 1000
+  npt_pressure case_A 0 10
+  npt_pressure case_B 10 20
+  npt_pressure case_C 30 15
+  npt_pressure case_D 25 25
+  dump_thermo 500
+  run 20000
+
+Use the exact child directory name, or ``frame_000001``, etc., for multi-frame
+input. The two values are the starting and stopping target pressures in GPa.
+Equal values hold a fixed target. Omitted cases use the pressures on the
+``ensemble`` line. Each override applies to one ``run``. To continue holding
+a case at its stopping pressure, specify that value for both ends in the
+next stage. The coupling times, elastic moduli and thermostat settings are
+shared. The pressure columns in ``thermo.out`` contain the measured pressures.
+
+As in the PIMD ramp, update ``s`` in a stage of ``N`` steps uses
+``P_start + (P_stop - P_start) * s / N``, with ``s = 0, ..., N-1``.
+The stop value is the target at the boundary with the next stage.
+
+For a three- or six-component barostat, a single pressure pair sets all normal
+targets equally and all shear targets to zero. To control components separately,
+write all starting components followed by all stopping components. The order
+is ``xx yy zz`` or ``xx yy zz yz xz xy``, respectively. The same per-case
+syntax applies to pressure-controlled :ref:`kw_pimd_batch` runs.
+
+Force backend
+-------------
+
 The optional integer is the maximum batch width (default 128). In
 ``gpumd-wpe``, a group of two or more uses native GPUMD GPU force kernels to
 handle independently changing lattices. This supports finite-cutoff NEP4

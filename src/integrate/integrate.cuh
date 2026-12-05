@@ -30,6 +30,7 @@ class Integrate
 private:
   std::unique_ptr<Ensemble> ensemble_;
   GPU_Vector<gpurandState> batch_lan_states_;
+  GPU_Vector<Box> pimd_batch_boxes_;
 
   EnsembleType type = EnsembleType::UNKNOWN;
   int fixed_group = -1; // ID of the group in which the atoms will be fixed
@@ -49,10 +50,23 @@ private:
   int deform_xz = 0;
   int deform_yz = 0;
 
+  bool pimd_replica_seeded_ = false;
+  unsigned long long pimd_replica_seed_ = 0;
+  std::string pimd_rng_state_;
+
   // PIMD
   int number_of_beads;
 
 public:
+  void pimd_batch_lift_legacy(Box& box, Atom& atom);
+  void pimd_batch_initialize_boxes(const std::vector<Box*>& boxes);
+  Box* pimd_batch_device_boxes() { return pimd_batch_boxes_.data(); }
+  void pimd_batch_sync_boxes(const std::vector<Box*>& boxes);
+  static void pimd_batch_compute1(double dt, int step, int steps, const std::vector<Group>& group, const std::vector<Integrate*>& lanes, const std::vector<Atom*>& atoms, const std::vector<Box*>& boxes, const std::vector<GPU_Vector<double>*>& thermos);
+  static void pimd_batch_compute2(double dt, int step, int steps, const std::vector<Group>& group, const std::vector<Integrate*>& lanes, const std::vector<Atom*>& atoms, const std::vector<Box*>& boxes, const std::vector<GPU_Vector<double>*>& thermos, bool sample_centroid);
+  void set_pimd_replica_seed(unsigned long long seed);
+  std::string get_pimd_rng_state();
+  void set_pimd_rng_state(const std::string& state);
   void set_batch_temperature(double value) { temperature1 = temperature2 = temperature = value; }
   void set_batch_npt(Batch_NPT& batch);
   void set_batch_rng(

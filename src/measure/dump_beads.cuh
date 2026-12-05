@@ -25,6 +25,7 @@ class Dump_Beads : public Action
 {
 public:
   Dump_Beads(const std::vector<std::string>& tokens);
+  void set_output_directory(const std::string& prefix) { output_directory_ = prefix; }
   void parse(const std::vector<std::string>& tokens);
   virtual void pre_run(
     const int number_of_steps,
@@ -59,6 +60,7 @@ public:
 
 
 private:
+  std::string output_directory_;
   bool dump_ = false;
   int dump_interval_ = 1;
   int has_velocity_ = 0;
