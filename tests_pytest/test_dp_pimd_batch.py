@@ -62,7 +62,7 @@ def _bead_data(path):
     return np.asarray(frames)
 
 
-def _compare_case(actual, reference, start=0, stride=1):
+def _compare_case(actual, reference, start=0, stride=1, cross_backend=False):
     a, b = (np.loadtxt(p / 'thermo.out', ndmin=2) for p in (actual, reference))
     assert a.shape == b[start::stride].shape == (len(range(start, 8, stride)), 18)
     np.testing.assert_allclose(a, b[start::stride], rtol=1e-4, atol=5e-5)
@@ -72,7 +72,15 @@ def _compare_case(actual, reference, start=0, stride=1):
         assert a.shape == b.shape
         # Position, velocity, then the three physical force components for every atom.
         np.testing.assert_allclose(a[:, :, :6], b[:, :, :6], rtol=1e-5, atol=2e-6)
-        np.testing.assert_allclose(a[:, :, 6:], b[:, :, 6:], rtol=1e-4, atol=5e-5)
+        if cross_backend:
+            error = np.abs(a[:, :, 6:] - b[:, :, 6:])
+            frame_scale = np.max(np.abs(b[:, :, 6:]), axis=(1, 2))
+            # FP32 reductions in the two graph paths differ at the scale of the
+            # frame's forces, including components whose own value is near zero.
+            assert np.all(np.max(error, axis=(1, 2)) <= 5e-5 + 1e-5 * frame_scale)
+            assert np.all(np.sqrt(np.mean(error**2, axis=(1, 2))) <= 2e-5 + 3e-6 * frame_scale)
+        else:
+            np.testing.assert_allclose(a[:, :, 6:], b[:, :, 6:], rtol=1e-4, atol=5e-5)
 
 
 def test_dp_pimd_replica_ramps(tmp_path, gpumd_command):
@@ -94,7 +102,7 @@ def test_dp_pimd_replica_ramps(tmp_path, gpumd_command):
     _run(gpumd_command, changed, 2, 'on', _structure(5.4, 2), dump_every=2)
     _run(gpumd_command, resumed, 2, 'on', second, checkpoints=_checkpoints(packed, 2, 6))
     for case, resume_step in [('A', 2), ('B', 6)]:
-        _compare_case(packed / case, reference / case)
+        _compare_case(packed / case, reference / case, cross_backend=True)
         _compare_case(resumed / case, packed / case, start=resume_step)
         thermo = np.loadtxt(packed / case / 'thermo.out')
         # Deterministic, isotropic first segment; verify against that lane's own pressure in GPa.
