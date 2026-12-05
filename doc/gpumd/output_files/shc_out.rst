@@ -50,6 +50,27 @@ Add one whole-system ``compute_shc`` command to the production run, for example:
   compute_shc 4 250 0 1000 150.0
   run 2000000
 
+To equilibrate once before splitting into the three driven trajectories, use::
+
+  potential nep_BaTiS3_iter03_new.txt
+  time_step 1.0
+  ensemble nvt_nhc 300 300 100
+  dump_thermo 1000
+  run 50000
+  hnemd_batch current native
+  ensemble nvt_nhc 300 300 100
+  compute_hnemd 1000 0.00005 0 0
+  compute_shc 4 250 0 1000 150.0
+  run 2000000
+
+The warmup reads ``model.xyz``. The three trajectories start from the same final positions, velocities,
+cell, masses, species and charges in memory; their production thermostats are
+initialized afresh. The potential, time step and kspace settings are inherited
+from the warmup. HNEMD and SHC are active only during production. A warmup
+accepts one NVT ensemble and one run, plus ``velocity``, ``dump_thermo`` and
+``dump_restart``. The original single-stage ``hnemd_batch restart.xyz`` form
+continues to read its specified restart file.
+
 In batch mode the direction argument is 0. Each trajectory measures the
 response parallel to its own applied field. At the end of the run the x, y
 and z trajectories append their respective blocks to ``shc_x.out``,

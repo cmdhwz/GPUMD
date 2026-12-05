@@ -1,0 +1,12 @@
+potential potential.txt
+time_step 0.5
+velocity 300 seed 1234
+ensemble nvt_nhc 300 300 100
+dump_thermo 4
+run 4
+
+hnemd_batch current native
+ensemble nvt_nhc 300 300 100
+compute_hnemd 20 0.0001 0 0
+compute_shc 1 100 0 10 100
+run 120

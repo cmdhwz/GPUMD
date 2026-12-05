@@ -5195,6 +5195,17 @@
       "input_style": "canonical"
     },
     {
+      "id": "hnemd_batch_warmup",
+      "description": "Fork one field-free NVT endpoint into three HNEMD and SHC trajectories without a restart file",
+      "suites": ["full"],
+      "fixture": "silicon_liquid_transport",
+      "input": "package:cases/transport/hnemd_batch_warmup.in",
+      "covers": ["command:hnemd_batch", "command:compute_hnemd", "command:compute_shc"],
+      "expect": "success",
+      "outputs": ["thermo.out", "kappa_x.out", "kappa_y.out", "kappa_z.out", "shc_x.out", "shc_y.out", "shc_z.out"],
+      "input_style": "canonical"
+    },
+    {
       "id": "silicon_liquid_transport",
       "description": "SDC, MSD, viscosity, RDF, and ADF on the established 8000-atom liquid-Si system",
       "suites": [

@@ -256,8 +256,11 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   execute_run_in(run_input);
 }
 
-Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch, bool hnemd_batch)
+Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch, bool hnemd_batch, const Atom* snapshot, const Box* snapshot_box)
 {
+#ifdef GPUMD_WPE_ENABLED
+  force.set_nve_batch_native(native_batch);
+#endif
   print_line_1();
   printf("Started initializing positions and related parameters.\n");
   fflush(stdout);
@@ -268,13 +271,10 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   if (batch_files.empty()) {
     initialize_position(run_input, has_velocity_in_xyz, number_of_types, box, group, atom);
   } else {
-    initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom);
+    initialize_batch_position(run_input, batch_files, reference_file, has_velocity_in_xyz, number_of_types, box, group, atom, snapshot, snapshot_box);
     box.batch_mode = true;
     box.hnemd_batch = hnemd_batch;
     box.native_force_batch = native_batch;
-#ifdef GPUMD_WPE_ENABLED
-    force.set_nve_batch_native(native_batch);
-#endif
     box.batch_count = batch_files.size();
     atom.batch_outputs = batch_outputs;
     integrate.set_batch_temperature(batch_temperature);
@@ -321,6 +321,20 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   print_line_2();
 
   execute_run_in(run_input);
+}
+
+void Run::snapshot(Atom& output, Box& output_box)
+{
+  output.number_of_atoms = atom.number_of_atoms;
+  output.cpu_atom_symbol = atom.cpu_atom_symbol;
+  output.cpu_type = atom.cpu_type;
+  output.cpu_mass = atom.cpu_mass;
+  output.cpu_charge = atom.cpu_charge;
+  output.cpu_position_per_atom.resize(3 * atom.number_of_atoms);
+  output.cpu_velocity_per_atom.resize(3 * atom.number_of_atoms);
+  atom.position_per_atom.copy_to_host(output.cpu_position_per_atom.data());
+  atom.velocity_per_atom.copy_to_host(output.cpu_velocity_per_atom.data());
+  output_box = box;
 }
 
 void Run::execute_run_in(const RunInput& run_input)

@@ -696,16 +696,24 @@ void allocate_memory_gpu(std::vector<Group>& group, Atom& atom, GPU_Vector<doubl
 
 void initialize_batch_position(
   const RunInput& run_input, const std::vector<std::string>& filenames, const std::string& reference_file,
-  int& has_velocity, int& number_of_types, Box& box, std::vector<Group>& group, Atom& atom)
+  int& has_velocity, int& number_of_types, Box& box, std::vector<Group>& group, Atom& atom,
+  const Atom* snapshot, const Box* snapshot_box)
 {
   std::string potential = get_filename_potential(run_input);
   std::vector<std::string> symbols = get_atom_symbols(potential);
-  Atom reference;
+  Atom reference_storage;
+  const Atom& reference = snapshot ? *snapshot : reference_storage;
   Box reference_box{};
   std::vector<Group> reference_group;
   int reference_velocity = 0, reference_types = 0;
-  printf("Reading batch restart %s.\n", reference_file.c_str());
-  read_one_xyz(reference_file, symbols, reference_velocity, reference_types, reference_box, reference_group, reference);
+  if (snapshot) {
+    reference_box = *snapshot_box;
+    reference_velocity = 1;
+    reference_types = symbols.size();
+  } else {
+    printf("Reading batch restart %s.\n", reference_file.c_str());
+    read_one_xyz(reference_file, symbols, reference_velocity, reference_types, reference_box, reference_group, reference_storage);
+  }
   if (!reference_velocity) PRINT_INPUT_ERROR("Every batch restart must contain velocities.");
   const int N = reference.number_of_atoms;
   if (N < 2 || filenames.size() > static_cast<size_t>(INT_MAX / 9 / N))
