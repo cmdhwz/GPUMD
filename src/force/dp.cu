@@ -24,33 +24,38 @@ The class dealing with the Deep Potential(DP).
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include <thrust/execution_policy.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
 #include <thrust/reduce.h>
 #include <thrust/scan.h>
+#ifndef USE_HIP
+#include <cub/device/device_scan.cuh>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <cstring>
+#include <climits>
+#include "dp_image_geometry.cuh"
+#include "dp_type_map.h"
 
 #define BLOCK_SIZE_FORCE 128
 #define MAX_NEIGH_NUM_DP 512    // max neighbor number of an atom for DP
 
-DP::DP(const char* filename_dp, int num_atoms)
+DP::DP(const char* filename_dp, int num_atoms, const std::vector<std::string>& settings_types)
 {
   // DP setting
   set_dp_coeff();
 
   // init DP from potential file
-  initialize_dp(filename_dp);
+  initialize_dp(filename_dp, settings_types);
 
 
   // Global neighbor list at rc + skin (Neighbor owns the cell-list and
   // reference-position buffers); MAX_NEIGH_NUM_DP is the rc-cutoff estimate
   // that Neighbor pads by (rc + skin)^3 / rc^3. The per-step rc-filtered list
   // reuses the same column-major (stride N) layout.
-  dp_neighbor.initialize(rc, num_atoms, MAX_NEIGH_NUM_DP);
+  dp_neighbor.initialize(rc, num_atoms, MAX_NEIGH_NUM_DP, true);
   dp_NN_local.resize(num_atoms);
   dp_NL_local.resize(dp_neighbor.NL.size());
   dp_edge_offset.resize(num_atoms);
@@ -58,7 +63,6 @@ DP::DP(const char* filename_dp, int num_atoms)
   dp_position_gpu_trans.resize(static_cast<size_t>(num_atoms) * 3);
   dp_atom_energy_gpu.resize(num_atoms);
   dp_force_rowmajor.resize(static_cast<size_t>(num_atoms) * 3);
-  dp_atom_virial_gpu.resize(static_cast<size_t>(num_atoms) * 9);
   type_cpu.resize(num_atoms);
   e_f_v_gpu.resize(num_atoms * (1 + 3 + 9));    // energy: 1; force: 3; virial: 9
 
@@ -109,13 +113,25 @@ void DP::reset_pimd_batch_timing()
   if (pimd_batch_data_) {
     pimd_batch_data_->timing = {};
   }
+  if (image_graph_data_) {
+    auto& d = *image_graph_data_;
+    d.calls = d.edges_sum = 0; d.edges_max = 0;
+    d.graph_seconds = d.inference_seconds = d.scatter_seconds = 0;
+  }
 }
 
 void DP::print_pimd_batch_timing() const
 {
   printf(
     "DP PIMD batch stage timing (synchronized wall time; fine graph breakdown adds GPU synchronization):\n");
+  if (image_graph_data_ && image_graph_data_->calls) {
+    const auto& d = *image_graph_data_;
+    printf("    explicit-image batch: %lld calls, edges average %g, maximum %d; graph %g s, inference %g s, scatter %g s.\n",
+      d.calls, static_cast<double>(d.edges_sum) / d.calls, d.edges_max,
+      d.graph_seconds, d.inference_seconds, d.scatter_seconds);
+  }
   if (!pimd_batch_data_) {
+    if (image_graph_data_ && image_graph_data_->calls) return;
     printf("    no batch force calls.\n");
     return;
   }
@@ -168,25 +184,20 @@ void DP::print_pimd_batch_timing() const
 }
 
 bool DP::can_compute_pimd_batch(
-  Box& box, const int number_of_atoms, const int number_of_beads) const
+  Box& box, const int number_of_atoms, const int number_of_beads)
 {
   if (
-    !deep_pot.uses_canonical_graph_inference() || number_of_atoms <= 0 ||
+    !deep_pot.supports_canonical_graph_gpu_batch_v2() || deep_pot.canonical_graph_requires_halo() ||
+    (!frame_virial_requested_ && !deep_pot.supports_atomic_virial()) || number_of_atoms <= 0 ||
     number_of_beads < 2) {
     return false;
   }
 
-  const double neighbor_rc = rc + 1.0;
-  const double volume = box.get_volume();
-  const double thickness_x = volume / box.get_area(0);
-  const double thickness_y = volume / box.get_area(1);
-  const double thickness_z = volume / box.get_area(2);
-  return (box.pbc_x == 0 || thickness_x > 2.0 * neighbor_rc) &&
-         (box.pbc_y == 0 || thickness_y > 2.0 * neighbor_rc) &&
-         (box.pbc_z == 0 || thickness_z > 2.0 * neighbor_rc);
+  return number_of_beads <= 65535 &&
+    static_cast<size_t>(number_of_atoms) * number_of_beads <= INT_MAX / 9;
 }
 
-void DP::initialize_dp(const char* filename_dp)
+void DP::initialize_dp(const char* filename_dp, const std::vector<std::string>& settings_types)
 {
   int num_gpus;
   CHECK(gpuGetDeviceCount(&num_gpus));
@@ -194,6 +205,15 @@ void DP::initialize_dp(const char* filename_dp)
   deep_pot.init(filename_dp, 0);
   rc = deep_pot.cutoff();
   int numb_types = deep_pot.numb_types();
+  const auto pair_keep = deep_pot.get_pair_exclude_table();
+  if (!pair_keep.empty()) {
+    dp_pair_stride_ = numb_types + 1;
+    if (pair_keep.size() != static_cast<size_t>(dp_pair_stride_ * dp_pair_stride_)) {
+      PRINT_INPUT_ERROR("Invalid DeePMD pair exclusion table size.");
+    }
+    dp_pair_keep_.resize(pair_keep.size());
+    dp_pair_keep_.copy_from_host(pair_keep.data());
+  }
   int numb_types_spin = deep_pot.numb_types_spin();
   int dim_fparam = deep_pot.dim_fparam();
   int dim_aparam = deep_pot.dim_aparam();
@@ -204,12 +224,11 @@ void DP::initialize_dp(const char* filename_dp)
   // convert the string to a vector of strings
   std::istringstream iss(type_map_str);
   std::string type_name;
-  int i = 0;
   while (iss >> type_name) {
-    if (i >= numb_types) break;
     type_map.push_back(type_name);
-    i++;
   }
+  const std::string map_error = dp_type_map_error(settings_types, type_map, numb_types);
+  if (!map_error.empty()) PRINT_INPUT_ERROR(map_error.c_str());
 
   printf("---------------------------------------------------------------\n");
   printf("  ++ cutoff: %f ++ \n", rc);
@@ -226,7 +245,16 @@ void DP::initialize_dp(const char* filename_dp)
 
 DP::~DP(void)
 {
-  // none
+  if (canonical_stream_) {
+#ifdef USE_HIP
+    CHECK(hipStreamSynchronize(canonical_stream_));
+#else
+    CHECK(cudaStreamSynchronize(canonical_stream_));
+#endif
+    CHECK(gpuEventDestroy(canonical_inputs_ready_));
+    CHECK(gpuEventDestroy(canonical_outputs_ready_));
+    CHECK(gpuStreamDestroy(canonical_stream_));
+  }
 }
 
 void DP::set_dp_coeff(void) {
@@ -649,68 +677,101 @@ static __global__ void create_ghost_map(
 // by atom index before turning it into graph edges.  The GPU-edge path is only
 // used when each periodic box thickness exceeds twice the neighbor cutoff, so
 // distinct periodic images of the same atom cannot be valid separate edges.
-static __global__ void dp_compact_duplicate_neighbors(
-  const int N,
-  const int nloc,
-  int* NN,
-  int* NL)
+static __device__ void dp_compact_duplicate_neighbors_atom(
+  const int N, const int n1, int* NN, int* NL)
 {
-  const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n1 < nloc) {
-    const int count = NN[n1];
-    int count_unique = 0;
-    for (int c = 0; c < count; ++c) {
-      const int n2 = NL[static_cast<size_t>(c) * N + n1];
-      bool duplicate = false;
-      for (int u = 0; u < count_unique; ++u) {
-        if (NL[static_cast<size_t>(u) * N + n1] == n2) {
-          duplicate = true;
-          break;
-        }
-      }
-      if (!duplicate) {
-        NL[static_cast<size_t>(count_unique++) * N + n1] = n2;
+  const int count = NN[n1];
+  int count_unique = 0;
+  for (int c = 0; c < count; ++c) {
+    const int n2 = NL[static_cast<size_t>(c) * N + n1];
+    bool duplicate = false;
+    for (int u = 0; u < count_unique; ++u) {
+      if (NL[static_cast<size_t>(u) * N + n1] == n2) {
+        duplicate = true;
+        break;
       }
     }
-    NN[n1] = count_unique;
+    if (!duplicate) {
+      NL[static_cast<size_t>(count_unique++) * N + n1] = n2;
+    }
   }
+  NN[n1] = count_unique;
 }
 
-struct PIMD_Bead_Key
+static __global__ void dp_compact_duplicate_neighbors(
+  const int N, const int nloc, int* NN, int* NL)
 {
-  int number_of_atoms;
+  const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n1 < nloc) dp_compact_duplicate_neighbors_atom(N, n1, NN, NL);
+}
 
-  __host__ __device__ int operator()(const int flat_index) const
-  {
-    return flat_index / number_of_atoms;
+static __global__ void dp_compact_duplicate_neighbors_batch(
+  const int N, const int capacity, int* NN, int* NL)
+{
+  const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t bead = blockIdx.y;
+  if (n1 < N) dp_compact_duplicate_neighbors_atom(
+    N, n1, NN + bead * N, NL + bead * N * capacity);
+}
+
+// Count only model-enabled pairs, using double precision for the DP cutoff.
+static __device__ void dp_filter_neighbors_atom(
+  const int i, const int N, const Box box, const double rc2, const double* position,
+  const int* global_nn, const int* global_nl, const int* type,
+  const int* pair_keep, const int pair_stride, int* local_nn, int* local_nl)
+{
+  int count = 0;
+  for (int c = 0; c < global_nn[i]; ++c) {
+    const int j = global_nl[static_cast<size_t>(c) * N + i];
+    if (pair_keep && !pair_keep[type[i] * pair_stride + type[j]]) continue;
+    double x = position[j] - position[i];
+    double y = position[j + N] - position[i + N];
+    double z = position[j + 2 * N] - position[i + 2 * N];
+    apply_mic(box, x, y, z);
+    if (x*x + y*y + z*z < rc2) local_nl[static_cast<size_t>(count++) * N + i] = j;
   }
-};
+  local_nn[i] = count;
+}
+
+static __global__ void dp_filter_neighbors(
+  const int N, const Box box, const double rc2, const double* position,
+  const int* global_nn, const int* global_nl, const int* type,
+  const int* pair_keep, const int pair_stride, int* local_nn, int* local_nl)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < N) dp_filter_neighbors_atom(i, N, box, rc2, position, global_nn,
+    global_nl, type, pair_keep, pair_stride, local_nn, local_nl);
+}
+
+static __global__ void dp_filter_neighbors_batch(
+  const int N, const int capacity, const Box box, const double rc2,
+  double* const* positions, int* const* global_nn, int* const* global_nl,
+  const int* type, const int* pair_keep, const int pair_stride,
+  int* local_nn, int* local_nl)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int bead = blockIdx.y;
+  if (i < N) dp_filter_neighbors_atom(i, N, box, rc2, positions[bead],
+    global_nn[bead], global_nl[bead], type, pair_keep, pair_stride,
+    local_nn + static_cast<size_t>(bead) * N,
+    local_nl + static_cast<size_t>(bead) * N * capacity);
+}
 
 static __global__ void dp_store_edge_counts_batch(
   const int N,
   const int number_of_beads,
   const int* NN_local,
   const int* edge_offset,
-  int* edge_counts)
+  int* edge_counts, int* edge_bases)
 {
   const int bead = blockIdx.x * blockDim.x + threadIdx.x;
   if (bead < number_of_beads) {
     const size_t node_base = static_cast<size_t>(bead) * N;
-    edge_counts[bead] = edge_offset[node_base + N - 1] + NN_local[node_base + N - 1];
-  }
-}
-
-static __global__ void dp_build_edge_bases_batch(
-  const int number_of_beads,
-  const int* __restrict__ edge_counts,
-  int* edge_bases)
-{
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int edge_base = 0;
-    for (int bead = 0; bead < number_of_beads; ++bead) {
-      edge_bases[bead] = edge_base;
-      edge_base += edge_counts[bead];
-    }
+    const int start = edge_offset[node_base];
+    const int end = edge_offset[node_base + N - 1] + NN_local[node_base + N - 1];
+    edge_bases[bead] = start;
+    edge_counts[bead] = end - start;
+    if (bead == number_of_beads - 1) edge_bases[number_of_beads] = end;
   }
 }
 
@@ -719,6 +780,7 @@ static __global__ void dp_build_edge_bases_batch(
 // emit one edge (src = n2, dst = n1) with the minimum-image bond vector
 // r(n2) - r(n1).  ``edge_index`` is the flattened [2, nedge] graph:
 // [0, nedge) holds the source row, [nedge, 2 * nedge) the destination row.
+template<typename T>
 static __global__ void dp_fill_edges(
   const int N,
   const int nloc,
@@ -731,7 +793,7 @@ static __global__ void dp_fill_edges(
   const Box box,
   const int nedge,
   int* edge_index,
-  double* edge_vec)
+  T* edge_vec)
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
   if (n1 < nloc) {
@@ -801,6 +863,7 @@ static __device__ __forceinline__ void dp_fill_canonical_edges_for_atom(
   }
 }
 
+template<bool CountSources>
 static __global__ void dp_fill_canonical_edges(
   const int N,
   const int* __restrict__ NN,
@@ -818,7 +881,7 @@ static __global__ void dp_fill_canonical_edges(
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
   if (n1 < N) {
-    dp_fill_canonical_edges_for_atom<true>(
+    dp_fill_canonical_edges_for_atom<CountSources>(
       N, n1, 0, 1, NN, NL, edge_offset, x, y, z, box, node_base, edge_base,
       source, edge_vec, source_count);
   }
@@ -862,7 +925,7 @@ static __global__ void dp_fill_canonical_edges_batch(
       N, n1, first_neighbor, LanesPerAtom,
       NN_local + node_base, NL_local + neighbor_base,
       edge_offset + node_base, position, position + N, position + 2 * N, box,
-      node_base, edge_bases[bead], source, edge_vec, source_count);
+      node_base, 0, source, edge_vec, source_count);
   }
 }
 
@@ -915,8 +978,7 @@ static __global__ void dp_prepare_canonical_nodes_batch(
   if (bead < number_of_beads && n1 < N) {
     const int node = bead * N + n1;
     model_type[node] = static_cast<std::int64_t>(type[n1]);
-    destination_row_ptr[node] = static_cast<std::int64_t>(
-      edge_bases[bead] + destination_offset[node]);
+    destination_row_ptr[node] = static_cast<std::int64_t>(destination_offset[node]);
     if (bead == number_of_beads - 1 && n1 == N - 1) {
       destination_row_ptr[node + 1] = static_cast<std::int64_t>(
         edge_bases[bead] + edge_counts[bead]);
@@ -960,9 +1022,8 @@ static __global__ void dp_prepare_canonical_source_rows_batch(
   if (bead < number_of_beads && n1 < N) {
     const int node = bead * N + n1;
     const int offset = source_offset[node];
-    source_row_ptr[node] =
-      static_cast<std::int64_t>(edge_bases[bead] + offset);
-    source_cursor[node] = edge_bases[bead] + offset;
+    source_row_ptr[node] = static_cast<std::int64_t>(offset);
+    source_cursor[node] = offset;
     if (bead == number_of_beads - 1 && n1 == N - 1) {
       source_row_ptr[node + 1] = static_cast<std::int64_t>(
         edge_bases[bead] + edge_counts[bead]);
@@ -970,12 +1031,13 @@ static __global__ void dp_prepare_canonical_source_rows_batch(
   }
 }
 
+template <typename ORDER>
 static __global__ void dp_build_canonical_source_order(
   const int nedge,
   const int edge_base,
   const int* __restrict__ source,
   int* source_cursor,
-  int* source_order)
+  ORDER* source_order)
 {
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
   if (edge < nedge) {
@@ -985,12 +1047,13 @@ static __global__ void dp_build_canonical_source_order(
   }
 }
 
+template <typename ORDER>
 static __global__ void dp_fill_canonical_guards(
   const int edge_begin,
   const int edge_storage,
   int* source,
   float* edge_vec,
-  int* source_order)
+  ORDER* source_order)
 {
   const int edge = edge_begin + blockIdx.x * blockDim.x + threadIdx.x;
   if (edge < edge_storage) {
@@ -998,20 +1061,18 @@ static __global__ void dp_fill_canonical_guards(
     edge_vec[edge * 3] = 0.0f;
     edge_vec[edge * 3 + 1] = 0.0f;
     edge_vec[edge * 3 + 2] = 0.0f;
-    source_order[edge] = edge;
+    if (source_order) source_order[edge] = edge;
   }
 }
 
 static __global__ void dp_fill_canonical_batch_meta(
   const int number_of_beads,
   const int number_of_atoms,
-  std::int64_t* n_node,
-  std::int64_t* n_local)
+  std::int64_t* n_node)
 {
   const int bead = blockIdx.x * blockDim.x + threadIdx.x;
   if (bead < number_of_beads) {
     n_node[bead] = static_cast<std::int64_t>(number_of_atoms);
-    n_local[bead] = static_cast<std::int64_t>(number_of_atoms);
   }
 }
 
@@ -1021,8 +1082,8 @@ static __global__ void dp_fill_canonical_batch_meta(
 // virial index map mirrors the standalone path: model column-major
 // (xx, yx, zx, xy, yy, zy, xz, yz, zz) -> GPUMD (xx, yy, zz, xy, xz, yz, yx,
 // zx, zy).
-static __global__ void dp_scatter_outputs(
-  const int nloc,
+static __device__ void dp_scatter_outputs_atom(
+  const int nloc, const int n1,
   const double* __restrict__ atom_energy,
   const double* __restrict__ force_rm,
   const double* __restrict__ atom_virial,
@@ -1033,27 +1094,173 @@ static __global__ void dp_scatter_outputs(
   double* force,
   double* virial)
 {
+  potential[n1] = atom_energy[n1] * e_factor;
+
+  force[n1] = force_rm[n1 * 3] * f_factor;
+  force[n1 + nloc] = force_rm[n1 * 3 + 1] * f_factor;
+  force[n1 + nloc * 2] = force_rm[n1 * 3 + 2] * f_factor;
+
+  const double* v = atom_virial ? atom_virial + n1 * 9 : nullptr;
+  if (!v) return;
+  virial[n1] = v[0] * v_factor;
+  virial[n1 + nloc] = v[4] * v_factor;
+  virial[n1 + nloc * 2] = v[8] * v_factor;
+  virial[n1 + nloc * 3] = v[3] * v_factor;
+  virial[n1 + nloc * 4] = v[6] * v_factor;
+  virial[n1 + nloc * 5] = v[7] * v_factor;
+  virial[n1 + nloc * 6] = v[1] * v_factor;
+  virial[n1 + nloc * 7] = v[2] * v_factor;
+  virial[n1 + nloc * 8] = v[5] * v_factor;
+}
+
+static __global__ void dp_scatter_outputs(
+  const int nloc, const double* atom_energy, const double* force_rm,
+  const double* atom_virial, const double e_factor, const double f_factor,
+  const double v_factor, double* potential, double* force, double* virial)
+{
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n1 < nloc) {
-    potential[n1] = atom_energy[n1] * e_factor;
+  if (n1 < nloc) dp_scatter_outputs_atom(nloc, n1, atom_energy, force_rm,
+    atom_virial, e_factor, f_factor, v_factor, potential, force, virial);
+}
 
-    force[n1] = force_rm[n1 * 3] * f_factor;
-    force[n1 + nloc] = force_rm[n1 * 3 + 1] * f_factor;
-    force[n1 + nloc * 2] = force_rm[n1 * 3 + 2] * f_factor;
-
-    const double* v = atom_virial + n1 * 9;
-    virial[n1] = v[0] * v_factor;
-    virial[n1 + nloc] = v[4] * v_factor;
-    virial[n1 + nloc * 2] = v[8] * v_factor;
-    virial[n1 + nloc * 3] = v[3] * v_factor;
-    virial[n1 + nloc * 4] = v[6] * v_factor;
-    virial[n1 + nloc * 5] = v[7] * v_factor;
-    virial[n1 + nloc * 6] = v[1] * v_factor;
-    virial[n1 + nloc * 7] = v[2] * v_factor;
-    virial[n1 + nloc * 8] = v[5] * v_factor;
+static __global__ void dp_scatter_outputs_batch(
+  const int nloc, const int beads, const double* atom_energy,
+  const double* force_rm, const double* atom_virial, const double e_factor,
+  const double f_factor, const double v_factor, double* const* outputs)
+{
+  const int n1 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int bead = blockIdx.y;
+  if (n1 < nloc && bead < beads) {
+    const size_t base = static_cast<size_t>(bead) * nloc;
+    dp_scatter_outputs_atom(nloc, n1, atom_energy + base, force_rm + base * 3,
+      atom_virial ? atom_virial + base * 9 : nullptr, e_factor, f_factor, v_factor, outputs[bead],
+      outputs[beads + bead], outputs[2 * beads + bead]);
   }
 }
 
+}
+
+template <typename T>
+static void dp_exclusive_sum(const T* input, T* output, int count,
+  GPU_Vector<unsigned char>& scratch)
+{
+#ifdef USE_HIP
+  thrust::exclusive_scan(thrust::device, input, input + count, output);
+#else
+  size_t bytes = 0;
+  CHECK(cub::DeviceScan::ExclusiveSum(nullptr, bytes, input, output, count, 0));
+  if (scratch.size() < bytes) scratch.resize(bytes);
+  CHECK(cub::DeviceScan::ExclusiveSum(scratch.data(), bytes, input, output, count, 0));
+#endif
+}
+
+static __global__ void dp_scale_frame_virial(double* values, int count, double factor)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) values[i] *= factor;
+}
+
+static __global__ void dp_finish_edge_count(const int N, const int* counts,
+  const int* offsets, int* total)
+{
+  if (threadIdx.x == 0 && blockIdx.x == 0) *total = offsets[N - 1] + counts[N - 1];
+}
+
+int DP::choose_canonical_edge_storage(int nedge)
+{
+  if (nedge > std::numeric_limits<int>::max() / 3) {
+    PRINT_INPUT_ERROR("DP canonical edge count exceeds 32-bit indexing limits.");
+  }
+  if (canonical_edge_bucket_ >= 2 && canonical_edge_bucket_ >= nedge &&
+      nedge >= canonical_edge_bucket_ / 2) {
+    return canonical_edge_bucket_;
+  }
+  const size_t quantum = deep_pot.canonical_graph_requires_source_csr() ? 256 : 1024;
+  const size_t count = static_cast<size_t>(nedge < 2 ? 2 : nedge);
+  const size_t extra = deep_pot.canonical_graph_requires_source_csr() ? count / 16 : count / 4;
+  const size_t desired = ((count + extra + quantum - 1) / quantum) * quantum;
+  const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max() / 3);
+  canonical_edge_bucket_ = static_cast<int>(desired <= limit ? desired : count);
+  return canonical_edge_bucket_;
+}
+
+void DP::begin_canonical_graph()
+{
+  if (!canonical_stream_) {
+#ifdef USE_HIP
+    CHECK(hipStreamCreateWithFlags(&canonical_stream_, hipStreamNonBlocking));
+#else
+    CHECK(cudaStreamCreateWithFlags(&canonical_stream_, cudaStreamNonBlocking));
+#endif
+    CHECK(gpuEventCreate(&canonical_inputs_ready_));
+    CHECK(gpuEventCreate(&canonical_outputs_ready_));
+  }
+  CHECK(gpuEventRecord(canonical_inputs_ready_, 0));
+#ifdef USE_HIP
+  CHECK(hipStreamWaitEvent(canonical_stream_, canonical_inputs_ready_, 0));
+#else
+  CHECK(cudaStreamWaitEvent(canonical_stream_, canonical_inputs_ready_, 0));
+#endif
+}
+
+void DP::end_canonical_graph()
+{
+  CHECK(gpuEventRecord(canonical_outputs_ready_, canonical_stream_));
+#ifdef USE_HIP
+  CHECK(hipStreamWaitEvent(0, canonical_outputs_ready_, 0));
+#else
+  CHECK(cudaStreamWaitEvent(0, canonical_outputs_ready_, 0));
+#endif
+}
+
+void DP::submit_canonical_graph(
+  double* energy, double* force, double* atomic_virial,
+  const std::int64_t* type, const std::uint32_t* source, const float* edge_vec,
+  const std::int64_t* dest_rows, const std::int64_t* source_rows,
+  const std::int64_t* source_order, int nloc, int nall, std::int64_t storage)
+{
+  if (frame_virial_requested_ && frame_virial_.size() < 9) frame_virial_.resize(9);
+  begin_canonical_graph();
+  deep_pot.compute_canonical_graph_gpu(
+    energy, force, frame_virial_requested_ ? frame_virial_.data() : nullptr,
+    frame_virial_requested_ ? nullptr : atomic_virial, type, source, DP_CANONICAL_INDEX32,
+    edge_vec, dest_rows, source_rows, source_order, nullptr,
+    nullptr, nullptr, nullptr, nloc, nall, storage,
+    reinterpret_cast<void*>(canonical_stream_));
+  end_canonical_graph();
+  if (frame_virial_requested_) {
+    if (virial_unit_cvt_factor != 1.0) {
+      dp_scale_frame_virial<<<1, 32>>>(frame_virial_.data(), 9, virial_unit_cvt_factor);
+      GPU_CHECK_KERNEL
+    }
+    frame_virial_frames_ = 1;
+  }
+}
+
+void DP::submit_canonical_graph_batch(
+  double* energy, double* force, double* atomic_virial,
+  const std::int64_t* type, const std::uint32_t* source, const float* edge_vec,
+  const std::int64_t* dest_rows, const std::int64_t* source_rows,
+  const std::int64_t* source_order, const std::int64_t* counts,
+  int frames, int nodes, std::int64_t storage)
+{
+  if (frame_virial_requested_ && frame_virial_.size() < static_cast<size_t>(frames) * 9)
+    frame_virial_.resize(static_cast<size_t>(frames) * 9);
+  begin_canonical_graph();
+  deep_pot.compute_canonical_graph_gpu_batch_v2(
+    energy, force, frame_virial_requested_ ? frame_virial_.data() : nullptr,
+    frame_virial_requested_ ? nullptr : atomic_virial, type, source, DP_CANONICAL_INDEX32,
+    edge_vec, dest_rows, source_rows, source_order, counts, counts,
+    frames, nodes, storage, reinterpret_cast<void*>(canonical_stream_));
+  end_canonical_graph();
+  if (frame_virial_requested_) {
+    if (virial_unit_cvt_factor != 1.0) {
+      dp_scale_frame_virial<<<(frames * 9 - 1) / 128 + 1, 128>>>(
+        frame_virial_.data(), frames * 9, virial_unit_cvt_factor);
+      GPU_CHECK_KERNEL
+    }
+    frame_virial_frames_ = frames;
+  }
 }
 
 void DP::compute_gpu_edges(
@@ -1079,7 +1286,8 @@ void DP::compute_gpu_edges(
   if (dp_force_rowmajor.size() < atom_storage * 3) {
     dp_force_rowmajor.resize(atom_storage * 3);
   }
-  if (dp_atom_virial_gpu.size() < atom_storage * 9) {
+  if ((!frame_virial_requested_ || !deep_pot.uses_canonical_graph_inference()) &&
+      dp_atom_virial_gpu.size() < atom_storage * 9) {
     dp_atom_virial_gpu.resize(atom_storage * 9);
   }
   if (dp_position_gpu_trans.size() < atom_storage * 3) {
@@ -1097,8 +1305,12 @@ void DP::compute_gpu_edges(
   // edges. The rebuild is amortized over many steps instead of running every
   // step.
   dp_neighbor.find_neighbor_global(rc, box, type, position_per_atom);
-  dp_neighbor.find_local_neighbor_from_global(
-    rc, box, position_per_atom, dp_NN_local, dp_NL_local);
+  dp_filter_neighbors<<<grid_size, BLOCK_SIZE_FORCE>>>(
+    N, box, rc * rc, position_per_atom.data(), dp_neighbor.NN.data(),
+    dp_neighbor.NL.data(), type.data(),
+    deep_pot.uses_canonical_graph_inference() && dp_pair_stride_ ? dp_pair_keep_.data() : nullptr,
+    dp_pair_stride_, dp_NN_local.data(), dp_NL_local.data());
+  GPU_CHECK_KERNEL
 
   // find_neighbor_global uses cells of width (rc + skin) / 2 and a five-cell
   // stencil.  Wrapped cells can alias only when a periodic direction has
@@ -1118,14 +1330,26 @@ void DP::compute_gpu_edges(
 
   // Exclusive scan of the per-atom neighbor counts gives each atom's edge
   // offset; the total edge count is the reduction of the counts.
-  thrust::exclusive_scan(
-    thrust::device, dp_NN_local.data(), dp_NN_local.data() + N,
-    dp_edge_offset.data());
-  const int nedge = thrust::reduce(
-    thrust::device, dp_NN_local.data(), dp_NN_local.data() + N, 0,
-    thrust::plus<int>());
+  if (dp_NL_local.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    PRINT_INPUT_ERROR("DP neighbor capacity exceeds 32-bit indexing limits.");
+  }
+  int nedge = 0;
+  if (deep_pot.uses_canonical_graph_inference()) {
+    if (canonical_edge_total_.size() != 1) canonical_edge_total_.resize(1);
+    dp_exclusive_sum(dp_NN_local.data(), dp_edge_offset.data(), N, canonical_scan_scratch_);
+    dp_finish_edge_count<<<1, 1>>>(N, dp_NN_local.data(), dp_edge_offset.data(),
+      canonical_edge_total_.data());
+    GPU_CHECK_KERNEL
+    canonical_edge_total_.copy_to_host(&nedge);
+  } else {
+    thrust::exclusive_scan(thrust::device, dp_NN_local.data(), dp_NN_local.data() + N,
+      dp_edge_offset.data());
+    nedge = thrust::reduce(thrust::device, dp_NN_local.data(), dp_NN_local.data() + N,
+      0, thrust::plus<int>());
+  }
 
   if (deep_pot.uses_canonical_graph_inference()) {
+    const bool need_source_csr = !frame_virial_requested_ || deep_pot.canonical_graph_requires_source_csr();
     // Reuse existing DP scratch buffers for the additional canonical ABI
     // arrays. Their element widths match the required int64/uint32 storage,
     // so no class-layout or neighbor implementation change is needed.
@@ -1135,71 +1359,68 @@ void DP::compute_gpu_edges(
     if (e_f_v_gpu.size() < atom_storage + 1) {
       e_f_v_gpu.resize(atom_storage + 1);
     }
-    const int edge_storage = nedge < 2 ? 2 : nedge;
-    // CUDA allocations are well aligned, but the second int array starts at
-    // an edge-count-dependent offset.  Keep source_order 16-byte aligned for
-    // the AOTInductor canonical-graph input ABI (4 ints = 16 bytes).
-    constexpr size_t aot_alignment_ints = 16 / sizeof(int);
-    static_assert(16 % sizeof(int) == 0, "AOT alignment must be an integer number of ints");
-    const size_t source_order_offset =
-      ((static_cast<size_t>(edge_storage) + aot_alignment_ints - 1) /
-       aot_alignment_ints) * aot_alignment_ints;
-    const size_t canonical_index_storage =
-      source_order_offset + static_cast<size_t>(edge_storage);
-    if (dp_edge_index.size() < canonical_index_storage) {
-      dp_edge_index.resize(canonical_index_storage);
+    const int edge_storage = choose_canonical_edge_storage(nedge);
+    if (dp_edge_index.size() < static_cast<size_t>(edge_storage)) {
+      dp_edge_index.resize(edge_storage);
     }
-    if (dp_edge_vec.size() < static_cast<size_t>(3 * edge_storage)) {
-      dp_edge_vec.resize(3 * edge_storage);
+    if (need_source_csr && canonical_source_order_.size() < static_cast<size_t>(edge_storage))
+      canonical_source_order_.resize(edge_storage);
+    if (dp_edge_vec.size() < static_cast<size_t>(edge_storage) * 3) {
+      dp_edge_vec.resize(static_cast<size_t>(edge_storage) * 3);
     }
-    auto* model_type =
-      reinterpret_cast<std::int64_t*>(dp_position_gpu_trans.data());
+    if (canonical_model_type_.size() < atom_storage) canonical_model_type_.resize(atom_storage);
+    auto* model_type = canonical_model_type_.data();
     auto* destination_row_ptr =
       reinterpret_cast<std::int64_t*>(dp_position_gpu.data());
     auto* source_row_ptr = reinterpret_cast<std::int64_t*>(e_f_v_gpu.data());
     int* source = dp_edge_index.data();
-    int* source_order = dp_edge_index.data() + source_order_offset;
+    std::int64_t* source_order = need_source_csr ? canonical_source_order_.data() : nullptr;
     float* edge_vec = reinterpret_cast<float*>(dp_edge_vec.data());
 
     dp_prepare_canonical_nodes<<<grid_size, BLOCK_SIZE_FORCE>>>(
       N, nedge, 0, 0, type.data(), dp_edge_offset.data(), model_type,
       destination_row_ptr);
     GPU_CHECK_KERNEL
-    CHECK(gpuMemset(ghost_count.data(), 0, sizeof(int) * N));
+    if (need_source_csr) CHECK(gpuMemset(ghost_count.data(), 0, sizeof(int) * N));
     if (nedge > 0) {
-      dp_fill_canonical_edges<<<grid_size, BLOCK_SIZE_FORCE>>>(
+      if (need_source_csr) dp_fill_canonical_edges<true><<<grid_size, BLOCK_SIZE_FORCE>>>(
+        N, dp_NN_local.data(), dp_NL_local.data(), dp_edge_offset.data(),
+        position_per_atom.data(), position_per_atom.data() + N,
+        position_per_atom.data() + N * 2, box, 0, 0, source, edge_vec,
+        ghost_count.data());
+      else dp_fill_canonical_edges<false><<<grid_size, BLOCK_SIZE_FORCE>>>(
         N, dp_NN_local.data(), dp_NL_local.data(), dp_edge_offset.data(),
         position_per_atom.data(), position_per_atom.data() + N,
         position_per_atom.data() + N * 2, box, 0, 0, source, edge_vec,
         ghost_count.data());
       GPU_CHECK_KERNEL
     }
-    thrust::exclusive_scan(
-      thrust::device, ghost_count.data(), ghost_count.data() + N,
-      dp_edge_offset.data());
-    dp_prepare_canonical_source_rows<<<grid_size, BLOCK_SIZE_FORCE>>>(
-      N, nedge, 0, 0, dp_edge_offset.data(), source_row_ptr, ghost_sum.data());
-    GPU_CHECK_KERNEL
-    if (nedge > 0) {
-      const int edge_grid = (nedge - 1) / BLOCK_SIZE_FORCE + 1;
-      dp_build_canonical_source_order<<<edge_grid, BLOCK_SIZE_FORCE>>>(
-        nedge, 0, source, ghost_sum.data(), source_order);
+    if (need_source_csr) {
+      dp_exclusive_sum(ghost_count.data(), dp_edge_offset.data(), N, canonical_scan_scratch_);
+      dp_prepare_canonical_source_rows<<<grid_size, BLOCK_SIZE_FORCE>>>(
+        N, nedge, 0, 0, dp_edge_offset.data(), source_row_ptr, ghost_sum.data());
       GPU_CHECK_KERNEL
+      if (nedge > 0) {
+        const int edge_grid = (nedge - 1) / BLOCK_SIZE_FORCE + 1;
+        dp_build_canonical_source_order<<<edge_grid, BLOCK_SIZE_FORCE>>>(
+          nedge, 0, source, ghost_sum.data(), source_order);
+        GPU_CHECK_KERNEL
+      }
     }
     if (edge_storage > nedge) {
       const int guard_grid =
         (edge_storage - nedge - 1) / BLOCK_SIZE_FORCE + 1;
       dp_fill_canonical_guards<<<guard_grid, BLOCK_SIZE_FORCE>>>(
-        nedge, edge_storage, source, edge_vec, source_order);
+        nedge, edge_storage, source, edge_vec, need_source_csr ? source_order : nullptr);
       GPU_CHECK_KERNEL
     }
 
-    deep_pot.compute_canonical_graph_gpu(
+    submit_canonical_graph(
       dp_atom_energy_gpu.data(), dp_force_rowmajor.data(),
-      dp_atom_virial_gpu.data(), model_type,
+      frame_virial_requested_ ? nullptr : dp_atom_virial_gpu.data(), model_type,
       reinterpret_cast<std::uint32_t*>(source), edge_vec,
-      destination_row_ptr, source_row_ptr,
-      reinterpret_cast<std::uint32_t*>(source_order), N, N,
+      destination_row_ptr, need_source_csr ? source_row_ptr : nullptr,
+      need_source_csr ? source_order : nullptr, N, N,
       static_cast<std::int64_t>(edge_storage));
   } else {
     // Transpose positions from GPUMD SoA (x1..xN, y1..yN, z1..zN) to the
@@ -1207,33 +1428,182 @@ void DP::compute_gpu_edges(
     dp_position_transpose<<<grid_size, BLOCK_SIZE_FORCE>>>(
       position_per_atom.data(), dp_position_gpu_trans.data(), N);
     GPU_CHECK_KERNEL
-    if (nedge > 0) {
-      if (dp_edge_index.size() < static_cast<size_t>(2 * nedge)) {
-        dp_edge_index.resize(2 * nedge);
-      }
-      if (dp_edge_vec.size() < static_cast<size_t>(3 * nedge)) {
-        dp_edge_vec.resize(3 * nedge);
-      }
-      dp_fill_edges<<<grid_size, BLOCK_SIZE_FORCE>>>(
-        N, N, dp_NN_local.data(), dp_NL_local.data(), dp_edge_offset.data(),
-        position_per_atom.data(), position_per_atom.data() + N,
-        position_per_atom.data() + N * 2, box, nedge, dp_edge_index.data(),
-        dp_edge_vec.data());
-      GPU_CHECK_KERNEL
+    if (nedge < 0 || nedge > std::numeric_limits<int>::max() / 3) {
+      PRINT_INPUT_ERROR("DP edge count exceeds 32-bit indexing limits.");
     }
-    deep_pot.compute_edges_gpu(
-      dp_atom_energy_gpu.data(), dp_force_rowmajor.data(),
-      dp_atom_virial_gpu.data(), dp_position_gpu_trans.data(), type.data(),
-      dp_edge_index.data(), dp_edge_vec.data(), N, nedge);
+    const size_t edge_slots = static_cast<size_t>(nedge > 0 ? nedge : 1);
+    if (dp_edge_index.size() < 2 * edge_slots) {
+      dp_edge_index.resize(2 * edge_slots);
+    }
+    if (deep_pot.uses_fp32_edge_vectors()) {
+      if (dp_edge_vec_float.size() < 3 * edge_slots) dp_edge_vec_float.resize(3 * edge_slots);
+      if (nedge > 0) {
+        dp_fill_edges<<<grid_size, BLOCK_SIZE_FORCE>>>(
+          N, N, dp_NN_local.data(), dp_NL_local.data(), dp_edge_offset.data(),
+          position_per_atom.data(), position_per_atom.data() + N,
+          position_per_atom.data() + N * 2, box, nedge, dp_edge_index.data(), dp_edge_vec_float.data());
+        GPU_CHECK_KERNEL
+      }
+      deep_pot.compute_edges_gpu(
+        dp_atom_energy_gpu.data(), dp_force_rowmajor.data(), dp_atom_virial_gpu.data(),
+        dp_position_gpu_trans.data(), type.data(), dp_edge_index.data(), dp_edge_vec_float.data(),
+        N, nedge, {}, {}, N, nullptr);
+    } else {
+      if (dp_edge_vec.size() < 3 * edge_slots) dp_edge_vec.resize(3 * edge_slots);
+      if (nedge > 0) {
+        dp_fill_edges<<<grid_size, BLOCK_SIZE_FORCE>>>(
+          N, N, dp_NN_local.data(), dp_NL_local.data(), dp_edge_offset.data(),
+          position_per_atom.data(), position_per_atom.data() + N,
+          position_per_atom.data() + N * 2, box, nedge, dp_edge_index.data(), dp_edge_vec.data());
+        GPU_CHECK_KERNEL
+      }
+      deep_pot.compute_edges_gpu(
+        dp_atom_energy_gpu.data(), dp_force_rowmajor.data(), dp_atom_virial_gpu.data(),
+        dp_position_gpu_trans.data(), type.data(), dp_edge_index.data(), dp_edge_vec.data(), N, nedge);
+    }
   }
 
   // Scatter the device outputs into GPUMD's per-atom arrays.
   dp_scatter_outputs<<<grid_size, BLOCK_SIZE_FORCE>>>(
     N, dp_atom_energy_gpu.data(), dp_force_rowmajor.data(),
-    dp_atom_virial_gpu.data(), ener_unit_cvt_factor, force_unit_cvt_factor,
+    frame_virial_requested_ && deep_pot.uses_canonical_graph_inference() ? nullptr : dp_atom_virial_gpu.data(),
+    ener_unit_cvt_factor, force_unit_cvt_factor,
     virial_unit_cvt_factor, potential_per_atom.data(), force_per_atom.data(),
     virial_per_atom.data());
   GPU_CHECK_KERNEL
+}
+
+bool DP::compute_image_graph(
+  Box& box, const GPU_Vector<int>& type,
+  const std::vector<GPU_Vector<double>*>& positions,
+  const std::vector<GPU_Vector<double>*>& potentials,
+  const std::vector<GPU_Vector<double>*>& forces,
+  const std::vector<GPU_Vector<double>*>& virials)
+{
+  const int n = static_cast<int>(type.size());
+  const int frames = static_cast<int>(positions.size());
+  if (n <= 0 || frames <= 0 || frames > 65535 ||
+      static_cast<size_t>(n) * frames > INT_MAX / 9) return false;
+  const int nodes = n * frames;
+  if (!image_graph_data_) image_graph_data_ = std::make_unique<Image_Graph_Data>();
+  Image_Graph_Data& d = *image_graph_data_;
+  using Clock = std::chrono::high_resolution_clock;
+  const bool profile = pimd_batch_profile_enabled_ && frames > 1;
+  Clock::time_point stage_begin{};
+  if (profile) { CHECK(gpuDeviceSynchronize()); stage_begin = Clock::now(); }
+  const auto finish_stage = [&](double& seconds) {
+    if (profile) {
+      CHECK(gpuDeviceSynchronize());
+      seconds += std::chrono::duration<double>(Clock::now() - stage_begin).count();
+      stage_begin = Clock::now();
+    }
+  };
+  const auto grow = [](auto& v, size_t size) { if (v.size() < size) v.resize(size); };
+  grow(d.cells, (sizeof(DPImageCells) + sizeof(int) - 1) / sizeof(int));
+  grow(d.head, nodes); grow(d.next, nodes); grow(d.invalid, 1);
+  grow(d.counts, nodes); grow(d.destination_rows, static_cast<size_t>(nodes) + 1);
+  grow(d.total, 1); grow(d.source_count, nodes); grow(d.source_offsets, nodes);
+  grow(d.source_cursor, nodes); grow(d.model_type, nodes);
+  grow(d.source_rows, static_cast<size_t>(nodes) + 1);
+  grow(d.n_node, frames);
+  grow(d.position_ptrs, frames); grow(d.output_ptrs, 3 * static_cast<size_t>(frames));
+  std::vector<double*> pos(frames), out(3 * static_cast<size_t>(frames));
+  for (int b = 0; b < frames; ++b) {
+    pos[b] = positions[b]->data();
+    out[b] = potentials[b]->data(); out[frames + b] = forces[b]->data();
+    out[2 * frames + b] = virials[b]->data();
+  }
+  if (pos != d.position_ptrs_host) {
+    d.position_ptrs.copy_from_host(pos.data(), frames);
+    d.position_ptrs_host = std::move(pos);
+  }
+  if (out != d.output_ptrs_host) {
+    d.output_ptrs.copy_from_host(out.data(), 3 * frames);
+    d.output_ptrs_host = std::move(out);
+  }
+  CHECK(gpuMemset(d.head.data(), 0xff, sizeof(int) * static_cast<size_t>(nodes)));
+  CHECK(gpuMemset(d.invalid.data(), 0, sizeof(int)));
+  auto* cells = reinterpret_cast<DPImageCells*>(d.cells.data());
+  auto* counts = reinterpret_cast<std::int64_t*>(d.counts.data());
+  auto* rows = reinterpret_cast<std::int64_t*>(d.destination_rows.data());
+  const int atom_grid = (n - 1) / BLOCK_SIZE_FORCE + 1;
+  const dim3 grid(atom_grid, frames);
+  dp_image_prepare_cells<<<1, 1>>>(n, box, rc, cells, d.invalid.data());
+  dp_image_build_cells<<<grid, BLOCK_SIZE_FORCE>>>(
+    n, box, cells, d.position_ptrs.data(), d.head.data(), d.next.data(), d.invalid.data());
+  dp_image_edges<false><<<grid, BLOCK_SIZE_FORCE>>>(
+    n, box, cells, rc, d.position_ptrs.data(), type.data(),
+    dp_pair_stride_ ? dp_pair_keep_.data() : nullptr, dp_pair_stride_,
+    d.head.data(), d.next.data(), d.invalid.data(), counts, nullptr, nullptr, nullptr, nullptr);
+  GPU_CHECK_KERNEL
+  dp_exclusive_sum(counts, rows, nodes, canonical_scan_scratch_);
+  dp_image_finish_count<<<1, 1>>>(nodes, counts, rows, d.invalid.data(),
+    reinterpret_cast<std::int64_t*>(d.total.data()));
+  GPU_CHECK_KERNEL
+  std::int64_t edges = 0;
+  CHECK(gpuMemcpy(&edges, d.total.data(), sizeof(edges), gpuMemcpyDeviceToHost));
+  if (edges < 0) PRINT_INPUT_ERROR("Invalid box, coordinates, or image geometry in DeePMD graph.");
+  if (edges > INT_MAX / 3 - 2) PRINT_INPUT_ERROR("DeePMD image graph exceeds the supported edge count.");
+  const int storage = choose_canonical_edge_storage(static_cast<int>(edges));
+  grow(d.source_storage, storage); grow(d.edge_vec, static_cast<size_t>(storage) * 3);
+  grow(d.atom_energy, nodes); grow(d.force_rowmajor, static_cast<size_t>(nodes) * 3);
+  if (!frame_virial_requested_) grow(d.atom_virial, static_cast<size_t>(nodes) * 9);
+  int* source = d.source_storage.data();
+  const bool need_source_csr = !frame_virial_requested_ || deep_pot.canonical_graph_requires_source_csr();
+  if (need_source_csr && canonical_source_order_.size() < static_cast<size_t>(storage))
+    canonical_source_order_.resize(storage);
+  if (need_source_csr) CHECK(gpuMemset(d.source_count.data(), 0, sizeof(int) * static_cast<size_t>(nodes)));
+  dp_image_edges<true><<<grid, BLOCK_SIZE_FORCE>>>(
+    n, box, cells, rc, d.position_ptrs.data(), type.data(),
+    dp_pair_stride_ ? dp_pair_keep_.data() : nullptr, dp_pair_stride_,
+    d.head.data(), d.next.data(), d.invalid.data(), counts, rows,
+    source, d.edge_vec.data(), need_source_csr ? d.source_count.data() : nullptr);
+  GPU_CHECK_KERNEL
+  if (need_source_csr)
+    dp_exclusive_sum(d.source_count.data(), d.source_offsets.data(), nodes, canonical_scan_scratch_);
+  dp_image_prepare_rows<<<(nodes - 1) / BLOCK_SIZE_FORCE + 1, BLOCK_SIZE_FORCE>>>(
+    n, frames, edges, type.data(), d.source_offsets.data(), d.source_cursor.data(),
+    reinterpret_cast<std::int64_t*>(d.model_type.data()),
+    need_source_csr ? reinterpret_cast<std::int64_t*>(d.source_rows.data()) : nullptr, rows,
+    reinterpret_cast<std::int64_t*>(d.n_node.data()));
+  GPU_CHECK_KERNEL
+  if (edges && need_source_csr) {
+    dp_build_canonical_source_order<<<(static_cast<int>(edges) - 1) / BLOCK_SIZE_FORCE + 1, BLOCK_SIZE_FORCE>>>(
+      static_cast<int>(edges), 0, source, d.source_cursor.data(), canonical_source_order_.data());
+    GPU_CHECK_KERNEL
+  }
+  if (storage > edges) {
+    dp_fill_canonical_guards<<<(storage - static_cast<int>(edges) - 1) / BLOCK_SIZE_FORCE + 1, BLOCK_SIZE_FORCE>>>(
+      static_cast<int>(edges), storage, source, d.edge_vec.data(),
+      need_source_csr ? canonical_source_order_.data() : nullptr);
+    GPU_CHECK_KERNEL
+  }
+  if (profile) {
+    ++d.calls; d.edges_sum += edges;
+    if (edges > d.edges_max) d.edges_max = static_cast<int>(edges);
+  }
+  finish_stage(d.graph_seconds);
+  auto* mt = reinterpret_cast<std::int64_t*>(d.model_type.data());
+  auto* sr = need_source_csr ? reinterpret_cast<std::int64_t*>(d.source_rows.data()) : nullptr;
+  if (frames == 1) {
+    submit_canonical_graph(d.atom_energy.data(), d.force_rowmajor.data(),
+      frame_virial_requested_ ? nullptr : d.atom_virial.data(),
+      mt, reinterpret_cast<std::uint32_t*>(source), d.edge_vec.data(), rows, sr,
+      need_source_csr ? canonical_source_order_.data() : nullptr, n, n, storage);
+  } else {
+    submit_canonical_graph_batch(d.atom_energy.data(), d.force_rowmajor.data(),
+      frame_virial_requested_ ? nullptr : d.atom_virial.data(),
+      mt, reinterpret_cast<std::uint32_t*>(source), d.edge_vec.data(), rows, sr,
+      need_source_csr ? canonical_source_order_.data() : nullptr, reinterpret_cast<std::int64_t*>(d.n_node.data()),
+      frames, nodes, storage);
+  }
+  finish_stage(d.inference_seconds);
+  dp_scatter_outputs_batch<<<grid, BLOCK_SIZE_FORCE>>>(n, frames, d.atom_energy.data(),
+    d.force_rowmajor.data(), frame_virial_requested_ ? nullptr : d.atom_virial.data(), ener_unit_cvt_factor, force_unit_cvt_factor,
+    virial_unit_cvt_factor, d.output_ptrs.data());
+  GPU_CHECK_KERNEL
+  finish_stage(d.scatter_seconds);
+  return true;
 }
 
 bool DP::compute_pimd_batch(
@@ -1267,6 +1637,24 @@ bool DP::compute_pimd_batch(
     return false;
   }
 
+  const double neighbor_rc_for_images = rc + 1.0;
+  const double volume_for_images = box.get_volume();
+  const bool thick = (box.pbc_x == 0 || volume_for_images / box.get_area(0) > 2.0 * neighbor_rc_for_images) &&
+    (box.pbc_y == 0 || volume_for_images / box.get_area(1) > 2.0 * neighbor_rc_for_images) &&
+    (box.pbc_z == 0 || volume_for_images / box.get_area(2) > 2.0 * neighbor_rc_for_images);
+  if (!thick) {
+    if (pimd_batch_data_) {
+      for (auto& bead : pimd_batch_data_->beads) bead->invalidate_reference_positions();
+      pimd_batch_data_->neighbor_box_snapshot_valid = false;
+    }
+    return compute_image_graph(box, type, position_beads, potential_beads, force_beads, virial_beads);
+  }
+  const size_t int_limit = static_cast<size_t>(std::numeric_limits<int>::max());
+  if (static_cast<size_t>(number_of_atoms) > int_limit / 9 ||
+      static_cast<size_t>(number_of_atoms) > (int_limit - 1) / number_of_beads) {
+    PRINT_INPUT_ERROR("DP PIMD batch node count exceeds 32-bit indexing limits.");
+  }
+
   if (
     !pimd_batch_data_ || pimd_batch_data_->number_of_atoms != number_of_atoms ||
     pimd_batch_data_->number_of_beads != number_of_beads) {
@@ -1274,9 +1662,9 @@ bool DP::compute_pimd_batch(
     data->number_of_atoms = number_of_atoms;
     data->number_of_beads = number_of_beads;
     data->beads.resize(number_of_beads);
-    data->edge_counts.resize(number_of_beads);
-    data->edge_bases_device.resize(number_of_beads);
+    data->edge_bases_device.resize(number_of_beads + 1);
     data->edge_counts_device.resize(number_of_beads);
+    data->output_ptrs.resize(3 * number_of_beads);
     data->neighbor_ptrs.reserve(number_of_beads);
     data->position_ptrs_host.resize(number_of_beads);
     data->position_ptrs.resize(number_of_beads);
@@ -1296,7 +1684,7 @@ bool DP::compute_pimd_batch(
     std::vector<int*> nl_global_ptrs(number_of_beads);
     for (int bead = 0; bead < number_of_beads; ++bead) {
       data->beads[bead] = std::make_unique<Neighbor>();
-      data->beads[bead]->initialize(rc, number_of_atoms, MAX_NEIGH_NUM_DP);
+      data->beads[bead]->initialize(rc, number_of_atoms, MAX_NEIGH_NUM_DP, true);
       data->beads[bead]->set_always_rebuild(neighbor_always_rebuild_);
       nn_global_ptrs[bead] = data->beads[bead]->NN.data();
       nl_global_ptrs[bead] = data->beads[bead]->NL.data();
@@ -1305,6 +1693,10 @@ bool DP::compute_pimd_batch(
     const size_t local_neighbor_bead_size = data->beads[0]->NL.size();
     data->local_neighbor_capacity =
       static_cast<int>(local_neighbor_bead_size / number_of_atoms);
+    const size_t total_nodes = static_cast<size_t>(number_of_atoms) * number_of_beads;
+    if (static_cast<size_t>(data->local_neighbor_capacity) > int_limit / total_nodes) {
+      PRINT_INPUT_ERROR("DP PIMD batch edge capacity exceeds 32-bit indexing limits.");
+    }
     data->NN_local_all.resize(
       static_cast<size_t>(number_of_beads) * number_of_atoms);
     data->NL_local_all.resize(
@@ -1420,58 +1812,32 @@ bool DP::compute_pimd_batch(
   }
   finish_stage(stage_timing.neighbor_global);
 
-  Neighbor::find_local_neighbor_from_global_batch(
-    rc,
-    box,
-    number_of_atoms,
-    number_of_beads,
-    data.position_ptrs,
-    data.NN_global_ptrs,
-    data.NL_global_ptrs,
-    data.local_neighbor_capacity,
-    data.NN_local_all,
-    data.NL_local_all);
-  for (int bead = 0; bead < number_of_beads; ++bead) {
-    const size_t node_base = static_cast<size_t>(bead) * number_of_atoms;
-    const size_t neighbor_base =
-      static_cast<size_t>(bead) * number_of_atoms * data.local_neighbor_capacity;
-    int* NN_local = data.NN_local_all.data() + node_base;
-    int* NL_local = data.NL_local_all.data() + neighbor_base;
-    if (wrapped_cells_alias) {
-      dp_compact_duplicate_neighbors<<<atom_grid, BLOCK_SIZE_FORCE>>>(
-        number_of_atoms, number_of_atoms, NN_local, NL_local);
-      GPU_CHECK_KERNEL
-    }
+  dp_filter_neighbors_batch<<<dim3(atom_grid, number_of_beads), BLOCK_SIZE_FORCE>>>(
+    number_of_atoms, data.local_neighbor_capacity, box, rc * rc, data.position_ptrs.data(),
+    data.NN_global_ptrs.data(), data.NL_global_ptrs.data(), type.data(),
+    dp_pair_stride_ ? dp_pair_keep_.data() : nullptr, dp_pair_stride_,
+    data.NN_local_all.data(), data.NL_local_all.data());
+  GPU_CHECK_KERNEL
+  if (wrapped_cells_alias) {
+    dp_compact_duplicate_neighbors_batch<<<dim3(atom_grid, number_of_beads), BLOCK_SIZE_FORCE>>>(
+      number_of_atoms, data.local_neighbor_capacity, data.NN_local_all.data(),
+      data.NL_local_all.data());
+    GPU_CHECK_KERNEL
   }
   finish_stage(stage_timing.local_filter);
 
   const int total_nodes = number_of_atoms * number_of_beads;
-  const auto bead_keys_begin = thrust::make_transform_iterator(
-    thrust::make_counting_iterator(0), PIMD_Bead_Key{number_of_atoms});
-  const auto bead_keys_end = bead_keys_begin + total_nodes;
-  thrust::exclusive_scan_by_key(
-    thrust::device,
-    bead_keys_begin,
-    bead_keys_end,
-    data.NN_local_all.data(),
-    data.edge_offset_all.data());
+  dp_exclusive_sum(data.NN_local_all.data(), data.edge_offset_all.data(), total_nodes,
+    canonical_scan_scratch_);
   dp_store_edge_counts_batch<<<(number_of_beads - 1) / 128 + 1, 128>>>(
     number_of_atoms,
     number_of_beads,
     data.NN_local_all.data(),
     data.edge_offset_all.data(),
-    data.edge_counts_device.data());
+    data.edge_counts_device.data(), data.edge_bases_device.data());
   GPU_CHECK_KERNEL
-  dp_build_edge_bases_batch<<<1, 1>>>(
-    number_of_beads, data.edge_counts_device.data(),
-    data.edge_bases_device.data());
-  GPU_CHECK_KERNEL
-  data.edge_counts_device.copy_to_host(data.edge_counts.data());
-
   int total_edges = 0;
-  for (int bead = 0; bead < number_of_beads; ++bead) {
-    total_edges += data.edge_counts[bead];
-  }
+  data.edge_bases_device.copy_to_host(&total_edges, 1, number_of_beads);
   if (profile_timing) {
     stage_timing.total_edges_sum += total_edges;
     if (total_edges > stage_timing.total_edges_max) {
@@ -1480,22 +1846,13 @@ bool DP::compute_pimd_batch(
   }
   finish_stage(stage_timing.edge_count);
 
-  const int edge_storage = total_edges < 2 ? 2 : total_edges;
-  constexpr size_t aot_alignment_ints = 16 / sizeof(int);
-  static_assert(16 % sizeof(int) == 0, "AOT alignment must be an integer number of ints");
-  const size_t source_order_offset =
-    ((static_cast<size_t>(edge_storage) + aot_alignment_ints - 1) /
-     aot_alignment_ints) * aot_alignment_ints;
-  const size_t source_storage = source_order_offset +
-                                static_cast<size_t>(edge_storage);
+  const int edge_storage = choose_canonical_edge_storage(total_edges);
+  const size_t source_storage = static_cast<size_t>(edge_storage);
   if (data.model_type.size() < static_cast<size_t>(total_nodes)) {
     data.model_type.resize(total_nodes);
   }
   if (data.n_node.size() < static_cast<size_t>(number_of_beads)) {
     data.n_node.resize(number_of_beads);
-  }
-  if (data.n_local.size() < static_cast<size_t>(number_of_beads)) {
-    data.n_local.resize(number_of_beads);
   }
   if (data.destination_row_ptr.size() < static_cast<size_t>(total_nodes + 1)) {
     data.destination_row_ptr.resize(total_nodes + 1);
@@ -1512,8 +1869,10 @@ bool DP::compute_pimd_batch(
   if (data.source_storage.size() < source_storage) {
     data.source_storage.resize(source_storage);
   }
-  if (data.edge_vec.size() < static_cast<size_t>(3 * edge_storage)) {
-    data.edge_vec.resize(static_cast<size_t>(3 * edge_storage));
+  const bool need_source_csr = !frame_virial_requested_ || deep_pot.canonical_graph_requires_source_csr();
+  if (need_source_csr && canonical_source_order_.size() < source_storage) canonical_source_order_.resize(source_storage);
+  if (data.edge_vec.size() < static_cast<size_t>(edge_storage) * 3) {
+    data.edge_vec.resize(static_cast<size_t>(edge_storage) * 3);
   }
   if (data.atom_energy.size() < static_cast<size_t>(total_nodes)) {
     data.atom_energy.resize(total_nodes);
@@ -1521,23 +1880,22 @@ bool DP::compute_pimd_batch(
   if (data.force_rowmajor.size() < static_cast<size_t>(total_nodes) * 3) {
     data.force_rowmajor.resize(static_cast<size_t>(total_nodes) * 3);
   }
-  if (data.atom_virial.size() < static_cast<size_t>(total_nodes) * 9) {
+  if (!frame_virial_requested_ && data.atom_virial.size() < static_cast<size_t>(total_nodes) * 9) {
     data.atom_virial.resize(static_cast<size_t>(total_nodes) * 9);
   }
 
   dp_fill_canonical_batch_meta<<<(number_of_beads - 1) / BLOCK_SIZE_FORCE + 1,
                                  BLOCK_SIZE_FORCE>>>(
     number_of_beads, number_of_atoms,
-    reinterpret_cast<std::int64_t*>(data.n_node.data()),
-    reinterpret_cast<std::int64_t*>(data.n_local.data()));
+    reinterpret_cast<std::int64_t*>(data.n_node.data()));
   GPU_CHECK_KERNEL
-  if (!pimd_batch_use_neighbor_source_counts_) {
+  if (need_source_csr && !pimd_batch_use_neighbor_source_counts_) {
     CHECK(gpuMemset(
       data.source_count.data(), 0, sizeof(int) * static_cast<size_t>(total_nodes)));
   }
 
   int* source = data.source_storage.data();
-  int* source_order = source + source_order_offset;
+  std::int64_t* source_order = need_source_csr ? canonical_source_order_.data() : nullptr;
   float* edge_vec = data.edge_vec.data();
   auto* model_type = reinterpret_cast<std::int64_t*>(data.model_type.data());
   auto* destination_row_ptr =
@@ -1554,7 +1912,7 @@ bool DP::compute_pimd_batch(
   if (pimd_batch_edge_fill_4_threads_) {
     const dim3 edge_fill_grid(
       (number_of_atoms - 1) / (BLOCK_SIZE_FORCE / 4) + 1, number_of_beads);
-    if (pimd_batch_use_neighbor_source_counts_) {
+    if (!need_source_csr || pimd_batch_use_neighbor_source_counts_) {
       dp_fill_canonical_edges_batch<4, false><<<edge_fill_grid, BLOCK_SIZE_FORCE>>>(
           number_of_atoms, number_of_beads, data.local_neighbor_capacity,
           data.NN_local_all.data(), data.NL_local_all.data(),
@@ -1570,7 +1928,7 @@ bool DP::compute_pimd_batch(
           source, edge_vec, data.source_count.data());
     }
   } else {
-    if (pimd_batch_use_neighbor_source_counts_) {
+    if (!need_source_csr || pimd_batch_use_neighbor_source_counts_) {
       dp_fill_canonical_edges_batch<1, false><<<batch_grid, BLOCK_SIZE_FORCE>>>(
         number_of_atoms, number_of_beads, data.local_neighbor_capacity,
         data.NN_local_all.data(), data.NL_local_all.data(),
@@ -1588,7 +1946,7 @@ bool DP::compute_pimd_batch(
   }
   GPU_CHECK_KERNEL
   finish_graph_stage(stage_timing.canonical_graph_edge_fill);
-  if (pimd_batch_validate_source_counts_) {
+  if (need_source_csr && pimd_batch_validate_source_counts_) {
     CHECK(gpuMemset(data.source_count_mismatches.data(), 0, sizeof(int)));
     dp_check_canonical_source_counts<<<
       (total_nodes - 1) / BLOCK_SIZE_FORCE + 1, BLOCK_SIZE_FORCE>>>(
@@ -1611,22 +1969,19 @@ bool DP::compute_pimd_batch(
       stage_begin = Clock::now();
     }
   }
-  const int* source_count_scan_input = pimd_batch_use_neighbor_source_counts_
-    ? data.NN_local_all.data()
-    : data.source_count.data();
-  thrust::exclusive_scan_by_key(
-    thrust::device,
-    bead_keys_begin,
-    bead_keys_end,
-    source_count_scan_input,
-    data.source_count.data());
-  dp_prepare_canonical_source_rows_batch<<<batch_grid, BLOCK_SIZE_FORCE>>>(
-    number_of_atoms, number_of_beads, data.source_count.data(),
-    data.edge_bases_device.data(), data.edge_counts_device.data(),
-    source_row_ptr, data.source_cursor.data());
-  GPU_CHECK_KERNEL
+  if (need_source_csr) {
+    const int* source_count_scan_input = pimd_batch_use_neighbor_source_counts_
+      ? data.NN_local_all.data() : data.source_count.data();
+    dp_exclusive_sum(source_count_scan_input, data.source_count.data(), total_nodes,
+      canonical_scan_scratch_);
+    dp_prepare_canonical_source_rows_batch<<<batch_grid, BLOCK_SIZE_FORCE>>>(
+      number_of_atoms, number_of_beads, data.source_count.data(),
+      data.edge_bases_device.data(), data.edge_counts_device.data(),
+      source_row_ptr, data.source_cursor.data());
+    GPU_CHECK_KERNEL
+  }
   finish_graph_stage(stage_timing.canonical_graph_source_scan_rows);
-  if (total_edges > 0) {
+  if (need_source_csr && total_edges > 0) {
     const int edge_grid = (total_edges - 1) / BLOCK_SIZE_FORCE + 1;
     dp_build_canonical_source_order<<<edge_grid, BLOCK_SIZE_FORCE>>>(
       total_edges, 0, source, data.source_cursor.data(), source_order);
@@ -1635,7 +1990,7 @@ bool DP::compute_pimd_batch(
   if (edge_storage > total_edges) {
     const int guard_grid = (edge_storage - total_edges - 1) / BLOCK_SIZE_FORCE + 1;
     dp_fill_canonical_guards<<<guard_grid, BLOCK_SIZE_FORCE>>>(
-      total_edges, edge_storage, source, edge_vec, source_order);
+      total_edges, edge_storage, source, edge_vec, need_source_csr ? source_order : nullptr);
     GPU_CHECK_KERNEL
   }
   finish_graph_stage(stage_timing.canonical_graph_source_order_guard);
@@ -1644,14 +1999,14 @@ bool DP::compute_pimd_batch(
   if (profile_timing) {
     deepmd_api_begin = Clock::now();
   }
-  deep_pot.compute_canonical_graph_gpu_batch(
-    data.atom_energy.data(), data.force_rowmajor.data(), data.atom_virial.data(),
+  submit_canonical_graph_batch(
+    data.atom_energy.data(), data.force_rowmajor.data(),
+    frame_virial_requested_ ? nullptr : data.atom_virial.data(),
     model_type, reinterpret_cast<std::uint32_t*>(source), edge_vec,
-    destination_row_ptr, source_row_ptr,
-    reinterpret_cast<std::uint32_t*>(source_order),
+    destination_row_ptr, need_source_csr ? source_row_ptr : nullptr,
+    need_source_csr ? source_order : nullptr,
     reinterpret_cast<std::int64_t*>(data.n_node.data()),
-    reinterpret_cast<std::int64_t*>(data.n_local.data()), number_of_beads,
-    total_nodes, static_cast<std::int64_t>(edge_storage));
+    number_of_beads, total_nodes, static_cast<std::int64_t>(edge_storage));
   if (profile_timing) {
     const auto api_return = Clock::now();
     const double api_call_seconds =
@@ -1666,18 +2021,21 @@ bool DP::compute_pimd_batch(
     stage_begin = sync_complete;
   }
 
-  const int output_grid = atom_grid;
+  std::vector<double*> output_ptrs(3 * number_of_beads);
   for (int bead = 0; bead < number_of_beads; ++bead) {
-    const int node_base = bead * number_of_atoms;
-    dp_scatter_outputs<<<output_grid, BLOCK_SIZE_FORCE>>>(
-      number_of_atoms, data.atom_energy.data() + node_base,
-      data.force_rowmajor.data() + node_base * 3,
-      data.atom_virial.data() + node_base * 9, ener_unit_cvt_factor,
-      force_unit_cvt_factor, virial_unit_cvt_factor,
-      potential_beads[bead]->data(), force_beads[bead]->data(),
-      virial_beads[bead]->data());
-    GPU_CHECK_KERNEL
+    output_ptrs[bead] = potential_beads[bead]->data();
+    output_ptrs[number_of_beads + bead] = force_beads[bead]->data();
+    output_ptrs[2 * number_of_beads + bead] = virial_beads[bead]->data();
   }
+  if (output_ptrs != data.output_ptrs_host) {
+    data.output_ptrs.copy_from_host(output_ptrs.data());
+    data.output_ptrs_host = std::move(output_ptrs);
+  }
+  dp_scatter_outputs_batch<<<dim3(atom_grid, number_of_beads), BLOCK_SIZE_FORCE>>>(
+    number_of_atoms, number_of_beads, data.atom_energy.data(),
+    data.force_rowmajor.data(), frame_virial_requested_ ? nullptr : data.atom_virial.data(), ener_unit_cvt_factor,
+    force_unit_cvt_factor, virial_unit_cvt_factor, data.output_ptrs.data());
+  GPU_CHECK_KERNEL
   finish_stage(stage_timing.scatter);
   return true;
 }
@@ -1692,16 +2050,23 @@ void DP::compute(
 {
   const int number_of_atoms = type.size();
   if (number_of_atoms <= 0) return;
+  const bool long_range = deep_pot.has_long_range();
+  const int periodic_dimensions = (box.pbc_x != 0) + (box.pbc_y != 0) + (box.pbc_z != 0);
+  if (long_range && periodic_dimensions != 0 && periodic_dimensions != 3) {
+    PRINT_INPUT_ERROR("DeePMD long-range models do not support mixed periodic boundaries in GPUMD.");
+  }
+  const bool long_range_cluster = long_range && periodic_dimensions == 0;
+  frame_virial_frames_ = 0;
+  if (!frame_virial_requested_ && !deep_pot.supports_atomic_virial()) {
+    PRINT_INPUT_ERROR("The DeePMD model does not support atomic virial required by GPUMD.");
+  }
   dp_nl.inum = number_of_atoms;
   int grid_size = (number_of_atoms - 1) / BLOCK_SIZE_FORCE + 1;
 
   // Build the neighbor list and edge schema on the GPU and run the exported
-  // model on device tensors (no host neighbor-list build, no per-step
-  // host-device transfers).  This path resolves neighbors by the minimum-image
-  // convention, which is valid only when the cutoff is smaller than half the
-  // box thickness along every periodic direction.  Smaller cells
-  // (cutoff >= L/2) need the explicit ghost images built by the standalone
-  // path below, so fall back to it there.  Box thicknesses are computed
+  // model on device tensors. Thick cells use minimum-image neighbors; thinner
+  // canonical cells use the explicit-image graph. Other cases use the
+  // standalone path below. Box thicknesses are computed
   // directly because Box::thickness_* is only populated as a side effect of
   // get_num_bins, which has not run yet at this point.
   {
@@ -1717,7 +2082,29 @@ void DP::compute(
     const bool mic_valid = (box.pbc_x == 0 || thickness_x > 2.0 * neighbor_rc) &&
                            (box.pbc_y == 0 || thickness_y > 2.0 * neighbor_rc) &&
                            (box.pbc_z == 0 || thickness_z > 2.0 * neighbor_rc);
-    if (mic_valid && deep_pot.supports_device_edge_inference()) {
+    const bool canonical_no_conditions = deep_pot.dim_fparam() == 0 &&
+      deep_pot.dim_aparam() == 0 && deep_pot.dim_chg_spin() == 0;
+    if (!mic_valid && deep_pot.uses_canonical_graph_inference() &&
+        deep_pot.supports_device_edge_inference() && !long_range &&
+        deep_pot.has_canonical_graph_exclusion_metadata() && canonical_no_conditions) {
+      dp_neighbor.invalidate_reference_positions();
+      dp_box_valid_ = false;
+      std::vector<GPU_Vector<double>*> positions{const_cast<GPU_Vector<double>*>(&position_per_atom)};
+      std::vector<GPU_Vector<double>*> potentials{&potential_per_atom};
+      std::vector<GPU_Vector<double>*> forces{&force_per_atom};
+      std::vector<GPU_Vector<double>*> virials{&virial_per_atom};
+      if (compute_image_graph(box, type, positions, potentials, forces, virials)) return;
+    }
+    if (mic_valid && !long_range && deep_pot.supports_device_edge_inference() &&
+        ((!deep_pot.uses_canonical_graph_inference() && deep_pot.supports_atomic_virial()) ||
+         (deep_pot.has_canonical_graph_exclusion_metadata() && canonical_no_conditions))) {
+      bool changed = !dp_box_valid_;
+      for (int i = 0; i < 9; ++i) changed = changed || dp_box_h_[i] != box.cpu_h[i];
+      changed = changed || dp_pbc_[0] != box.pbc_x || dp_pbc_[1] != box.pbc_y || dp_pbc_[2] != box.pbc_z;
+      if (changed) dp_neighbor.invalidate_reference_positions();
+      for (int i = 0; i < 9; ++i) dp_box_h_[i] = box.cpu_h[i];
+      dp_pbc_[0] = box.pbc_x; dp_pbc_[1] = box.pbc_y; dp_pbc_[2] = box.pbc_z;
+      dp_box_valid_ = true;
       compute_gpu_edges(
         box, type, position_per_atom, potential_per_atom, force_per_atom,
         virial_per_atom);
@@ -1725,14 +2112,19 @@ void DP::compute(
     }
   }
 
+  dp_neighbor.invalidate_reference_positions();
+  dp_box_valid_ = false;
+  if (!deep_pot.supports_atomic_virial()) {
+    PRINT_INPUT_ERROR("This DeePMD model cannot provide atomic virial on the required standalone path.");
+  }
+
   // Always use DeePMD's internal neighbor list construction (bypass path).
   // This avoids ghost atom construction which causes force inconsistency
   // for message-passing networks on both bulk and slab systems.
   //
-  // For non-periodic directions, we inflate the box and center atoms so that
-  // DeePMD's internal PBC won't create spurious periodic images in those directions.
-  // DeePMD's C++ API only supports box=all-zero (cluster) or box=non-zero (full PBC).
-  // We choose the latter and ensure non-periodic directions have sufficient vacuum.
+  // A long-range cluster is passed without a cell. For short-range mixed or
+  // non-periodic boundaries, inflate the non-periodic directions with vacuum
+  // before using DeePMD's periodic neighbor-list construction.
   {
     // Transpose positions from GPUMD layout (x1..xN, y1..yN, z1..zN) to
     // row-major (x1,y1,z1, x2,y2,z2, ...)
@@ -1743,7 +2135,7 @@ void DP::compute(
       position_per_atom.data(), dp_position_gpu_trans.data(), number_of_atoms);
     GPU_CHECK_KERNEL
     dp_position_cpu.resize(number_of_atoms * 3);
-    dp_position_gpu_trans.copy_to_host(dp_position_cpu.data());
+    dp_position_gpu_trans.copy_to_host(dp_position_cpu.data(), static_cast<size_t>(number_of_atoms) * 3);
 
     // Copy types to CPU (type is const, so use gpuMemcpy directly)
     type_cpu.resize(number_of_atoms);
@@ -1764,7 +2156,7 @@ void DP::compute(
     double dp_h[9]; // local copy of box matrix for DeePMD
     for (int i = 0; i < 9; ++i) dp_h[i] = box.cpu_h[i];
 
-    if (box.pbc_x == 0 || box.pbc_y == 0 || box.pbc_z == 0) {
+    if (!long_range_cluster && (box.pbc_x == 0 || box.pbc_y == 0 || box.pbc_z == 0)) {
       if (box.is_orthogonal) {
         // Orthogonal box: use simple Cartesian shift approach.
         // pbc_x/y/z directly maps to Cartesian x/y/z axes for orthogonal boxes.
@@ -1897,10 +2289,13 @@ void DP::compute(
 
     // Construct dp_box in DeePMD row-major format from (possibly inflated) dp_h
     // DeePMD box layout: row0=a, row1=b, row2=c (each as x,y,z)
-    std::vector<double> dp_box(9, 0.0);
-    dp_box[0] = dp_h[0]; dp_box[1] = dp_h[3]; dp_box[2] = dp_h[6];
-    dp_box[3] = dp_h[1]; dp_box[4] = dp_h[4]; dp_box[5] = dp_h[7];
-    dp_box[6] = dp_h[2]; dp_box[7] = dp_h[5]; dp_box[8] = dp_h[8];
+    std::vector<double> dp_box;
+    if (!long_range_cluster) {
+      dp_box.resize(9);
+      dp_box[0] = dp_h[0]; dp_box[1] = dp_h[3]; dp_box[2] = dp_h[6];
+      dp_box[3] = dp_h[1]; dp_box[4] = dp_h[4]; dp_box[5] = dp_h[7];
+      dp_box[6] = dp_h[2]; dp_box[7] = dp_h[5]; dp_box[8] = dp_h[8];
+    }
 
     // Allocate output buffers
     dp_ene_all.resize(1, 0.0);

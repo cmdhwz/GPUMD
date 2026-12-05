@@ -475,7 +475,8 @@ void Ensemble::find_thermo(
     potential_per_atom,
     velocity_per_atom,
     virial_per_atom,
-    thermo);
+    thermo,
+    dp_frame_virial_);
 }
 
 // Scale the velocity of every particle in the systems by a factor

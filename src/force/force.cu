@@ -26,6 +26,7 @@ The driver class calculating force and related quantities.
 #include "eam_alloy.cuh"
 #include "fcp.cuh"
 #include "force.cuh"
+#include "../integrate/pimd_ring.cuh"
 #ifdef GPUMD_WPE_ENABLED
 #include "wpe_adapter.cuh"
 #endif
@@ -37,6 +38,7 @@ The driver class calculating force and related quantities.
 #include "nep_multigpu.cuh"
 #include "nep_charge.cuh"
 #include "potential.cuh"
+#include "model/read_xyz.cuh"
 #include "tersoff1988.cuh"
 #include "tersoff1989.cuh"
 #include "tersoff_mini.cuh"
@@ -62,6 +64,7 @@ static __global__ void initialize_properties(
 
 static __global__ void gpu_apply_pbc(
   int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image);
+static __global__ void gpu_apply_pbc_batch(int N, Box box, double* const* positions);
 
 static __global__ void gpu_compute_pimd_centroid_position(
   const int N,
@@ -216,7 +219,9 @@ std::unique_ptr<Potential> Force::create_potential(
       PRINT_INPUT_ERROR(
         "The potential command should contain two parameters, the setting file and the DP potential file.\n");
     }
-    potential.reset(new DP(tokens[2].c_str(), number_of_atoms));
+    std::string dp_settings = tokens[1];
+    const auto dp_types = get_atom_symbols(dp_settings);
+    potential.reset(new DP(tokens[2].c_str(), number_of_atoms, dp_types));
 #endif
 #ifdef USE_NNAP
   } else if (strcmp(potential_name, "nnap") == 0 || strcmp(potential_name, "nnap_zbl") == 0) {
@@ -985,16 +990,7 @@ bool Force::try_compute_pimd_nep_batch_(
     virial_beads.size() != position_beads.size()) {
     return false;
   }
-  for (int bead_id = 0; bead_id < number_of_beads; ++bead_id) {
-    gpu_apply_pbc<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
-      number_of_atoms,
-      box,
-      position_beads[bead_id].data(),
-      position_beads[bead_id].data() + number_of_atoms,
-      position_beads[bead_id].data() + number_of_atoms * 2,
-      nullptr);
-  }
-  GPU_CHECK_KERNEL
+  wrap_pimd_positions_(box, position_beads, number_of_atoms);
 
   std::vector<GPU_Vector<double>*> positions;
   std::vector<GPU_Vector<double>*> potentials_per_bead;
@@ -1083,16 +1079,7 @@ bool Force::try_compute_pimd_dp_batch_(
     return false;
   }
   CHECK(gpuSetDevice(0));
-  for (int bead = 0; bead < number_of_beads; ++bead) {
-    gpu_apply_pbc<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
-      number_of_atoms,
-      box,
-      position_beads[bead].data(),
-      position_beads[bead].data() + number_of_atoms,
-      position_beads[bead].data() + number_of_atoms * 2,
-      nullptr);
-  }
-  GPU_CHECK_KERNEL
+  wrap_pimd_positions_(box, position_beads, number_of_atoms);
 
   std::vector<GPU_Vector<double>*> positions;
   std::vector<GPU_Vector<double>*> potentials_per_bead;
@@ -1227,6 +1214,12 @@ void Force::compute_pimd_beads(
   std::vector<GPU_Vector<double>>& velocity_beads,
   GPU_Vector<double>& mass_per_atom)
 {
+#ifdef USE_DEEPMD
+  if (potentials.size() == 1 && potentials[0]) {
+    if (auto* dp = dynamic_cast<DP*>(potentials[0].get()))
+      dp->set_frame_virial_requested(dp_frame_virial_requested_);
+  }
+#endif
   ++pimd_force_call_count_;
   pimd_centroid_probe_ready_ = false;
   pimd_centroid_active_this_call_ =
@@ -1282,6 +1275,8 @@ void Force::compute_pimd_beads(
         qnep->consume_single_frame_neighbor_reference_invalidation();
       }
     }
+    const bool saved_dp_frame_request = dp_frame_virial_requested_;
+    dp_frame_virial_requested_ = false;
     for (int k = 0; k < position_beads.size(); ++k) {
       compute(
         box,
@@ -1294,6 +1289,7 @@ void Force::compute_pimd_beads(
         velocity_beads[k],
         mass_per_atom);
     }
+    dp_frame_virial_requested_ = saved_dp_frame_request;
     return;
   }
 
@@ -1680,54 +1676,64 @@ void Force::notify_velocity_update()
   }
 }
 
+static __device__ void apply_pbc_atom(
+  int n, int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image)
+{
+  double x = g_x[n];
+  double y = g_y[n];
+  double z = g_z[n];
+  double sx = box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z;
+  double sy = box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z;
+  double sz = box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z;
+  if (box.pbc_x == 1) {
+    const double shift = sx < 0.0 ? floor(sx) : (sx > 1.0 ? ceil(sx) - 1.0 : 0.0);
+    sx -= shift;
+    if (g_position_image != nullptr) g_position_image[n] += (int)shift;
+  }
+  if (box.pbc_y == 1) {
+    const double shift = sy < 0.0 ? floor(sy) : (sy > 1.0 ? ceil(sy) - 1.0 : 0.0);
+    sy -= shift;
+    if (g_position_image != nullptr) g_position_image[n + N] += (int)shift;
+  }
+  if (box.pbc_z == 1) {
+    const double shift = sz < 0.0 ? floor(sz) : (sz > 1.0 ? ceil(sz) - 1.0 : 0.0);
+    sz -= shift;
+    if (g_position_image != nullptr) g_position_image[n + N * 2] += (int)shift;
+  }
+  g_x[n] = box.cpu_h[0] * sx + box.cpu_h[1] * sy + box.cpu_h[2] * sz;
+  g_y[n] = box.cpu_h[3] * sx + box.cpu_h[4] * sy + box.cpu_h[5] * sz;
+  g_z[n] = box.cpu_h[6] * sx + box.cpu_h[7] * sy + box.cpu_h[8] * sz;
+}
+
 static __global__ void gpu_apply_pbc(
   int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image)
 {
   int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < N) {
-    double x = g_x[n];
-    double y = g_y[n];
-    double z = g_z[n];
-    double sx = box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z;
-    double sy = box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z;
-    double sz = box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z;
-    if (box.pbc_x == 1) {
-      if (sx < 0.0) {
-        sx += 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n]--;
-      } else if (sx > 1.0) {
-        sx -= 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n]++;
-      }
+  if (n < N) apply_pbc_atom(n, N, box, g_x, g_y, g_z, g_position_image);
+}
+
+static __global__ void gpu_apply_pbc_batch(int N, Box box, double* const* positions)
+{
+  int n = blockIdx.x * blockDim.x + threadIdx.x;
+  double* position = positions[blockIdx.y];
+  if (n < N) apply_pbc_atom(n, N, box, position, position + N, position + 2 * N, nullptr);
+}
+
+void Force::wrap_pimd_positions_(
+  Box& box, std::vector<GPU_Vector<double>>& positions, int N)
+{
+  std::vector<double*> pointers(positions.size());
+  for (size_t bead = 0; bead < positions.size(); ++bead) pointers[bead] = positions[bead].data();
+  if (pointers != pimd_wrap_position_ptrs_host_) {
+    if (pimd_wrap_position_ptrs_.size() != pointers.size()) {
+      pimd_wrap_position_ptrs_.resize(pointers.size());
     }
-    if (box.pbc_y == 1) {
-      if (sy < 0.0) {
-        sy += 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N]--;
-      } else if (sy > 1.0) {
-        sy -= 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N]++;
-      }
-    }
-    if (box.pbc_z == 1) {
-      if (sz < 0.0) {
-        sz += 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N * 2]--;
-      } else if (sz > 1.0) {
-        sz -= 1.0;
-        if (g_position_image != nullptr)
-          g_position_image[n + N * 2]++;
-      }
-    }
-    g_x[n] = box.cpu_h[0] * sx + box.cpu_h[1] * sy + box.cpu_h[2] * sz;
-    g_y[n] = box.cpu_h[3] * sx + box.cpu_h[4] * sy + box.cpu_h[5] * sz;
-    g_z[n] = box.cpu_h[6] * sx + box.cpu_h[7] * sy + box.cpu_h[8] * sz;
+    pimd_wrap_position_ptrs_.copy_from_host(pointers.data());
+    pimd_wrap_position_ptrs_host_ = std::move(pointers);
   }
+  gpu_apply_pbc_batch<<<dim3((N - 1) / 128 + 1, positions.size()), 128>>>(
+    N, box, pimd_wrap_position_ptrs_.data());
+  GPU_CHECK_KERNEL
 }
 
 static __global__ void gpu_compute_pimd_centroid_position(
@@ -1739,27 +1745,30 @@ static __global__ void gpu_compute_pimd_centroid_position(
 {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n < N) {
-    const double reference_x = g_position_beads[0][n];
-    const double reference_y = g_position_beads[0][n + N];
-    const double reference_z = g_position_beads[0][n + N * 2];
-    double centroid_x = reference_x;
-    double centroid_y = reference_y;
-    double centroid_z = reference_z;
-
+    double row_norm[3] = {0.0, 0.0, 0.0};
+    if (!box.is_orthogonal) pimd_inverse_row_norms(box, row_norm);
+    double previous[3], unwrapped[3], centroid[3];
+    for (int d = 0; d < 3; ++d) {
+      previous[d] = unwrapped[d] = centroid[d] = g_position_beads[0][n + d * N];
+    }
     for (int bead_id = 1; bead_id < number_of_beads; ++bead_id) {
-      double dx = g_position_beads[bead_id][n] - reference_x;
-      double dy = g_position_beads[bead_id][n + N] - reference_y;
-      double dz = g_position_beads[bead_id][n + N * 2] - reference_z;
-      apply_mic(box, dx, dy, dz);
-      centroid_x += reference_x + dx;
-      centroid_y += reference_y + dy;
-      centroid_z += reference_z + dz;
+      double current[3], dr[3];
+      for (int d = 0; d < 3; ++d) {
+        current[d] = g_position_beads[bead_id][n + d * N];
+        dr[d] = current[d] - previous[d];
+      }
+      pimd_minimum_image(box, row_norm, dr);
+      for (int d = 0; d < 3; ++d) {
+        unwrapped[d] += dr[d];
+        centroid[d] += unwrapped[d];
+        previous[d] = current[d];
+      }
     }
 
     const double inverse_number_of_beads = 1.0 / number_of_beads;
-    g_centroid_position[n] = centroid_x * inverse_number_of_beads;
-    g_centroid_position[n + N] = centroid_y * inverse_number_of_beads;
-    g_centroid_position[n + N * 2] = centroid_z * inverse_number_of_beads;
+    for (int d = 0; d < 3; ++d) {
+      g_centroid_position[n + d * N] = centroid[d] * inverse_number_of_beads;
+    }
   }
 }
 
@@ -1800,6 +1809,27 @@ void Force::set_temperature_range(
 void Force::advance_temperature() { temperature += delta_T; }
 
 int Force::get_number_of_potentials() const { return potentials.size(); }
+
+void Force::set_dp_frame_virial_requested(bool requested)
+{
+  dp_frame_virial_requested_ = requested;
+#ifdef USE_DEEPMD
+  if (potentials.size() == 1 && potentials[0]) {
+    if (auto* dp = dynamic_cast<DP*>(potentials[0].get())) dp->set_frame_virial_requested(false);
+  }
+#endif
+}
+
+const double* Force::dp_frame_virial(int expected_frames) const
+{
+#ifdef USE_DEEPMD
+  if (dp_frame_virial_requested_ && potentials.size() == 1 && potentials[0]) {
+    const auto* dp = dynamic_cast<const DP*>(potentials[0].get());
+    if (dp) return dp->frame_virial(expected_frames);
+  }
+#endif
+  return nullptr;
+}
 
 Potential& Force::get_potential(const int index) { return *potentials[index]; }
 
@@ -1995,6 +2025,12 @@ void Force::compute(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
+#ifdef USE_DEEPMD
+  if (potentials.size() == 1 && potentials[0]) {
+    if (auto* dp = dynamic_cast<DP*>(potentials[0].get()))
+      dp->set_frame_virial_requested(dp_frame_virial_requested_);
+  }
+#endif
   const int number_of_atoms = type.size();
   prepare_compute(
     number_of_atoms,
@@ -2028,6 +2064,12 @@ void Force::compute(
   GPU_Vector<double>& mass_per_atom,
   int* position_image)
 {
+#ifdef USE_DEEPMD
+  if (potentials.size() == 1 && potentials[0]) {
+    if (auto* dp = dynamic_cast<DP*>(potentials[0].get()))
+      dp->set_frame_virial_requested(dp_frame_virial_requested_);
+  }
+#endif
   const int number_of_atoms = type.size();
   prepare_compute(
     number_of_atoms,

@@ -84,6 +84,7 @@ class Ensemble
 public:
   Ensemble(void);
   virtual ~Ensemble(void);
+  void set_dp_frame_virial(const double* value) { dp_frame_virial_ = value; }
 
   virtual void compute1(
     const double time_step,
@@ -174,6 +175,7 @@ protected:
   GPU_Vector<double> group_com_velocity_z_;
   GPU_Vector<double> group_kinetic_energy_;
   Thermo thermo_;
+  const double* dp_frame_virial_ = nullptr;
 
   void initialize_group_kinetic_energy_workspace(const int number_of_groups);
   void initialize_group_com_velocity_workspace(const int number_of_groups);

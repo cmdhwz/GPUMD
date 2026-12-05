@@ -104,6 +104,9 @@ static __global__ void find_cell_contents(
   }
 }
 
+// DP keeps the skin boundary in double precision so the reused list cannot
+// discard a pair solely from float rounding at the search cutoff.
+template <typename Real>
 static __global__ void gpu_find_neighbor_ON1(
   const Box box,
   const int N,
@@ -124,7 +127,7 @@ static __global__ void gpu_find_neighbor_ON1(
   const int ny,
   const int nz,
   const double rc_inv,
-  const float cutoff_square)
+  const Real cutoff_square)
 {
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   int count = 0;
@@ -170,13 +173,13 @@ static __global__ void gpu_find_neighbor_ON1(
             const int n2 = cell_contents[num_atoms_previous_cells + m];
             if (n2 >= N1 && n2 < N2 && n1 != n2) {
 
-              float x12 = x[n2] - x1;
-              float y12 = y[n2] - y1;
-              float z12 = z[n2] - z1;
+              Real x12 = x[n2] - x1;
+              Real y12 = y[n2] - y1;
+              Real z12 = z[n2] - z1;
               apply_mic(box, x12, y12, z12);
-              const float d2 = x12 * x12 + y12 * y12 + z12 * z12;
+              const Real d2 = x12 * x12 + y12 * y12 + z12 * z12;
 
-              if (d2 < cutoff_square) {
+              if (sizeof(Real) == sizeof(double) ? d2 <= cutoff_square : d2 < cutoff_square) {
                 if (count < max_neighbors) {
                   NL[static_cast<size_t>(N) * count + n1] = n2;
                 }
@@ -338,6 +341,7 @@ static __global__ void find_cell_contents_batch(
   cell_contents_batch[active_bead * N + cell_count_sum_batch[active_bead * cell_stride + cell_id] + ind] = n;
 }
 
+template <typename Real>
 static __global__ void gpu_find_neighbor_ON1_batch(
   const Box box,
   const int N,
@@ -359,7 +363,7 @@ static __global__ void gpu_find_neighbor_ON1_batch(
   const int ny,
   const int nz,
   const double rc_inv,
-  const float cutoff_square)
+  const Real cutoff_square)
 {
   const int active_bead = blockIdx.y;
   const int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
@@ -412,12 +416,12 @@ static __global__ void gpu_find_neighbor_ON1_batch(
         for (int m = 0; m < num_atoms_neighbor_cell; ++m) {
           const int n2 = cell_contents[num_atoms_previous_cells + m];
           if (n2 >= N1 && n2 < N2 && n1 != n2) {
-            float x12 = static_cast<float>(x[n2] - x1);
-            float y12 = static_cast<float>(y[n2] - y1);
-            float z12 = static_cast<float>(z[n2] - z1);
+            Real x12 = x[n2] - x1;
+            Real y12 = y[n2] - y1;
+            Real z12 = z[n2] - z1;
             apply_mic(box, x12, y12, z12);
-            const float d2 = x12 * x12 + y12 * y12 + z12 * z12;
-            if (d2 < cutoff_square) {
+            const Real d2 = x12 * x12 + y12 * y12 + z12 * z12;
+            if (sizeof(Real) == sizeof(double) ? d2 <= cutoff_square : d2 < cutoff_square) {
               if (count < max_neighbors) {
                 NL[static_cast<size_t>(N) * count + n1] = n2;
               }
@@ -478,7 +482,8 @@ void find_neighbor(
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
-  GPU_Vector<int>& NL)
+  GPU_Vector<int>& NL,
+  bool dp_precision)
 {
   const int N = NN.size();
   const int block_size = 256;
@@ -504,27 +509,35 @@ void find_neighbor(
   int* max_neighbor_count = cell_contents.data() + N;
   CHECK(gpuMemset(max_neighbor_count, 0, sizeof(int)));
 
-  gpu_find_neighbor_ON1<<<grid_size, block_size>>>(
-    box,
-    N,
-    N1,
-    N2,
-    type.data(),
-    cell_count.data(),
-    cell_count_sum.data(),
-    cell_contents.data(),
-    NN.data(),
-    NL.data(),
-    max_neighbors,
-    max_neighbor_count,
-    x,
-    y,
-    z,
-    num_bins[0],
-    num_bins[1],
-    num_bins[2],
-    rc_inv_cell_list,
-    rc * rc);
+  const auto launch = [&](auto real) {
+    using Real = decltype(real);
+    gpu_find_neighbor_ON1<Real><<<grid_size, block_size>>>(
+      box,
+      N,
+      N1,
+      N2,
+      type.data(),
+      cell_count.data(),
+      cell_count_sum.data(),
+      cell_contents.data(),
+      NN.data(),
+      NL.data(),
+      max_neighbors,
+      max_neighbor_count,
+      x,
+      y,
+      z,
+      num_bins[0],
+      num_bins[1],
+      num_bins[2],
+      rc_inv_cell_list,
+      static_cast<Real>(rc * rc));
+  };
+  if (dp_precision) {
+    launch(double{});
+  } else {
+    launch(float{});
+  }
   GPU_CHECK_KERNEL
 
   int observed_max_neighbors = 0;
@@ -842,6 +855,10 @@ void find_neighbor_SW(
 
 namespace {
 
+__device__ const float* inverse_box_for_precision(const Box& box, float) { return box.float_h + 9; }
+__device__ const double* inverse_box_for_precision(const Box& box, double) { return box.cpu_h + 9; }
+
+template <typename Real>
 __global__ void gpu_check_atom_distance(
   const Box box,
   int N,
@@ -860,11 +877,12 @@ __global__ void gpu_check_atom_distance(
   __shared__ int s_sum[128];
   s_sum[tid] = 0;
   if (n < N) {
-    float dx = x_new[n] - x_old[n];
-    float dy = y_new[n] - y_old[n];
-    float dz = z_new[n] - z_old[n];
+    Real dx = x_new[n] - x_old[n];
+    Real dy = y_new[n] - y_old[n];
+    Real dz = z_new[n] - z_old[n];
     apply_mic(box, dx, dy, dz);
-    if ((dx * dx + dy * dy + dz * dz) > d2) {
+    const Real distance2 = dx * dx + dy * dy + dz * dz;
+    if (sizeof(Real) == sizeof(double) ? distance2 >= d2 : distance2 > d2) {
       s_sum[tid] = 1;
     }
   }
@@ -882,6 +900,7 @@ __global__ void gpu_check_atom_distance(
   }
 }
 
+template <typename Real>
 __global__ void gpu_check_atom_distance_batch(
   const Box box,
   const int N,
@@ -907,18 +926,16 @@ __global__ void gpu_check_atom_distance_batch(
 
   if (n < N) {
     const double* position = position_batch[bead];
-    float dx = position[n] - x_old_batch[bead][n];
-    float dy = position[n + N] - y_old_batch[bead][n];
-    float dz = position[n + N * 2] - z_old_batch[bead][n];
-    const float raw_dx = dx;
-    const float raw_dy = dy;
-    const float raw_dz = dz;
-    const float sx =
-      box.float_h[9] * raw_dx + box.float_h[10] * raw_dy + box.float_h[11] * raw_dz;
-    const float sy =
-      box.float_h[12] * raw_dx + box.float_h[13] * raw_dy + box.float_h[14] * raw_dz;
-    const float sz =
-      box.float_h[15] * raw_dx + box.float_h[16] * raw_dy + box.float_h[17] * raw_dz;
+    Real dx = position[n] - x_old_batch[bead][n];
+    Real dy = position[n + N] - y_old_batch[bead][n];
+    Real dz = position[n + N * 2] - z_old_batch[bead][n];
+    const Real raw_dx = dx;
+    const Real raw_dy = dy;
+    const Real raw_dz = dz;
+    const Real* inverse_box = inverse_box_for_precision(box, Real{});
+    const Real sx = inverse_box[0] * raw_dx + inverse_box[1] * raw_dy + inverse_box[2] * raw_dz;
+    const Real sy = inverse_box[3] * raw_dx + inverse_box[4] * raw_dy + inverse_box[5] * raw_dz;
+    const Real sz = inverse_box[6] * raw_dx + inverse_box[7] * raw_dy + inverse_box[8] * raw_dz;
     const int image_shift_x = box.pbc_x == 1 ? static_cast<int>(nearbyint(sx)) : 0;
     const int image_shift_y = box.pbc_y == 1 ? static_cast<int>(nearbyint(sy)) : 0;
     const int image_shift_z = box.pbc_z == 1 ? static_cast<int>(nearbyint(sz)) : 0;
@@ -927,7 +944,8 @@ __global__ void gpu_check_atom_distance_batch(
       image_shift_x != 0 || image_shift_y != 0 || image_shift_z != 0;
     bool displacement_exceeded = false;
     if (rebuild_reason_flags != nullptr || ignore_image_shift || !image_shift_changed) {
-      displacement_exceeded = (dx * dx + dy * dy + dz * dz) > d2;
+      const Real distance2 = dx * dx + dy * dy + dz * dz;
+      displacement_exceeded = sizeof(Real) == sizeof(double) ? distance2 >= d2 : distance2 > d2;
     }
     if (rebuild_reason_flags != nullptr) {
       const int reason =
@@ -1081,8 +1099,16 @@ int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, co
   CHECK(gpuGetSymbolAddress((void**)&gpu_s2, static_s2));
   int cpu_s2[1] = {0};
   CHECK(gpuMemcpy(gpu_s2, cpu_s2, sizeof(int), gpuMemcpyHostToDevice));
-  gpu_check_atom_distance<<<(N - 1) / 128 + 1, 128>>>(
-    box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z, gpu_s2);
+  const auto launch = [&](auto real) {
+    using Real = decltype(real);
+    gpu_check_atom_distance<Real><<<(N - 1) / 128 + 1, 128>>>(
+      box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z, gpu_s2);
+  };
+  if (dp_precision_) {
+    launch(double{});
+  } else {
+    launch(float{});
+  }
   GPU_CHECK_KERNEL
   CHECK(gpuMemcpy(cpu_s2, gpu_s2, sizeof(int), gpuMemcpyDeviceToHost));
   return cpu_s2[0];
@@ -1119,7 +1145,8 @@ void Neighbor::find_neighbor_global(
       cell_count_sum,
       cell_contents,
       NN,
-      NL);
+      NL,
+      dp_precision_);
 
     gpu_update_xyz0<<<(N - 1) / 128 + 1, 128>>>(
       N, 
@@ -1268,19 +1295,27 @@ void Neighbor::find_neighbor_global_batch(
 
   const auto distance_begin = Clock::now();
   if (need_distance_check && !any_rebuild_host) {
-    gpu_check_atom_distance_batch<<<
-      dim3((N - 1) / 128 + 1, number_of_beads), 128>>>(
-      box,
-      N,
-      neighbors[0]->skin * neighbors[0]->skin * 0.25,
-      x0_batch.data(),
-      y0_batch.data(),
-      z0_batch.data(),
-      position_ptrs.data(),
-      rebuild_flags.data(),
-      any_rebuild.data(),
-      ignore_image_shift,
-      rebuild_reason_flags == nullptr ? nullptr : rebuild_reason_flags->data());
+    const auto launch = [&](auto real) {
+      using Real = decltype(real);
+      gpu_check_atom_distance_batch<Real><<<
+        dim3((N - 1) / 128 + 1, number_of_beads), 128>>>(
+        box,
+        N,
+        neighbors[0]->skin * neighbors[0]->skin * 0.25,
+        x0_batch.data(),
+        y0_batch.data(),
+        z0_batch.data(),
+        position_ptrs.data(),
+        rebuild_flags.data(),
+        any_rebuild.data(),
+        ignore_image_shift,
+        rebuild_reason_flags == nullptr ? nullptr : rebuild_reason_flags->data());
+    };
+    if (neighbors[0]->dp_precision_) {
+      launch(double{});
+    } else {
+      launch(float{});
+    }
     GPU_CHECK_KERNEL
   }
   if (timing && need_distance_check && !any_rebuild_host) {
@@ -1406,31 +1441,39 @@ void Neighbor::find_neighbor_global_batch(
   CHECK(gpuMemset(max_neighbor_count, 0, sizeof(int)));
 
   const int neighbor_grid_size = (N2 - N1 - 1) / 256 + 1;
-  gpu_find_neighbor_ON1_batch<<<
-    dim3(neighbor_grid_size, active_count),
-    256>>>(
-    box,
-    N,
-    N1,
-    N2,
-    active_count,
-    active_bead_ids.data(),
-    type.data(),
-    position_ptrs.data(),
-    cell_stride,
-    cell_count_batch.data(),
-    cell_count_sum_batch.data(),
-    cell_contents_batch.data(),
-    NN_global_ptrs.data(),
-    NL_global_ptrs.data(),
-    MN,
-    max_neighbor_count,
-    num_bins[0],
-    num_bins[1],
-    num_bins[2],
-    2.0 / (rc + neighbors[active_bead_ids_host[0]]->skin),
-    static_cast<float>((rc + neighbors[active_bead_ids_host[0]]->skin) *
-                       (rc + neighbors[active_bead_ids_host[0]]->skin)));
+  const auto launch = [&](auto real) {
+    using Real = decltype(real);
+    gpu_find_neighbor_ON1_batch<Real><<<
+      dim3(neighbor_grid_size, active_count),
+      256>>>(
+      box,
+      N,
+      N1,
+      N2,
+      active_count,
+      active_bead_ids.data(),
+      type.data(),
+      position_ptrs.data(),
+      cell_stride,
+      cell_count_batch.data(),
+      cell_count_sum_batch.data(),
+      cell_contents_batch.data(),
+      NN_global_ptrs.data(),
+      NL_global_ptrs.data(),
+      MN,
+      max_neighbor_count,
+      num_bins[0],
+      num_bins[1],
+      num_bins[2],
+      2.0 / (rc + neighbors[active_bead_ids_host[0]]->skin),
+      static_cast<Real>((rc + neighbors[active_bead_ids_host[0]]->skin) *
+        (rc + neighbors[active_bead_ids_host[0]]->skin)));
+  };
+  if (neighbors[0]->dp_precision_) {
+    launch(double{});
+  } else {
+    launch(float{});
+  }
   GPU_CHECK_KERNEL
 
   int observed_max_neighbors = 0;
@@ -1561,7 +1604,7 @@ void Neighbor::check_atom_distance_batch(
   if (rebuild_reason_flags != nullptr) {
     rebuild_reason_flags->fill(0);
   }
-  gpu_check_atom_distance_batch<<<
+  gpu_check_atom_distance_batch<float><<<
     dim3((number_of_atoms - 1) / 128 + 1, number_of_beads), 128>>>(
     box,
     number_of_atoms,
@@ -1657,8 +1700,9 @@ void Neighbor::find_local_neighbor_from_global_batch(
   GPU_CHECK_KERNEL
 }
 
-void Neighbor::initialize(const double rc, const int num_atoms, const int num_neighbors)
+void Neighbor::initialize(const double rc, const int num_atoms, const int num_neighbors, bool dp_precision)
 {
+  dp_precision_ = dp_precision;
   reference_positions_valid = false;
   const double rc_plus_skin = rc + skin;
   const int MN = num_neighbors * rc_plus_skin * rc_plus_skin * rc_plus_skin / (rc * rc * rc);

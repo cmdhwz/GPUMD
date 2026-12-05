@@ -39,6 +39,7 @@ static __global__ void gpu_find_thermo_single(
   const double* g_sxy,
   const double* g_sxz,
   const double* g_syz,
+  const double* frame_virial,
   double* g_thermo)
 {
   const int tid = threadIdx.x;
@@ -75,7 +76,7 @@ static __global__ void gpu_find_thermo_single(
         if (n < N) {
           mass = g_mass[n];
           vx = g_vx[n];
-          s_data[tid] += g_sxx[n] + vx * vx * mass;
+          s_data[tid] += (frame_virial ? 0.0 : g_sxx[n]) + vx * vx * mass;
         }
       }
       break;
@@ -85,7 +86,7 @@ static __global__ void gpu_find_thermo_single(
         if (n < N) {
           mass = g_mass[n];
           vy = g_vy[n];
-          s_data[tid] += g_syy[n] + vy * vy * mass;
+          s_data[tid] += (frame_virial ? 0.0 : g_syy[n]) + vy * vy * mass;
         }
       }
       break;
@@ -95,7 +96,7 @@ static __global__ void gpu_find_thermo_single(
         if (n < N) {
           mass = g_mass[n];
           vz = g_vz[n];
-          s_data[tid] += g_szz[n] + vz * vz * mass;
+          s_data[tid] += (frame_virial ? 0.0 : g_szz[n]) + vz * vz * mass;
         }
       }
       break;
@@ -106,7 +107,7 @@ static __global__ void gpu_find_thermo_single(
           mass = g_mass[n];
           vx = g_vx[n];
           vy = g_vy[n];
-          s_data[tid] += g_sxy[n] + vx * vy * mass;
+          s_data[tid] += (frame_virial ? 0.0 : g_sxy[n]) + vx * vy * mass;
         }
       }
       break;
@@ -117,7 +118,7 @@ static __global__ void gpu_find_thermo_single(
           mass = g_mass[n];
           vx = g_vx[n];
           vz = g_vz[n];
-          s_data[tid] += g_sxz[n] + vx * vz * mass;
+          s_data[tid] += (frame_virial ? 0.0 : g_sxz[n]) + vx * vz * mass;
         }
       }
       break;
@@ -128,7 +129,7 @@ static __global__ void gpu_find_thermo_single(
           mass = g_mass[n];
           vy = g_vy[n];
           vz = g_vz[n];
-          s_data[tid] += g_syz[n] + vy * vz * mass;
+          s_data[tid] += (frame_virial ? 0.0 : g_syz[n]) + vy * vz * mass;
         }
       }
       break;
@@ -148,7 +149,9 @@ static __global__ void gpu_find_thermo_single(
     } else if (quantity == 1) {
       g_thermo[1] = s_data[0];
     } else {
-      g_thermo[quantity] = s_data[0] / volume;
+      const int map[6] = {0, 4, 8, 3, 6, 7};
+      const double virial = frame_virial ? frame_virial[map[quantity - 2]] : 0.0;
+      g_thermo[quantity] = (s_data[0] + virial) / volume;
     }
   }
 }
@@ -168,6 +171,7 @@ static __global__ void gpu_find_thermo_partial(
   const double* g_sxy,
   const double* g_sxz,
   const double* g_syz,
+  const double* frame_virial,
   double* g_partial)
 {
   const int tid = threadIdx.x;
@@ -196,21 +200,21 @@ static __global__ void gpu_find_thermo_partial(
       for (int n = partial_index * blockDim.x + tid; n < N; n += stride) {
         mass = g_mass[n];
         vx = g_vx[n];
-        sum += g_sxx[n] + vx * vx * mass;
+        sum += (frame_virial ? 0.0 : g_sxx[n]) + vx * vx * mass;
       }
       break;
     case 3:
       for (int n = partial_index * blockDim.x + tid; n < N; n += stride) {
         mass = g_mass[n];
         vy = g_vy[n];
-        sum += g_syy[n] + vy * vy * mass;
+        sum += (frame_virial ? 0.0 : g_syy[n]) + vy * vy * mass;
       }
       break;
     case 4:
       for (int n = partial_index * blockDim.x + tid; n < N; n += stride) {
         mass = g_mass[n];
         vz = g_vz[n];
-        sum += g_szz[n] + vz * vz * mass;
+        sum += (frame_virial ? 0.0 : g_szz[n]) + vz * vz * mass;
       }
       break;
     case 5:
@@ -218,7 +222,7 @@ static __global__ void gpu_find_thermo_partial(
         mass = g_mass[n];
         vx = g_vx[n];
         vy = g_vy[n];
-        sum += g_sxy[n] + vx * vy * mass;
+        sum += (frame_virial ? 0.0 : g_sxy[n]) + vx * vy * mass;
       }
       break;
     case 6:
@@ -226,7 +230,7 @@ static __global__ void gpu_find_thermo_partial(
         mass = g_mass[n];
         vx = g_vx[n];
         vz = g_vz[n];
-        sum += g_sxz[n] + vx * vz * mass;
+        sum += (frame_virial ? 0.0 : g_sxz[n]) + vx * vz * mass;
       }
       break;
     case 7:
@@ -234,7 +238,7 @@ static __global__ void gpu_find_thermo_partial(
         mass = g_mass[n];
         vy = g_vy[n];
         vz = g_vz[n];
-        sum += g_syz[n] + vy * vz * mass;
+        sum += (frame_virial ? 0.0 : g_syz[n]) + vy * vz * mass;
       }
       break;
   }
@@ -261,6 +265,7 @@ static __global__ void gpu_reduce_thermo_partial(
   const int N_temperature,
   const double volume,
   const double* g_partial,
+  const double* frame_virial,
   double* g_thermo)
 {
   const int tid = threadIdx.x;
@@ -287,7 +292,9 @@ static __global__ void gpu_reduce_thermo_partial(
     } else if (quantity == 1) {
       g_thermo[1] = s_data[0];
     } else {
-      g_thermo[quantity] = s_data[0] / volume;
+      const int map[6] = {0, 4, 8, 3, 6, 7};
+      const double virial = frame_virial ? frame_virial[map[quantity - 2]] : 0.0;
+      g_thermo[quantity] = (s_data[0] + virial) / volume;
     }
   }
 }
@@ -299,7 +306,8 @@ void Thermo::compute(
   const GPU_Vector<double>& potential_per_atom,
   const GPU_Vector<double>& velocity_per_atom,
   const GPU_Vector<double>& virial_per_atom,
-  GPU_Vector<double>& thermo)
+  GPU_Vector<double>& thermo,
+  const double* frame_virial)
 {
   const int number_of_atoms = mass.size();
 
@@ -328,6 +336,7 @@ void Thermo::compute(
       virial_per_atom.data() + number_of_atoms * 3,
       virial_per_atom.data() + number_of_atoms * 4,
       virial_per_atom.data() + number_of_atoms * 5,
+      frame_virial,
       thermo.data());
     GPU_CHECK_KERNEL
     return;
@@ -363,6 +372,7 @@ void Thermo::compute(
     virial_per_atom.data() + number_of_atoms * 3,
     virial_per_atom.data() + number_of_atoms * 4,
     virial_per_atom.data() + number_of_atoms * 5,
+    frame_virial,
     partial_.data());
   GPU_CHECK_KERNEL
 
@@ -375,6 +385,7 @@ void Thermo::compute(
     number_of_atoms_for_temperature,
     volume,
     partial_.data(),
+    frame_virial,
     thermo.data());
   GPU_CHECK_KERNEL
 }

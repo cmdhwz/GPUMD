@@ -39,7 +39,8 @@ void find_neighbor(
   GPU_Vector<int>& cell_count_sum,
   GPU_Vector<int>& cell_contents,
   GPU_Vector<int>& NN,
-  GPU_Vector<int>& NL);
+  GPU_Vector<int>& NL,
+  bool dp_precision = false);
 
 struct Neighbor_Batch_Timing
 {
@@ -180,7 +181,7 @@ class Neighbor
 {
 public:
   GPU_Vector<int> NN, NL; // global neighbor list
-  void initialize(const double rc, const int num_atoms, const int num_neighbors);
+  void initialize(const double rc, const int num_atoms, const int num_neighbors, bool dp_precision = false);
   void set_always_rebuild(const bool value) { always_rebuild = value; }
   void invalidate_reference_positions() { reference_positions_valid = false; }
   double get_skin() const;
@@ -282,6 +283,7 @@ public:
 
 private:
   double skin = 1.0;              // skin distance
+  bool dp_precision_ = false;
   bool always_rebuild = false;
   bool reference_positions_valid = false;
   GPU_Vector<int> cell_count;     // for cell list

@@ -151,6 +151,8 @@ public:
   void set_md_qnep_bec_mode(const int mode);
   void set_md_qnep_bec_required(const bool required);
   void set_pimd_bead_batch(const bool enabled);
+  void set_dp_frame_virial_requested(bool requested);
+  const double* dp_frame_virial(int expected_frames) const;
   void enable_pimd_centroid_probe(
     const int number_of_atoms, const int number_of_beads, const int sample_interval);
   bool pimd_centroid_probe_enabled() const { return pimd_centroid_probe_enabled_; }
@@ -220,6 +222,7 @@ private:
   int md_qnep_bec_mode_ = 0; // 0: auto, 1: on, 2: off
   bool md_qnep_bec_required_ = false;
   bool pimd_bead_batch_enabled_ = false;
+  bool dp_frame_virial_requested_ = false;
   bool pimd_centroid_probe_enabled_ = false;
   bool pimd_centroid_probe_ready_ = false;
   bool pimd_centroid_active_this_call_ = false;
@@ -235,6 +238,9 @@ private:
   GPU_Vector<double> pimd_centroid_virial_;
   GPU_Vector<double*> pimd_centroid_position_ptrs_;
   std::vector<double*> pimd_centroid_position_ptrs_host_;
+  GPU_Vector<double*> pimd_wrap_position_ptrs_;
+  std::vector<double*> pimd_wrap_position_ptrs_host_;
+  void wrap_pimd_positions_(Box& box, std::vector<GPU_Vector<double>>& positions, int N);
   int pimd_qnep_batch_bec_mode_ = 0; // 0: auto, 1: on, 2: off
   bool pimd_qnep_batch_bec_required_ = false;
   bool pimd_nep_batch_profile_enabled_ = false;

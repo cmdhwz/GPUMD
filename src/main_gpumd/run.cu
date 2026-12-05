@@ -258,6 +258,7 @@ void Run::execute_run_in(const RunInput& run_input)
 
 void Run::compute_force()
 {
+  integrate.get_ensemble()->set_dp_frame_virial(nullptr);
   if (is_pimd(integrate.get_type())) {
     force.compute_pimd_beads(
       box,
@@ -282,6 +283,8 @@ void Run::compute_force()
       atom.mass,
       atom.position_image.size() > 0 ? atom.position_image.data() : nullptr);
   }
+  const int frames = is_pimd(integrate.get_type()) ? integrate.get_number_of_beads() : 1;
+  integrate.get_ensemble()->set_dp_frame_virial(force.dp_frame_virial(frames));
 }
 
 void Run::perform_a_run(const int number_of_steps)
@@ -392,6 +395,25 @@ void Run::perform_a_run(const int number_of_steps)
   const bool classical_md = !is_pimd(integrate.get_type());
   force.set_md_qnep_bec_required(classical_md && requires_bec);
   force.set_pimd_qnep_batch_bec_required(!classical_md && requires_bec);
+
+  const EnsembleType type = integrate.get_type();
+  bool total_virial_safe = is_pimd(type) || type == EnsembleType::NVE ||
+    type == EnsembleType::NVT_BER || type == EnsembleType::NVT_NHC ||
+    type == EnsembleType::NVT_LAN || type == EnsembleType::NVT_BDP ||
+    type == EnsembleType::NVT_BAO || is_standard_npt(type);
+  for (const auto& action : actions) {
+    const auto& name = action->action_name;
+    total_virial_safe = total_virial_safe &&
+      (name == "dump_thermo" || name == "dump_beads" || name == "dump_restart");
+  }
+  for (const auto& property : measure.properties) {
+    const auto& name = property->property_name;
+    total_virial_safe = total_virial_safe &&
+      (name == "dump_position" || name == "dump_velocity" || name == "dump_force" ||
+       name == "dump_pimd_restart");
+  }
+  integrate.get_ensemble()->set_dp_frame_virial(nullptr);
+  force.set_dp_frame_virial_requested(total_virial_safe);
 
   // setup force for the first integrate step
   compute_force();
@@ -518,6 +540,8 @@ void Run::perform_a_run(const int number_of_steps)
   measure.post_run(
     atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
 
+  integrate.get_ensemble()->set_dp_frame_virial(nullptr);
+  force.set_dp_frame_virial_requested(false);
   integrate.finalize(atom, box);
   velocity.finalize();
   force.finalize();

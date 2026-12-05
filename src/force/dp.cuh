@@ -48,7 +48,7 @@ class DP : public Potential
 {
 public:
   using Potential::compute;
-  DP(const char* , int);
+  DP(const char*, int, const std::vector<std::string>&);
   virtual ~DP(void);
   virtual void compute(
     Box& box,
@@ -59,7 +59,7 @@ public:
     GPU_Vector<double>& virial);
   void set_neighbor_rebuild(const bool value) override;
   bool can_compute_pimd_batch(
-    Box& box, int number_of_atoms, int number_of_beads) const;
+    Box& box, int number_of_atoms, int number_of_beads);
   bool compute_pimd_batch(
     Box& box,
     const GPU_Vector<int>& type,
@@ -73,7 +73,15 @@ public:
   void set_pimd_batch_edge_fill_4_threads(const bool enabled);
   void reset_pimd_batch_timing() override;
   void print_pimd_batch_timing() const;
-  void initialize_dp(const char* filename_dp);
+  void initialize_dp(const char* filename_dp, const std::vector<std::string>& settings_types);
+  void set_frame_virial_requested(bool requested) {
+    frame_virial_requested_ = requested;
+    frame_virial_frames_ = 0;
+  }
+  const double* frame_virial(int expected_frames) const {
+    return expected_frames > 0 && expected_frames == frame_virial_frames_
+      ? frame_virial_.data() : nullptr;
+  }
 
 protected:
   // dp coeff
@@ -103,6 +111,11 @@ protected:
   // to the true cutoff rc each step.
   Neighbor dp_neighbor;
   bool neighbor_always_rebuild_ = false;
+  bool dp_box_valid_ = false;
+  double dp_box_h_[9] = {};
+  int dp_pbc_[3] = {};
+  GPU_Vector<int> dp_pair_keep_;
+  int dp_pair_stride_ = 0;
   GPU_Vector<int> dp_NN_local;   // per-step neighbor counts within rc
   GPU_Vector<int> dp_NL_local;   // per-step neighbor list within rc (stride N)
   DP_NL dp_nl;
@@ -138,6 +151,7 @@ protected:
   // Non-canonical: [source, destination] pairs; canonical: source followed
   // by a padded source_order array.
   GPU_Vector<int> dp_edge_index;
+  GPU_Vector<float> dp_edge_vec_float;
   GPU_Vector<double> dp_edge_vec;    // [nedge * 3] minimum-image bond vectors
   GPU_Vector<int> dp_edge_offset;    // [nloc] exclusive scan of NN
   GPU_Vector<double> dp_atom_energy_gpu;  // [nloc]
@@ -197,9 +211,10 @@ protected:
     std::vector<double*> z0_ptrs_host;
     bool pointer_arrays_initialized = false;
     int cell_stride = 0;
-    std::vector<int> edge_counts;
     GPU_Vector<int> edge_bases_device;
     GPU_Vector<int> edge_counts_device;
+    std::vector<double*> output_ptrs_host;
+    GPU_Vector<double*> output_ptrs;
     bool neighbor_box_snapshot_valid = false;
     double neighbor_box_h[9] = {};
     int neighbor_pbc_x = 0;
@@ -209,7 +224,6 @@ protected:
     PIMD_Batch_Stage_Timing timing;
     GPU_Vector<double> model_type;
     GPU_Vector<double> n_node;
-    GPU_Vector<double> n_local;
     GPU_Vector<double> destination_row_ptr;
     GPU_Vector<double> source_row_ptr;
     GPU_Vector<int> source_count;
@@ -227,6 +241,51 @@ protected:
   bool pimd_batch_validate_source_counts_ = false;
   bool pimd_batch_edge_fill_4_threads_ = false;
   std::unique_ptr<PIMD_Batch_Data> pimd_batch_data_;
+
+  gpuStream_t canonical_stream_ = nullptr;
+  gpuEvent_t canonical_inputs_ready_ = nullptr;
+  gpuEvent_t canonical_outputs_ready_ = nullptr;
+  GPU_Vector<std::int64_t> canonical_source_order_;
+  GPU_Vector<std::int64_t> canonical_model_type_;
+  GPU_Vector<double> frame_virial_;
+  bool frame_virial_requested_ = false;
+  int frame_virial_frames_ = 0;
+  GPU_Vector<unsigned char> canonical_scan_scratch_;
+  GPU_Vector<int> canonical_edge_total_;
+  int canonical_edge_bucket_ = 0;
+  int choose_canonical_edge_storage(int nedge);
+  void begin_canonical_graph();
+  void end_canonical_graph();
+  void submit_canonical_graph(
+    double* energy, double* force, double* atomic_virial,
+    const std::int64_t* type, const std::uint32_t* source, const float* edge_vec,
+    const std::int64_t* dest_rows, const std::int64_t* source_rows,
+    const std::int64_t* source_order, int nloc, int nall, std::int64_t storage);
+  void submit_canonical_graph_batch(
+    double* energy, double* force, double* atomic_virial,
+    const std::int64_t* type, const std::uint32_t* source, const float* edge_vec,
+    const std::int64_t* dest_rows, const std::int64_t* source_rows,
+    const std::int64_t* source_order, const std::int64_t* counts,
+    int frames, int nodes, std::int64_t storage);
+
+  struct Image_Graph_Data {
+    GPU_Vector<int> cells, head, next, invalid, source_count, source_offsets, source_cursor, source_storage;
+    GPU_Vector<double> counts, destination_rows, total, model_type, source_rows, n_node;
+    GPU_Vector<double> atom_energy, force_rowmajor, atom_virial;
+    GPU_Vector<float> edge_vec;
+    GPU_Vector<double*> position_ptrs, output_ptrs;
+    std::vector<double*> position_ptrs_host, output_ptrs_host;
+    long long calls = 0, edges_sum = 0;
+    int edges_max = 0;
+    double graph_seconds = 0, inference_seconds = 0, scatter_seconds = 0;
+  };
+  std::unique_ptr<Image_Graph_Data> image_graph_data_;
+  bool compute_image_graph(
+    Box& box, const GPU_Vector<int>& type,
+    const std::vector<GPU_Vector<double>*>& positions,
+    const std::vector<GPU_Vector<double>*>& potentials,
+    const std::vector<GPU_Vector<double>*>& forces,
+    const std::vector<GPU_Vector<double>*>& virials);
 
   void compute_gpu_edges(
     Box& box,

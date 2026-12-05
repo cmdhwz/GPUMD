@@ -26,12 +26,14 @@ References for implementation:
 #include "eco_pimd.cuh"
 #include "ensemble_pimd.cuh"
 #include "langevin_utilities.cuh"
+#include "pimd_ring.cuh"
 #include "svr_utilities.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -346,11 +348,17 @@ Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& 
   }
 }
 
+static __global__ void gpu_apply_pbc(
+  const Box box, const int number_of_atoms, const int number_of_beads, double** position);
+
 void Ensemble_PIMD::initialize_run(
-  const double, Atom& atom, Box&, const std::vector<Group>&)
+  const double, Atom& atom, Box& box, const std::vector<Group>&)
 {
   number_of_atoms = atom.number_of_atoms;
   initialize(atom);
+  gpu_apply_pbc<<<(number_of_atoms - 1) / 64 + 1, 64>>>(
+    box, number_of_atoms, number_of_beads, position_beads.data());
+  GPU_CHECK_KERNEL
   if (num_target_pressure_components > 0) {
     initialize_rng();
   }
@@ -882,35 +890,56 @@ static __global__ void gpu_correct_momentum_beads(
 static __global__ void gpu_apply_pbc(
   const Box box, const int number_of_atoms, const int number_of_beads, double** position)
 {
-  int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < number_of_atoms) {
-    // Keep bead coordinates in double precision.  This kernel is called every
-    // half step, so a float round trip can accumulate noticeable noise in
-    // small boxes and in long RPMD trajectories.
-    double position_reference[3] = {0.0};
-    for (int k = 0; k < number_of_beads; ++k) {
-      double position_current[3];
-      for (int d = 0; d < 3; ++d) {
-        position_current[d] = position[k][d * number_of_atoms + n];
-      }
-      if (k == 0) {
-        for (int d = 0; d < 3; ++d) {
-          position_reference[d] = position_current[d];
-        }
-      } else {
-        double pos_diff[3] = {0.0};
-        for (int d = 0; d < 3; ++d) {
-          pos_diff[d] = position_current[d] - position_reference[d];
-        }
-        apply_mic(box, pos_diff[0], pos_diff[1], pos_diff[2]);
-        for (int d = 0; d < 3; ++d) {
-          position_current[d] = position_reference[d] + pos_diff[d];
-        }
-      }
-      for (int d = 0; d < 3; ++d) {
-        position[k][d * number_of_atoms + n] = position_current[d];
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= number_of_atoms) return;
+  const double determinant =
+    box.cpu_h[0] * (box.cpu_h[4]*box.cpu_h[8] - box.cpu_h[5]*box.cpu_h[7]) -
+    box.cpu_h[1] * (box.cpu_h[3]*box.cpu_h[8] - box.cpu_h[5]*box.cpu_h[6]) +
+    box.cpu_h[2] * (box.cpu_h[3]*box.cpu_h[7] - box.cpu_h[4]*box.cpu_h[6]);
+  if (!isfinite(determinant) || determinant == 0.0) {
+    printf("PIMD ring: singular or invalid box.\n");
+    assert(false && "PIMD ring invalid box");
+    pimd_ring_abort();
+  }
+  double row_norm[3] = {0.0, 0.0, 0.0};
+  if (!box.is_orthogonal) pimd_inverse_row_norms(box, row_norm);
+  double first[3], previous[3], unwrapped[3], closure[3] = {0.0, 0.0, 0.0};
+  for (int d = 0; d < 3; ++d) first[d] = previous[d] = unwrapped[d] = position[0][d * number_of_atoms + n];
+  for (int k = 1; k <= number_of_beads; ++k) {
+    double current[3], dr[3];
+    for (int d = 0; d < 3; ++d) {
+      current[d] = k == number_of_beads ? first[d] : position[k][d * number_of_atoms + n];
+      dr[d] = current[d] - previous[d];
+      if (!isfinite(dr[d])) {
+        printf("PIMD ring: non-finite coordinate at atom %d, bead %d.\n", n, k);
+        assert(false && "PIMD ring has non-finite geometry");
+        pimd_ring_abort();
       }
     }
+    pimd_minimum_image(box, row_norm, dr);
+    for (int d = 0; d < 3; ++d) {
+      closure[d] += dr[d];
+      if (k < number_of_beads) {
+        unwrapped[d] += dr[d];
+        position[k][d * number_of_atoms + n] = unwrapped[d];
+      }
+      previous[d] = current[d];
+    }
+  }
+  double winding[3];
+  for (int d = 0; d < 3; ++d) {
+    const double* row = box.cpu_h + 9 + 3*d;
+    winding[d] = row[0]*closure[0] + row[1]*closure[1] + row[2]*closure[2];
+  }
+  if (!isfinite(winding[0]) || !isfinite(winding[1]) || !isfinite(winding[2])) {
+    printf("PIMD ring: invalid box at atom %d.\n", n);
+    assert(false && "PIMD ring invalid box");
+    pimd_ring_abort();
+  }
+  if (fabs(winding[0]) > 0.5 || fabs(winding[1]) > 0.5 || fabs(winding[2]) > 0.5) {
+    printf("PIMD ring: nonzero winding at atom %d: (%.0f, %.0f, %.0f).\n", n, winding[0], winding[1], winding[2]);
+    assert(false && "PIMD ring has nonzero winding; closed normal modes cannot represent it");
+    pimd_ring_abort();
   }
 }
 
@@ -928,7 +957,8 @@ static __global__ void gpu_average(
   double* velocity_averaged,
   double* potential_averaged,
   double* force_averaged,
-  double* virial_averaged)
+  double* virial_averaged,
+  const bool total_only)
 {
   __shared__ double s_value[3][MAX_NUM_BEADS][PIMD_ATOM_TILE];
   int local_atom = threadIdx.x;
@@ -970,6 +1000,7 @@ static __global__ void gpu_average(
   }
   __syncthreads();
 
+  if (total_only) return;
   for (int group = 0; group < 3; ++group) {
     for (int lane = 0; lane < 3; ++lane) {
       int d = group * 3 + lane;
@@ -1000,7 +1031,8 @@ static __global__ void gpu_find_kinetic_energy_virial_part(
   double** force,
   double* position_averaged,
   double* kinetic_energy_virial_part,
-  double* virial_averaged)
+  double* virial_averaged,
+  const bool total_only)
 {
   __shared__ double s_value[3][MAX_NUM_BEADS][PIMD_VIRIAL_ATOM_TILE];
   int local_atom = threadIdx.x;
@@ -1044,7 +1076,9 @@ static __global__ void gpu_find_kinetic_energy_virial_part(
         for (int bead = 0; bead < number_of_beads; ++bead) {
           sum += s_value[lane][bead][local_atom];
         }
-        virial_averaged[d * number_of_atoms + n] += sum * number_of_beads_inverse;
+        const int index = d * number_of_atoms + n;
+        virial_averaged[index] = (total_only ? 0.0 : virial_averaged[index]) +
+                                 sum * number_of_beads_inverse;
         if (group == 0) {
           diagonal_sum += sum;
         }
@@ -1095,19 +1129,21 @@ static __global__ void gpu_find_sum_1024(
 
   if (tid == 0) {
     for (int d = 0; d < 8; ++d) {
-      g_sum_1024[d * 1024 + bid] = s_sum[d][0];
+      g_sum_1024[d * gridDim.x + bid] = s_sum[d][0];
     }
   }
 }
 
 // g_thermo[0-7] = K, U, s_xx, s_yy, s_zz, s_xy, s_xz, s_yz
 static __global__ void
-gpu_find_thermo(const double volume, const double NkBT, const double* g_sum_1024, double* g_thermo)
+gpu_find_thermo(const double volume, const double NkBT, const double* g_sum_1024,
+                const int partial_blocks, const double* frame_virial,
+                const int number_of_beads, double* g_thermo)
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
   __shared__ double s_data[1024];
-  s_data[tid] = g_sum_1024[bid * 1024 + tid];
+  s_data[tid] = tid < partial_blocks ? g_sum_1024[bid * partial_blocks + tid] : 0.0;
   __syncthreads();
   for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
     if (tid < offset) {
@@ -1116,6 +1152,11 @@ gpu_find_thermo(const double volume, const double NkBT, const double* g_sum_1024
     __syncthreads();
   }
   if (tid == 0) {
+    if (bid >= 2 && frame_virial) {
+      const int map[6] = {0, 4, 8, 3, 6, 7};
+      for (int bead = 0; bead < number_of_beads; ++bead)
+        s_data[0] += frame_virial[9 * bead + map[bid - 2]] / number_of_beads;
+    }
     if (bid == 0) {
       g_thermo[bid] = 1.5 * NkBT + s_data[0];
     } else if (bid == 1) {
@@ -1477,7 +1518,8 @@ void Ensemble_PIMD::compute2(
     atom.velocity_per_atom.data(),
     atom.potential_per_atom.data(),
     atom.force_per_atom.data(),
-    atom.virial_per_atom.data());
+    atom.virial_per_atom.data(),
+    dp_frame_virial_ != nullptr);
   GPU_CHECK_KERNEL
 
   const dim3 virial_block(PIMD_VIRIAL_ATOM_TILE, number_of_beads);
@@ -1489,10 +1531,12 @@ void Ensemble_PIMD::compute2(
     force_beads.data(),
     atom.position_per_atom.data(),
     kinetic_energy_virial_part.data(),
-    atom.virial_per_atom.data());
+    atom.virial_per_atom.data(),
+    dp_frame_virial_ != nullptr);
   GPU_CHECK_KERNEL
 
-  gpu_find_sum_1024<<<1024, 128>>>(
+  const int partial_blocks = std::min(1024, (number_of_atoms + 127) / 128);
+  gpu_find_sum_1024<<<partial_blocks, 128>>>(
     number_of_atoms,
     kinetic_energy_virial_part.data(),
     atom.potential_per_atom.data(),
@@ -1500,8 +1544,11 @@ void Ensemble_PIMD::compute2(
     sum_1024.data());
   GPU_CHECK_KERNEL
 
-  gpu_find_thermo<<<8, 1024>>>(
-    box.get_volume(), number_of_atoms * K_B * temperature, sum_1024.data(), thermo.data());
+  int reduction_threads = 32;
+  while (reduction_threads < partial_blocks) reduction_threads *= 2;
+  gpu_find_thermo<<<8, reduction_threads>>>(
+    box.get_volume(), number_of_atoms * K_B * temperature, sum_1024.data(),
+    partial_blocks, dp_frame_virial_, number_of_beads, thermo.data());
   GPU_CHECK_KERNEL
 
   if (num_target_pressure_components == 1) {
