@@ -58,6 +58,14 @@ void HNEMD::pre_run(
   }
 }
 
+void HNEMD::setup_force(
+  double time_step, Integrate& integrate, std::vector<Group>& group,
+  Atom& atom, Box& box, Force& force)
+{
+  // The first velocity-Verlet half kick needs the driven force at the initial positions.
+  post_force(0, time_step, integrate, group, atom, box, force);
+}
+
 void HNEMD::post_force(
   const int step,
   const double time_step,

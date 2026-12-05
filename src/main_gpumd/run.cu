@@ -566,6 +566,11 @@ void Run::parse_one_keyword(
 
   if (tokens[0] == "potential") {
     force.parse_potential(tokens, box, atom.type.size(), run_input);
+  } else if (tokens[0] == "dp_batch") {
+    if (!box.batch_mode || !box.native_force_batch || tokens.size() != 2 ||
+        (tokens[1] != "on" && tokens[1] != "off"))
+      PRINT_INPUT_ERROR("dp_batch requires a native batch and on or off.");
+    force.set_deepmd_batch(tokens[1] == "on");
   } else if (tokens[0] == "minimize") {
     Minimize minimize;
     minimize.parse_minimize(

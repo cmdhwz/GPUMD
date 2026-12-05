@@ -6,7 +6,14 @@
 =====================
 
 This keyword is used to calculate the thermal conductivity using the :ref:`homogeneous non-equilibrium molecular dynamics <hnemd>` (:term:`HNEMD`) method [Fan2019]_.
-The results are written to the :ref:`kappa.out output file <kappa_out>`.
+The results of a single trajectory are written to the :ref:`kappa.out output file <kappa_out>`.
+The external driving force is active from the initial velocity-Verlet half-step.
+
+In ``hnemd_batch restart.xyz native``, ordinary DeePMD-enabled GPUMD accepts
+``potential dp_settings.txt model.pt2`` and ``dp_batch on|off``. It evaluates
+the three driven trajectories with the selected force mode. Their existing
+directional ``kappa_*.out`` and optional ``shc_*.out`` formats apply.
+See :ref:`kw_pimd_batch` for model requirements.
 
 Syntax
 ------

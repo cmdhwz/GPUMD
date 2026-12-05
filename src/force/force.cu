@@ -56,6 +56,19 @@ The driver class calculating force and related quantities.
 
 Force::Force(void) {}
 
+void Force::set_deepmd_batch(bool enabled)
+{
+#ifdef USE_DEEPMD
+  if (!potentials.empty() && !dynamic_cast<DP*>(potentials[0].get()))
+    PRINT_INPUT_ERROR("dp_batch requires a DeepMD potential.");
+  deepmd_batch_ = enabled;
+  deepmd_batch_explicit_ = true;
+#else
+  (void)enabled;
+  PRINT_INPUT_ERROR("dp_batch requires a DeepMD build.");
+#endif
+}
+
 void Force::check_types(const std::string& file_potential)
 {
   std::ifstream input(file_potential);
@@ -87,8 +100,12 @@ std::unique_ptr<Potential> Force::create_potential(
 {
   const int num_param = tokens.size();
   std::unique_ptr<Potential> potential;
-  if (box.batch_mode && strncmp(potential_name, "nep4", 4) != 0)
-    PRINT_INPUT_ERROR("Batch mode supports only NEP or qNEP potentials.");
+  if (box.batch_mode && strncmp(potential_name, "nep4", 4) != 0
+#ifdef USE_DEEPMD
+      && strcmp(potential_name, "dp") != 0
+#endif
+      )
+    PRINT_INPUT_ERROR("Batch mode supports only NEP, qNEP or DeepMD potentials.");
   if (box.batch_mode && strstr(potential_name, "_temperature"))
     PRINT_INPUT_ERROR("Batch mode requires a temperature-independent potential.");
 
@@ -160,7 +177,28 @@ std::unique_ptr<Potential> Force::create_potential(
       PRINT_INPUT_ERROR(
         "The potential command should contain two parameters, the setting file and the DP potential file.\n");
     }
-    potential.reset(new DP(tokens[2].c_str(), number_of_atoms));
+    int frame_atoms = number_of_atoms;
+    if (box.batch_mode) {
+      frame_atoms = number_of_atoms / box.batch_count;
+      if (box.batch_lane_offsets_host) {
+        frame_atoms = 0;
+        for (int b = 0; b < box.batch_count; ++b) {
+          const int n = box.batch_lane_offsets_host[b + 1] - box.batch_lane_offsets_host[b];
+          if (n > frame_atoms) frame_atoms = n;
+        }
+      }
+      if (run_input.contains("kspace"))
+        PRINT_INPUT_ERROR("kspace is not supported with a DeepMD batch potential.");
+    }
+    std::unique_ptr<DP> dp(new DP(tokens[2].c_str(), frame_atoms));
+    if (box.batch_mode) {
+      std::ifstream settings(tokens[1]);
+      const std::vector<std::string> header = get_tokens(settings);
+      if (header.size() != static_cast<size_t>(num_types + 2) ||
+          !dp->matches_type_map(std::vector<std::string>(header.begin() + 2, header.end())))
+        PRINT_INPUT_ERROR("DeepMD setting species must match the model type map in order.");
+    }
+    potential = std::move(dp);
 #endif
 #ifdef USE_NNAP
   } else if (strcmp(potential_name, "nnap") == 0 || strcmp(potential_name, "nnap_zbl") == 0) {
@@ -255,13 +293,21 @@ void Force::parse_potential(
   if (count != 1) {
     PRINT_INPUT_ERROR("reading error for potential file.");
   }
+  if (deepmd_batch_explicit_ && strcmp(potential_name, "dp") != 0)
+    PRINT_INPUT_ERROR("dp_batch requires a DeepMD potential.");
   if (box.batch_mode && strcmp(potential_name, "nep4") != 0 &&
       strcmp(potential_name, "nep4_zbl") != 0 &&
       strcmp(potential_name, "nep4_charge1") != 0 &&
       strcmp(potential_name, "nep4_charge2") != 0 &&
       strcmp(potential_name, "nep4_zbl_charge1") != 0 &&
-      strcmp(potential_name, "nep4_zbl_charge2") != 0)
-    PRINT_INPUT_ERROR("Native batch mode supports NEP4 and qNEP charge1/charge2 models, with optional ZBL.");
+      strcmp(potential_name, "nep4_zbl_charge2") != 0
+#ifdef USE_DEEPMD
+      && strcmp(potential_name, "dp") != 0
+#endif
+      )
+    PRINT_INPUT_ERROR("Native batch mode supports NEP4, qNEP charge1/charge2, or DeepMD models.");
+  if (box.batch_mode && num_param == 3 && strcmp(potential_name, "dp") != 0)
+    PRINT_INPUT_ERROR("Batch potential accepts a second file only for DeepMD.");
   int num_types = get_number_of_types(fid_potential);
   bool is_nep = false;
   std::unique_ptr<Potential> potential = create_potential(
@@ -817,6 +863,31 @@ void Force::compute_potentials(
   if (box.batch_mode && !use_native_batch_) {
     compute_wpe_batch(box, position_per_atom, type, potential_per_atom, force_per_atom, virial_per_atom);
     return;
+  }
+#endif
+#ifdef USE_DEEPMD
+  if (box.batch_mode) {
+    DP* dp = dynamic_cast<DP*>(potentials[0].get());
+    if (dp) {
+      std::vector<Box> boxes;
+      std::vector<int> offsets;
+      for (int b = 0; b < box.batch_count; ++b) {
+        boxes.push_back(box.batch_boxes_host ? box.batch_boxes_host[b] : box);
+        boxes.back().batch_mode = false;
+        boxes.back().batch_count = 1;
+        offsets.push_back(box.batch_lane_offsets_host ? box.batch_lane_offsets_host[b]
+                                                     : b * (number_of_atoms / box.batch_count));
+      }
+      offsets.push_back(number_of_atoms);
+      const bool ok = deepmd_batch_
+        ? dp->compute_frame_batch(boxes, offsets, type, position_per_atom,
+                                  potential_per_atom, force_per_atom, virial_per_atom)
+        : dp->compute_frame_reference(boxes, offsets, type, position_per_atom,
+                                      potential_per_atom, force_per_atom, virial_per_atom);
+      if (!ok)
+        PRINT_INPUT_ERROR("DeepMD model does not support the selected frame evaluation for this input.");
+      return;
+    }
   }
 #endif
   if (multiple_potentials_mode_.compare("observe") == 0) {

@@ -32,6 +32,9 @@ file in filename order is the reference. Only one each of ``potential``,
 ``ensemble nve``, ``compute_hac`` and ``run`` is required; a fixed ``time_step`` is optional and defaults to 1 fs;
 ``run`` must be last. One ``kspace`` command is also permitted for qNEP.
 Use a temperature-independent NEP4 or qNEP model, optionally with ZBL.
+An ordinary DeePMD-enabled GPUMD also accepts
+``potential dp_settings.txt model.pt2`` and ``dp_batch on|off`` with the native
+backend. See :ref:`kw_pimd_batch` for model requirements and force modes.
 For qNEP, both Ewald and PPPM use independent electrostatics per trajectory.
 Other commands and DFT-D3 are unsupported. WPE batch execution is experimental.
 For multi-trajectory WPE batches, every real trajectory is checked against a fresh independent

@@ -449,14 +449,15 @@ static bool execute_nve_batch(const RunInput& input)
   const bool native_backend = batch_native_backend(command->tokens, 4);
   printf("nve_batch force backend: %s\n", native_backend ? "native" : "wpe");
   std::vector<std::string> lines;
-  int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0;
+  int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
   for (const auto& line : input.lines()) {
     if (line.tokens.empty() || &line == command) continue;
     const auto& t = line.tokens;
     if (runs) PRINT_INPUT_ERROR("run must be the last nve_batch command.");
     if (t[0] == "potential") {
       ++potentials;
-      if (t.size() != 2) PRINT_INPUT_ERROR("nve_batch potential requires exactly one file.");
+      if (t.size() != 2 && !(native_backend && t.size() == 3))
+        PRINT_INPUT_ERROR("nve_batch potential requires a model file, or DeepMD setting and model files with native backend.");
     }
     else if (t[0] == "ensemble") {
       ++ensembles;
@@ -469,6 +470,10 @@ static bool execute_nve_batch(const RunInput& input)
       if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
         PRINT_INPUT_ERROR("nve_batch requires a fixed positive time_step.");
     } else if (t[0] == "kspace") ++kspaces;
+    else if (t[0] == "dp_batch") {
+      if (++dp_batches != 1 || !native_backend || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("dp_batch requires native backend and one on or off value.");
+    }
     else PRINT_INPUT_ERROR("Command is not supported with nve_batch.");
     lines.push_back(line.raw_line);
   }
@@ -592,7 +597,7 @@ static bool execute_hnemd_batch(const RunInput& input)
     PRINT_INPUT_ERROR("Use hnemd_batch <restart.xyz> [wpe|native].");
   const bool native_backend = batch_native_backend(command->tokens, 2);
   std::vector<std::string> lines;
-  int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0;
+  int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
   bool has_shc = false;
   double temperature = 0;
   for (const auto& line : input.lines()) {
@@ -601,7 +606,8 @@ static bool execute_hnemd_batch(const RunInput& input)
     if (runs) PRINT_INPUT_ERROR("run must be the last hnemd_batch command.");
     if (t[0] == "potential") {
       ++potentials;
-      if (t.size() != 2) PRINT_INPUT_ERROR("hnemd_batch potential requires exactly one file.");
+      if (t.size() != 2 && !(native_backend && t.size() == 3))
+        PRINT_INPUT_ERROR("hnemd_batch potential requires a model file, or DeepMD setting and model files with native backend.");
     } else if (t[0] == "ensemble") {
       ++ensembles;
       double end_temperature = 0, tau = 0;
@@ -638,6 +644,9 @@ static bool execute_hnemd_batch(const RunInput& input)
       double dt = 0;
       if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
         PRINT_INPUT_ERROR("hnemd_batch requires a fixed positive time_step.");
+    } else if (t[0] == "dp_batch") {
+      if (++dp_batches != 1 || !native_backend || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("dp_batch requires native backend and one on or off value.");
     } else if (t[0] == "kspace") {
       ++kspaces;
       double spacing = 0;

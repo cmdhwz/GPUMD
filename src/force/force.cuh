@@ -42,6 +42,7 @@ class Force
 {
 public:
   Force(void);
+  void set_deepmd_batch(bool enabled);
 
   void parse_potential(
     const std::vector<std::string>& tokens,
@@ -107,6 +108,8 @@ public:
   Potential& get_potential(const int index);
 
 private:
+  bool deepmd_batch_ = true;
+  bool deepmd_batch_explicit_ = false;
 #ifdef GPUMD_WPE_ENABLED
   WpeGpumdStageState wpe_stage_state_;
   int wpe_batch_request_count_ = 0;
