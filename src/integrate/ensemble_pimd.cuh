@@ -29,6 +29,14 @@ class Ensemble_PIMD : public Ensemble
 {
 public:
   Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& box);
+  static int pressure_components(int n) {
+    return n == 9 || n == 10 ? 1 : n == 13 || n == 16 ? 3 : n == 19 || n == 25 ? 6 : 0;
+  }
+  void set_replica_seed(unsigned long long seed) { replica_seeded_ = true; replica_seed_ = seed; }
+  std::string get_rng_state();
+  void set_rng_state(const std::string& state);
+  void set_pressure_ramp(const std::vector<double>& stop);
+  void set_batch_skip_thermo(bool value) { batch_skip_thermo_ = value; }
 
   void initialize_run(
     const double time_step,
@@ -88,6 +96,12 @@ public:
   void reset_nonham_work();
 
 protected:
+  bool replica_seeded_ = false;
+  unsigned long long replica_seed_ = 0;
+  bool pressure_ramp_ = false;
+  bool batch_skip_thermo_ = false;
+  double pressure_start_[6] = {0.0};
+  double pressure_stop_[6] = {0.0};
   int number_of_atoms = 0;
   int number_of_beads = 0;
   bool thermostat_internal = false;

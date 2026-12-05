@@ -24,6 +24,7 @@
 #include <cstddef>
 
 namespace deepmd_compat = deepmd;
+struct DPFrameCells { int nx, ny, nz, base; };
 
 // DP neighbor list, which is the same as lammps neighbor list
 struct DP_NL {
@@ -74,6 +75,12 @@ public:
   void reset_pimd_batch_timing() override;
   void print_pimd_batch_timing() const;
   void initialize_dp(const char* filename_dp, const std::vector<std::string>& settings_types);
+  bool compute_frame_batch(const std::vector<Box>&, const std::vector<int>&,
+    const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,
+    GPU_Vector<double>&, GPU_Vector<double>&, const Box*, int, bool = true);
+  bool compute_frame_reference(const std::vector<Box>&, const std::vector<int>&,
+    const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,
+    GPU_Vector<double>&, GPU_Vector<double>&);
   void set_frame_virial_requested(bool requested) {
     frame_virial_requested_ = requested;
     frame_virial_frames_ = 0;
@@ -84,6 +91,20 @@ public:
   }
 
 protected:
+  GPU_Vector<int> batch_source, batch_head, batch_next, batch_invalid, batch_frame_offsets;
+  GPU_Vector<int> batch_src_count, batch_source_cursor, batch_excluded;
+  GPU_Vector<std::int64_t> batch_counts, batch_edge_offsets, batch_model_type;
+  GPU_Vector<std::int64_t> batch_dest_rows, batch_source_rows, batch_node_counts, batch_edge_total;
+  GPU_Vector<float> batch_edge_vec;
+  GPU_Vector<double> batch_energy, batch_force_rm, batch_virial_rm;
+  GPU_Vector<Box> batch_boxes;
+  GPU_Vector<DPFrameCells> batch_cells;
+  GPU_Vector<unsigned char> batch_cub_scratch;
+  std::vector<int> batch_excluded_host, batch_offsets_host;
+  std::vector<Box> batch_boxes_host_cache;
+  int batch_max_frame_atoms = 0;
+  GPU_Vector<int> frame_type;
+  GPU_Vector<double> frame_position, frame_energy, frame_force, frame_atomic_virial;
   // dp coeff
   double ener_unit_cvt_factor;
   double dist_unit_cvt_factor;

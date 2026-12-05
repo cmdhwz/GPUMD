@@ -87,7 +87,7 @@ void Dump_Beads::pre_run(
     number_of_beads_ = atom.number_of_beads;
     fid_.resize(number_of_beads_);
     for (int k = 0; k < number_of_beads_; ++k) {
-      std::string filename = "beads_dump_" + std::to_string(k) + ".xyz";
+      std::string filename = output_directory_ + "beads_dump_" + std::to_string(k) + ".xyz";
       fid_[k] = my_fopen(filename.c_str(), "a");
     }
     cpu_position_.resize(atom.number_of_atoms * 3);

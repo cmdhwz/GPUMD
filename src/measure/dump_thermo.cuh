@@ -40,6 +40,7 @@ public:
   void parse(const std::vector<std::string>& tokens);
 
   Dump_Thermo(const std::vector<std::string>& tokens);
+  void set_output_directory(const std::string& prefix) { output_directory_ = prefix; }
 
   virtual void pre_run(
     const int number_of_steps,
@@ -73,6 +74,7 @@ public:
     const double temperature);
 
 private:
+  std::string output_directory_;
   int dump_interval_ = 1;
   bool rp_energy_ = false;
   bool conserved_reference_set_ = false;

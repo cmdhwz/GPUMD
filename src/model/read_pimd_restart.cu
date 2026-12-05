@@ -38,7 +38,8 @@ void read_frame_atom_data(
   const std::vector<std::string>& atom_symbols,
   const std::vector<double>& reference_mass,
   std::vector<double>& position,
-  std::vector<double>& velocity)
+  std::vector<double>& velocity,
+  std::vector<double>& force)
 {
   const double A_per_fs_to_natural = TIME_UNIT_CONVERSION;
   // Allow modest formatting/rounding differences between model.xyz and restart_beads.xyz
@@ -66,6 +67,11 @@ void read_frame_atom_data(
       velocity[n + number_of_atoms * d] =
         get_double_from_token(tokens[property_offset[3] + d], __FILE__, __LINE__) *
         A_per_fs_to_natural;
+      if (property_offset[4] >= 0) {
+        const double value = get_double_from_token(tokens[property_offset[4] + d], __FILE__, __LINE__);
+        if (!std::isfinite(value)) PRINT_INPUT_ERROR("Non-finite force in PIMD restart.");
+        force[n + number_of_atoms * d] = value;
+      }
     }
   }
 }
@@ -101,8 +107,9 @@ void read_pimd_restart_line_2(
   property_offset[1] = 0;
   property_offset[2] = 0;
   property_offset[3] = 0;
-  int property_position[4] = {-1, -1, -1, -1};
-  std::string property_name[4] = {"species", "pos", "mass", "vel"};
+  property_offset[4] = 0;
+  int property_position[5] = {-1, -1, -1, -1, -1};
+  std::string property_name[5] = {"species", "pos", "mass", "vel", "force"};
 
   for (int n = 0; n < int(tokens.size()); ++n) {
     if (tokens[n].substr(0, 13) == "pimd_restart=") {
@@ -183,15 +190,17 @@ void read_pimd_restart_line_2(
       }
       std::vector<std::string> sub_tokens = get_tokens(line);
       for (int k = 0; k < int(sub_tokens.size()) / 3; ++k) {
-        for (int prop = 0; prop < 4; ++prop) {
+        for (int prop = 0; prop < 5; ++prop) {
           if (sub_tokens[k * 3] == property_name[prop]) {
+            if (prop == 4 && (property_position[prop] >= 0 || sub_tokens[k*3+1] != "r" || sub_tokens[k*3+2] != "3"))
+              PRINT_INPUT_ERROR("PIMD restart force must appear once as force:R:3.");
             property_position[prop] = k;
           }
         }
       }
       for (int k = 0; k < int(sub_tokens.size()) / 3; ++k) {
         const int tmp_length = get_int_from_token(sub_tokens[k * 3 + 2], __FILE__, __LINE__);
-        for (int prop = 0; prop < 4; ++prop) {
+        for (int prop = 0; prop < 5; ++prop) {
           if (k < property_position[prop]) {
             property_offset[prop] += tmp_length;
           }
@@ -202,6 +211,7 @@ void read_pimd_restart_line_2(
           property_position[3] < 0) {
         PRINT_INPUT_ERROR("restart_beads.xyz should contain species, pos, mass, and vel.\n");
       }
+      if (property_position[4] < 0) property_offset[4] = -1;
       has_properties = true;
     }
   }
@@ -219,13 +229,12 @@ void read_pimd_restart_line_2(
 } // namespace
 
 void read_pimd_restart(
-  const char* filename,
+  std::ifstream& input,
   int expected_number_of_beads,
   Box& box,
   Atom& atom,
   PIMD_Restart_Metadata* metadata)
 {
-  std::ifstream input(filename);
   if (!input.is_open()) {
     PRINT_INPUT_ERROR("Failed to open the PIMD restart file.");
   }
@@ -236,10 +245,13 @@ void read_pimd_restart(
   const int number_of_atoms = atom.number_of_atoms;
   std::vector<double> position(number_of_atoms * 3);
   std::vector<double> velocity(number_of_atoms * 3);
+  std::vector<double> force(number_of_atoms * 3);
   std::vector<int> bead_frame_seen(expected_number_of_beads, 0);
   bool read_box = false;
   bool centroid_frame_seen = false;
   PIMD_Restart_Metadata restart_metadata;
+  restart_metadata.bead_force.resize(expected_number_of_beads);
+  int bead_force_count = 0;
 
   atom.position_beads.resize(expected_number_of_beads);
   atom.velocity_beads.resize(expected_number_of_beads);
@@ -270,7 +282,7 @@ void read_pimd_restart(
 
     int bead_index = -2;
     std::string role;
-    int property_offset[4] = {0, 0, 0, 0};
+    int property_offset[5] = {0, 0, 0, 0, -1};
     int num_columns = 0;
     double frame_temperature = 0.0;
     bool frame_has_temperature = false;
@@ -293,7 +305,8 @@ void read_pimd_restart(
       atom.cpu_atom_symbol,
       atom.cpu_mass,
       position,
-      velocity);
+      velocity,
+      force);
 
     if (frame_has_temperature) {
       if (!restart_metadata.has_temperature) {
@@ -327,6 +340,10 @@ void read_pimd_restart(
       }
       atom.position_beads[bead_index].copy_from_host(position.data());
       atom.velocity_beads[bead_index].copy_from_host(velocity.data());
+      if (property_offset[4] >= 0) {
+        restart_metadata.bead_force[bead_index] = force;
+        ++bead_force_count;
+      }
       bead_frame_seen[bead_index] = 1;
     } else {
       PRINT_INPUT_ERROR("The role field in restart_beads.xyz should be centroid or bead.\n");
@@ -340,6 +357,10 @@ void read_pimd_restart(
   if (!centroid_frame_seen) {
     PRINT_INPUT_ERROR("restart_beads.xyz does not contain a centroid frame.\n");
   }
+  if (bead_force_count != 0 && bead_force_count != expected_number_of_beads)
+    PRINT_INPUT_ERROR("PIMD restart must include force in every bead frame or none.");
+  restart_metadata.has_bead_force = bead_force_count == expected_number_of_beads;
+  if (!restart_metadata.has_bead_force) restart_metadata.bead_force.clear();
   for (int k = 0; k < expected_number_of_beads; ++k) {
     if (bead_frame_seen[k] == 0) {
       PRINT_INPUT_ERROR("restart_beads.xyz is missing one or more bead frames.\n");
@@ -374,4 +395,12 @@ void read_pimd_restart(
   if (metadata != nullptr) {
     *metadata = restart_metadata;
   }
+}
+
+void read_pimd_restart(
+  const char* filename, int expected_number_of_beads, Box& box, Atom& atom,
+  PIMD_Restart_Metadata* metadata)
+{
+  std::ifstream input(filename);
+  read_pimd_restart(input, expected_number_of_beads, box, atom, metadata);
 }

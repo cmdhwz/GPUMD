@@ -26,6 +26,18 @@ The class defining the simulation model.
 #include "utilities/error.cuh"
 #include "utilities/run_input.cuh"
 #include "utilities/gpu_macro.cuh"
+#include <climits>
+#include <iomanip>
+#include <cerrno>
+#include <sys/stat.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -475,6 +487,155 @@ std::vector<std::string> get_atom_symbols(std::string& filename_potential)
 
   input_potential.close();
   return atom_symbols;
+}
+
+static void read_one_xyz(const std::string& filename, std::vector<std::string>& atom_symbols,
+  int& has_velocity, int& number_of_types, Box& box, std::vector<Group>& group, Atom& atom,
+  std::streamoff offset = 0, bool verbose = true)
+{
+  std::ifstream input(filename, std::ios::binary);
+  if (!input.is_open()) {
+    fprintf(stderr, "Cannot open xyz file: %s\n", filename.c_str());
+    PRINT_INPUT_ERROR("Failed to open xyz file.");
+  }
+  input.seekg(offset);
+  if (!input) PRINT_INPUT_ERROR("Cannot seek to xyz frame.");
+  read_xyz_line_1(input, atom.number_of_atoms);
+  int offsets[6] = {0, 0, 0, 0, 0, 0};
+  int columns = 0;
+  bool has_mass = true, has_charge = true;
+  read_xyz_line_2(input, box, has_velocity, has_mass, has_charge, columns, offsets, group);
+  read_xyz_in_line_3(input, atom.number_of_atoms, has_velocity, has_mass, has_charge, columns,
+    offsets, number_of_types, atom_symbols, atom.cpu_atom_symbol,
+    atom.cpu_type, atom.cpu_mass, atom.cpu_charge, atom.cpu_position_per_atom,
+    atom.cpu_velocity_per_atom, group);
+  if (input.bad()) PRINT_INPUT_ERROR("Error reading xyz file.");
+}
+
+static bool batch_is_directory(const struct stat& info)
+{
+#ifdef _WIN32
+  return (info.st_mode & _S_IFMT) == _S_IFDIR;
+#else
+  return S_ISDIR(info.st_mode);
+#endif
+}
+
+static bool batch_is_regular_file(const struct stat& info)
+{
+#ifdef _WIN32
+  return (info.st_mode & _S_IFMT) == _S_IFREG;
+#else
+  return S_ISREG(info.st_mode);
+#endif
+}
+
+static int batch_atom_count(const std::string& line)
+{
+  std::istringstream count_line(line);
+  int atoms = 0;
+  std::string extra;
+  if (!(count_line >> atoms) || atoms < 1 || (count_line >> extra))
+    PRINT_INPUT_ERROR("Invalid atom count in batch xyz.");
+  return atoms;
+}
+
+std::vector<BatchInput> discover_batch_inputs(const std::string& path)
+{
+  struct stat info;
+  if (stat(path.c_str(), &info) != 0)
+    PRINT_INPUT_ERROR(("Cannot inspect batch input: " + path).c_str());
+  std::vector<BatchInput> inputs;
+  if (batch_is_directory(info)) {
+    std::vector<std::string> names;
+#ifdef _WIN32
+    WIN32_FIND_DATAA entry;
+    HANDLE search = FindFirstFileA((path + "/*").c_str(), &entry);
+    if (search == INVALID_HANDLE_VALUE)
+      PRINT_INPUT_ERROR(("Cannot read batch directory: " + path).c_str());
+    do {
+      std::string name = entry.cFileName;
+      if (name != "." && name != ".." && (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        names.push_back(name);
+    } while (FindNextFileA(search, &entry));
+    DWORD error = GetLastError();
+    FindClose(search);
+    if (error != ERROR_NO_MORE_FILES) PRINT_INPUT_ERROR("Cannot enumerate batch directory.");
+#else
+    DIR* dir = opendir(path.c_str());
+    if (!dir) PRINT_INPUT_ERROR(("Cannot read batch directory: " + path).c_str());
+    for (;;) {
+      errno = 0;
+      dirent* entry = readdir(dir);
+      if (!entry) {
+        int error = errno;
+        closedir(dir);
+        if (error) PRINT_INPUT_ERROR("Cannot enumerate batch directory.");
+        break;
+      }
+      std::string name = entry->d_name;
+      if (name == "." || name == "..") continue;
+      std::string child = path + "/" + name;
+      if (stat(child.c_str(), &info) != 0)
+        PRINT_INPUT_ERROR(("Cannot inspect batch entry: " + child).c_str());
+      if (batch_is_directory(info)) names.push_back(name);
+    }
+#endif
+    std::sort(names.begin(), names.end());
+    for (const auto& name : names) {
+      const std::string directory = path + "/" + name;
+      const std::string xyz = directory + "/model.xyz";
+      if (stat(xyz.c_str(), &info) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) continue;
+        PRINT_INPUT_ERROR(("Cannot inspect batch model: " + xyz).c_str());
+      }
+      if (!batch_is_regular_file(info))
+        PRINT_INPUT_ERROR(("Batch model is not a regular file: " + xyz).c_str());
+      std::ifstream input(xyz, std::ios::binary);
+      if (!input) PRINT_INPUT_ERROR(("Cannot open batch model: " + xyz).c_str());
+      std::string line;
+      if (!std::getline(input, line)) PRINT_INPUT_ERROR(("Cannot read batch model: " + xyz).c_str());
+      inputs.push_back({xyz, directory, 0, batch_atom_count(line)});
+    }
+  } else {
+    if (!batch_is_regular_file(info))
+      PRINT_INPUT_ERROR(("Batch input is not a regular file: " + path).c_str());
+    std::ifstream input(path, std::ios::binary);
+    if (!input) PRINT_INPUT_ERROR(("Cannot open batch xyz: " + path).c_str());
+    std::string line;
+    for (;;) {
+      std::streamoff offset = input.tellg();
+      if (!std::getline(input, line)) {
+        if (input.bad()) PRINT_INPUT_ERROR("Error reading batch xyz.");
+        break;
+      }
+      if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+      int atoms = batch_atom_count(line);
+      if (!std::getline(input, line)) PRINT_INPUT_ERROR("Incomplete batch xyz header.");
+      for (int i = 0; i < atoms; ++i)
+        if (!std::getline(input, line)) PRINT_INPUT_ERROR("Incomplete batch xyz frame.");
+      if (inputs.size() >= static_cast<size_t>(INT_MAX)) PRINT_INPUT_ERROR("Too many batch xyz frames.");
+      std::ostringstream directory;
+      directory << path << ".frames/frame_" << std::setfill('0') << std::setw(6) << inputs.size() + 1;
+      inputs.push_back({path, directory.str(), offset, atoms});
+    }
+  }
+  if (inputs.empty()) PRINT_INPUT_ERROR("No batch structures found.");
+  return inputs;
+}
+
+void initialize_batch_frame(
+  const RunInput& run_input, const BatchInput& input, int& has_velocity, int& number_of_types,
+  Box& box, std::vector<Group>& group, Atom& atom)
+{
+  std::string potential = get_filename_potential(run_input);
+  std::vector<std::string> symbols = get_atom_symbols(potential);
+  read_one_xyz(input.xyz_path, symbols, has_velocity, number_of_types, box, group, atom, input.offset);
+  for (int m = 0; m < group.size(); ++m) {
+    group[m].find_size(atom.number_of_atoms, m);
+    group[m].find_contents(atom.number_of_atoms);
+  }
+  find_type_size(atom.number_of_atoms, number_of_types, atom.cpu_type, atom.cpu_type_size);
 }
 
 void initialize_position(

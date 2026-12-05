@@ -28,6 +28,10 @@ class Integrate
 {
 private:
   std::unique_ptr<Ensemble> ensemble_;
+  GPU_Vector<Box> pimd_batch_boxes_;
+  bool pimd_replica_seeded_ = false;
+  unsigned long long pimd_replica_seed_ = 0;
+  std::string pimd_rng_state_;
 
   EnsembleType type = EnsembleType::UNKNOWN;
   int fixed_group = -1; // ID of the group in which the atoms will be fixed
@@ -63,6 +67,13 @@ private:
   void apply_pimd_options_();
 
 public:
+  void set_pimd_replica_seed(unsigned long long seed);
+  std::string get_pimd_rng_state();
+  void set_pimd_rng_state(const std::string& state);
+  void pimd_batch_initialize_boxes(const std::vector<Box*>& boxes);
+  Box* pimd_batch_device_boxes() { return pimd_batch_boxes_.data(); }
+  static void pimd_batch_compute1(double, int, int, const std::vector<Group>&, const std::vector<Integrate*>&, const std::vector<Atom*>&, const std::vector<Box*>&, const std::vector<GPU_Vector<double>*>&);
+  static void pimd_batch_compute2(double, int, int, const std::vector<Group>&, const std::vector<Integrate*>&, const std::vector<Atom*>&, const std::vector<Box*>&, const std::vector<GPU_Vector<double>*>&, bool, Force&);
   bool has_ensemble() const;
   Ensemble* get_ensemble();
   EnsembleType get_type() const;

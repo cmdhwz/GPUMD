@@ -2329,4 +2329,79 @@ void DP::compute(
     return;
   }
 }
+static __global__ void dp_wrap_reference_frame(int n, Box box, double* position)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || (!box.pbc_x && !box.pbc_y && !box.pbc_z)) return;
+  const double x = position[i], y = position[i+n], z = position[i+2*n];
+  double sx = box.cpu_h[9]*x + box.cpu_h[10]*y + box.cpu_h[11]*z;
+  double sy = box.cpu_h[12]*x + box.cpu_h[13]*y + box.cpu_h[14]*z;
+  double sz = box.cpu_h[15]*x + box.cpu_h[16]*y + box.cpu_h[17]*z;
+  if (box.pbc_x) sx -= floor(sx);
+  if (box.pbc_y) sy -= floor(sy);
+  if (box.pbc_z) sz -= floor(sz);
+  position[i] = box.cpu_h[0]*sx + box.cpu_h[1]*sy + box.cpu_h[2]*sz;
+  position[i+n] = box.cpu_h[3]*sx + box.cpu_h[4]*sy + box.cpu_h[5]*sz;
+  position[i+2*n] = box.cpu_h[6]*sx + box.cpu_h[7]*sy + box.cpu_h[8]*sz;
+}
+
+bool DP::compute_frame_reference(
+  const std::vector<Box>& boxes, const std::vector<int>& offsets,
+  const GPU_Vector<int>& type, const GPU_Vector<double>& position,
+  GPU_Vector<double>& potential, GPU_Vector<double>& force, GPU_Vector<double>& virial)
+{
+  const int total = static_cast<int>(type.size());
+  if (boxes.empty() || offsets.size() != boxes.size() + 1 || offsets.front() != 0 ||
+      offsets.back() != total || position.size() != size_t(total) * 3 ||
+      potential.size() != size_t(total) || force.size() != size_t(total) * 3 ||
+      virial.size() != size_t(total) * 9) return false;
+  for (size_t b = 0; b < boxes.size(); ++b) {
+    const int base = offsets[b], n = offsets[b + 1] - base;
+    if (n <= 0 || base < 0 || offsets[b + 1] > total) return false;
+  }
+  const bool saved_frame_virial_requested = frame_virial_requested_;
+  frame_virial_requested_ = false;
+  frame_virial_frames_ = 0;
+  for (size_t b = 0; b < boxes.size(); ++b) {
+    const int base = offsets[b], n = offsets[b + 1] - base;
+    if (frame_type.size() != static_cast<size_t>(n)) {
+      frame_type.resize(n);
+      frame_position.resize(size_t(n) * 3);
+      frame_energy.resize(n);
+      frame_force.resize(size_t(n) * 3);
+      frame_atomic_virial.resize(size_t(n) * 9);
+    }
+    CHECK(gpuMemcpy(frame_type.data(), type.data() + base, sizeof(int) * n, gpuMemcpyDeviceToDevice));
+    for (int c = 0; c < 3; ++c)
+      CHECK(gpuMemcpy(frame_position.data() + c * n, position.data() + c * total + base,
+                      sizeof(double) * n, gpuMemcpyDeviceToDevice));
+    Box frame_box = boxes[b];
+    if (dp_neighbor.NN.size() != static_cast<size_t>(n)) {
+      dp_neighbor.initialize(rc, n, MAX_NEIGH_NUM_DP, true);
+      dp_NN_local.resize(n);
+      dp_NL_local.resize(dp_neighbor.NL.size());
+      dp_box_valid_ = false;
+    }
+    dp_wrap_reference_frame<<<(n - 1) / BLOCK_SIZE_FORCE + 1, BLOCK_SIZE_FORCE>>>(
+      n, frame_box, frame_position.data());
+    GPU_CHECK_KERNEL
+    compute(frame_box, frame_type, frame_position, frame_energy, frame_force, frame_atomic_virial);
+    CHECK(gpuMemcpy(potential.data() + base, frame_energy.data(), sizeof(double) * n, gpuMemcpyDeviceToDevice));
+    for (int c = 0; c < 3; ++c)
+      CHECK(gpuMemcpy(force.data() + c * total + base, frame_force.data() + c * n,
+                      sizeof(double) * n, gpuMemcpyDeviceToDevice));
+    for (int c = 0; c < 9; ++c)
+      CHECK(gpuMemcpy(virial.data() + c * total + base, frame_atomic_virial.data() + c * n,
+                      sizeof(double) * n, gpuMemcpyDeviceToDevice));
+  }
+  frame_virial_requested_ = saved_frame_virial_requested;
+  return true;
+}
+
+#ifndef USE_HIP
+#include "dp_batch.cuh"
+#else
+bool DP::compute_frame_batch(const std::vector<Box>&, const std::vector<int>&, const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&, const Box*, int, bool) { return false; }
+#endif
+
 #endif

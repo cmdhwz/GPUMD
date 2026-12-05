@@ -1704,6 +1704,11 @@ void Neighbor::initialize(const double rc, const int num_atoms, const int num_ne
 {
   dp_precision_ = dp_precision;
   reference_positions_valid = false;
+  if (x0.size() != 0 && x0.size() != static_cast<size_t>(num_atoms)) {
+    x0.resize(num_atoms);
+    y0.resize(num_atoms);
+    z0.resize(num_atoms);
+  }
   const double rc_plus_skin = rc + skin;
   const int MN = num_neighbors * rc_plus_skin * rc_plus_skin * rc_plus_skin / (rc * rc * rc);
   NN.resize(num_atoms);

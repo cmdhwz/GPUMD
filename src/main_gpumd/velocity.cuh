@@ -35,6 +35,8 @@ public:
     int seed);
 
   void correct_velocity(const int step, const std::vector<Group>& group, Atom& atom);
+  void initialize_batch_cpu(double initial_temperature, Atom& atom,
+    unsigned long long seed, int trajectory_id);
 
   void finalize();
 

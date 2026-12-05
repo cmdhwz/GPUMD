@@ -34,6 +34,8 @@ References for implementation:
 #include "utilities/read_file.cuh"
 #include <algorithm>
 #include <cassert>
+#include <cstring>
+#include <sstream>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -110,8 +112,55 @@ static __global__ void gpu_find_ring_polymer_energy(
 
 } // namespace
 
+static __global__ void initialize_pimd_replica_states(gpurandState* state, int n_atoms, unsigned long long seed)
+{
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < n_atoms) gpurand_init(seed, n, 0, &state[n]);
+}
+
+std::string Ensemble_PIMD::get_rng_state()
+{
+  std::ostringstream out;
+  out << number_of_atoms << ' ' << sizeof(gpurandState) << ' ' << rng << '\n';
+  std::vector<gpurandState> states(number_of_atoms);
+  curand_states.copy_to_host(states.data());
+  std::string result = out.str();
+  result.append(reinterpret_cast<const char*>(states.data()), states.size() * sizeof(gpurandState));
+  return result;
+}
+
+void Ensemble_PIMD::set_rng_state(const std::string& state)
+{
+  const size_t split = state.find('\n');
+  if (split == std::string::npos) PRINT_INPUT_ERROR("Invalid PIMD random state.");
+  std::istringstream in(state.substr(0, split));
+  int n; size_t bytes;
+  if (!(in >> n >> bytes >> rng) || n != number_of_atoms || bytes != sizeof(gpurandState) ||
+      state.size() - split - 1 != static_cast<size_t>(n) * bytes)
+    PRINT_INPUT_ERROR("Incompatible PIMD random state.");
+  std::vector<gpurandState> states(n);
+  std::memcpy(states.data(), state.data() + split + 1, n * bytes);
+  curand_states.copy_from_host(states.data());
+}
+
+void Ensemble_PIMD::set_pressure_ramp(const std::vector<double>& stop)
+{
+  if (stop.size() != static_cast<size_t>(num_target_pressure_components))
+    PRINT_INPUT_ERROR("Invalid PIMD pressure ramp.");
+  pressure_ramp_ = true;
+  for (size_t i = 0; i < stop.size(); ++i) {
+    pressure_start_[i] = target_pressure[i];
+    pressure_stop_[i] = stop[i] / PRESSURE_UNIT_CONVERSION;
+  }
+}
+
 void Ensemble_PIMD::initialize_rng()
 {
+  if (replica_seeded_) {
+    std::seed_seq seeds{static_cast<unsigned int>(replica_seed_), static_cast<unsigned int>(replica_seed_ >> 32)};
+    rng.seed(seeds);
+    return;
+  }
 #ifdef DEBUG
   rng = std::mt19937(12345678);
 #else
@@ -472,7 +521,11 @@ void Ensemble_PIMD::initialize(Atom& atom)
 
   curand_states.resize(number_of_atoms);
   int grid_size = (number_of_atoms - 1) / 128 + 1;
-  initialize_curand_states<<<grid_size, 128>>>(curand_states.data(), number_of_atoms, rand());
+  if (replica_seeded_) {
+    initialize_pimd_replica_states<<<grid_size, 128>>>(curand_states.data(), number_of_atoms, replica_seed_);
+  } else {
+    initialize_curand_states<<<grid_size, 128>>>(curand_states.data(), number_of_atoms, rand());
+  }
   GPU_CHECK_KERNEL
   free_ring_polymer_propagator_initialized_ = false;
 }
@@ -1169,8 +1222,16 @@ gpu_find_thermo(const double volume, const double NkBT, const double* g_sum_1024
   }
 }
 
+static double pimd_pressure_gaussian(std::mt19937& rng, bool independent)
+{
+  if (!independent) return gasdev(rng);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  return normal(rng);
+}
+
 static void cpu_pressure_orthogonal(
   std::mt19937& rng,
+  const bool independent,
   const bool use_scr_barostat,
   Box& box,
   double target_temperature,
@@ -1188,7 +1249,7 @@ static void cpu_pressure_orthogonal(
     scale_factor[0] = scale_factor_Berendsen;
     if (use_scr_barostat) {
       const double scale_factor_stochastic =
-        sqrt(2.0 * p_coupling[0] * K_B * target_temperature / volume) * gasdev(rng);
+        sqrt(2.0 * p_coupling[0] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
       scale_factor[0] += scale_factor_stochastic;
     }
     box.cpu_h[0] *= scale_factor[0];
@@ -1201,7 +1262,7 @@ static void cpu_pressure_orthogonal(
     scale_factor[1] = scale_factor_Berendsen;
     if (use_scr_barostat) {
       const double scale_factor_stochastic =
-        sqrt(2.0 * p_coupling[1] * K_B * target_temperature / volume) * gasdev(rng);
+        sqrt(2.0 * p_coupling[1] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
       scale_factor[1] += scale_factor_stochastic;
     }
     box.cpu_h[4] *= scale_factor[1];
@@ -1214,7 +1275,7 @@ static void cpu_pressure_orthogonal(
     scale_factor[2] = scale_factor_Berendsen;
     if (use_scr_barostat) {
       const double scale_factor_stochastic =
-        sqrt(2.0 * p_coupling[2] * K_B * target_temperature / volume) * gasdev(rng);
+        sqrt(2.0 * p_coupling[2] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
       scale_factor[2] += scale_factor_stochastic;
     }
     box.cpu_h[8] *= scale_factor[2];
@@ -1226,6 +1287,7 @@ static void cpu_pressure_orthogonal(
 
 static void cpu_pressure_isotropic(
   std::mt19937& rng,
+  const bool independent,
   const bool use_scr_barostat,
   Box& box,
   double target_temperature,
@@ -1243,7 +1305,7 @@ static void cpu_pressure_isotropic(
   if (use_scr_barostat) {
     const double scale_factor_stochastic =
       sqrt(0.666666666666667 * p_coupling[0] * K_B * target_temperature / box.get_volume()) *
-      gasdev(rng);
+      pimd_pressure_gaussian(rng, independent);
     scale_factor += scale_factor_stochastic;
   }
   box.cpu_h[0] *= scale_factor;
@@ -1254,6 +1316,7 @@ static void cpu_pressure_isotropic(
 
 static void cpu_pressure_triclinic(
   std::mt19937& rng,
+  const bool independent,
   const bool use_scr_barostat,
   Box& box,
   double target_temperature,
@@ -1273,15 +1336,15 @@ static void cpu_pressure_triclinic(
   mu[7] = mu[5] = -p_coupling[3] * (p0[3] - p[5]); // yz
   if (use_scr_barostat) {
     const double volume = box.get_volume();
-    mu[0] += sqrt(2.0 * p_coupling[0] * K_B * target_temperature / volume) * gasdev(rng);
-    mu[4] += sqrt(2.0 * p_coupling[1] * K_B * target_temperature / volume) * gasdev(rng);
-    mu[8] += sqrt(2.0 * p_coupling[2] * K_B * target_temperature / volume) * gasdev(rng);
+    mu[0] += sqrt(2.0 * p_coupling[0] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
+    mu[4] += sqrt(2.0 * p_coupling[1] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
+    mu[8] += sqrt(2.0 * p_coupling[2] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
     const double noise_yz =
-      sqrt(p_coupling[3] * K_B * target_temperature / volume) * gasdev(rng);
+      sqrt(p_coupling[3] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
     const double noise_xz =
-      sqrt(p_coupling[4] * K_B * target_temperature / volume) * gasdev(rng);
+      sqrt(p_coupling[4] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
     const double noise_xy =
-      sqrt(p_coupling[5] * K_B * target_temperature / volume) * gasdev(rng);
+      sqrt(p_coupling[5] * K_B * target_temperature / volume) * pimd_pressure_gaussian(rng, independent);
     mu[5] += noise_yz;
     mu[7] += noise_yz;
     mu[2] += noise_xz;
@@ -1484,6 +1547,11 @@ void Ensemble_PIMD::compute2(
   GPU_Vector<double>& thermo,
   Force& force)
 {
+  if (pressure_ramp_) {
+    const double fraction = double(step) / number_of_steps;
+    for (int i = 0; i < num_target_pressure_components; ++i)
+      target_pressure[i] = pressure_start_[i] + fraction * (pressure_stop_[i] - pressure_start_[i]);
+  }
   omega_n = number_of_beads * K_B * temperature / HBAR;
   update_eco_modes();
   update_free_ring_polymer_propagator_(time_step);
@@ -1503,6 +1571,9 @@ void Ensemble_PIMD::compute2(
   gpu_apply_pbc<<<(number_of_atoms - 1) / 64 + 1, 64>>>(
     box, number_of_atoms, number_of_beads, position_beads.data());
   GPU_CHECK_KERNEL
+
+  // Only the batch driver can request this on fixed-cell steps without consumers.
+  if (batch_skip_thermo_ && num_target_pressure_components == 0) return;
 
   const dim3 average_block(PIMD_ATOM_TILE, number_of_beads);
   const dim3 average_grid((number_of_atoms - 1) / PIMD_ATOM_TILE + 1);
@@ -1555,6 +1626,7 @@ void Ensemble_PIMD::compute2(
     double scale_factor;
     cpu_pressure_isotropic(
       rng,
+      replica_seeded_,
       use_scr_barostat,
       box,
       temperature,
@@ -1573,6 +1645,7 @@ void Ensemble_PIMD::compute2(
     double scale_factor[3];
     cpu_pressure_orthogonal(
       rng,
+      replica_seeded_,
       use_scr_barostat,
       box,
       temperature,
@@ -1593,6 +1666,7 @@ void Ensemble_PIMD::compute2(
     double mu[9];
     cpu_pressure_triclinic(
       rng,
+      replica_seeded_,
       use_scr_barostat,
       box,
       temperature,

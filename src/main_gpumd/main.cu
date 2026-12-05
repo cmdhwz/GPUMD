@@ -14,6 +14,7 @@
 */
 
 #include "deposition.cuh"
+#include "pimd_batch.cuh"
 #include "run.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
@@ -42,13 +43,15 @@ int main(int argc, char* argv[])
 
   RunInput run_input("run.in");
   Deposition deposition;
-  if (!deposition.has_deposition(run_input)) {
-    Run run(run_input);
-  } else {
-    deposition.initialize(run_input);
-    for (int i = 0; i < deposition.num_subruns; ++i) {
-      RunInput subrun_input = deposition.prepare_subrun(i);
-      Run run(subrun_input);
+  if (!execute_pimd_batch(run_input)) {
+    if (!deposition.has_deposition(run_input)) {
+      Run run(run_input);
+    } else {
+      deposition.initialize(run_input);
+      for (int i = 0; i < deposition.num_subruns; ++i) {
+        RunInput subrun_input = deposition.prepare_subrun(i);
+        Run run(subrun_input);
+      }
     }
   }
 
