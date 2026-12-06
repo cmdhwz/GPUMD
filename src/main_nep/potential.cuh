@@ -25,11 +25,12 @@ struct TrainingReport
 {
   int generation;
   int batch;
-  float total;
-  float l1;
-  float l2;
+  double total;
+  double l1;
+  double l2;
   float* parameters;
   std::string checkpoint;
+  std::string alternative;
 };
 
 class Potential
@@ -49,9 +50,12 @@ public:
   // Evaluate candidate parameter vectors stored contiguously on the host. The model
   // owns intermediate losses; accumulate_fitness adds them after common regularization.
   virtual void evaluate(int batch, const float* population) = 0;
-  virtual void accumulate_fitness(float* fitness_total) = 0;
+  virtual bool supports_device_population() const { return false; }
+  virtual void evaluate_device(int batch, const float* population) {}
+  virtual void accumulate_fitness(double* fitness_total) = 0;
   virtual void print_training_header() = 0;
   virtual void report_error(const TrainingReport& report) = 0;
+  virtual void apply_training_energy_bias(int candidate, float* parameters) const {}
   virtual void predict(float* parameters) = 0;
 };
 

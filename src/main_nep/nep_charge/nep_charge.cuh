@@ -66,20 +66,30 @@ public:
   };
 
   struct NEP_Charge_Data {
+    struct KpointCache {
+      const Dataset* dataset;
+      std::vector<int> offsets;
+      std::vector<float> kx, ky, kz, G;
+    };
     GPU_Vector<float> descriptors;       // descriptors
     GPU_Vector<float> charge_derivative; // derivative of charge with respect to descriptor
     GPU_Vector<float> Fp;                // derivative of energy with respect to descriptor
     GPU_Vector<float> sum_fxyz;
     GPU_Vector<float> parameters; // parameters to be optimized
+    const float* active_parameters = nullptr;
     GPU_Vector<float> kx;
     GPU_Vector<float> ky;
     GPU_Vector<float> kz;
     GPU_Vector<float> G;
     GPU_Vector<float> S_real;
     GPU_Vector<float> S_imag;
+    GPU_Vector<double> reciprocal_energy;
+    GPU_Vector<float> reciprocal_virial;
     GPU_Vector<float> D_real;
     GPU_Vector<int> kpoint_offset;
     const Dataset* kpoint_dataset = nullptr;
+    std::vector<KpointCache> kpoint_cache;
+    size_t kpoint_cache_bytes = 0;
   };
 
   struct Charge_Para {
@@ -92,9 +102,14 @@ public:
   int prepare_data() override;
   void prepare_training() override;
   void evaluate(int batch, const float* population) override;
-  void accumulate_fitness(float* fitness_total) override;
+  bool supports_device_population() const override;
+  void evaluate_device(int batch, const float* population) override;
+  void accumulate_fitness(double* fitness_total) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
+  void apply_training_energy_bias(int candidate, float* parameters) const override {
+    energy_loss.apply_training_energy_bias(candidate, model_parameters->number_of_variables_ann - 1, parameters);
+  }
   void predict(float* parameters) override;
   Parameters& get_parameters() override { return *model_parameters; }
 
@@ -109,21 +124,51 @@ public:
 
 private:
   void configure(NEP_Charge_Parameters& para);
+  NEP_Neighbor& select_neighbor(NEP_Charge_Parameters& para, Dataset& data, int device_id);
+  size_t fallback_neighbor_bytes(int device_id) const;
+  bool cache_fits(size_t needed, int device_id) const;
+  void apply_zbl(Dataset& data, const NEP_Neighbor& neighbors);
+  void evaluate_population(int batch, const float* population, bool device_population);
   void initialize(NEP_Charge_Parameters& para, int N, int Nc, int deviceCount);
   void find_force(
     NEP_Charge_Parameters& para,
     const float* parameters,
     std::vector<Dataset>& dataset,
     bool calculate_q_scaler,
-    int deviceCount);
+    int deviceCount, bool device_parameters = false);
   std::unique_ptr<NEP_Charge_Parameters> model_parameters;
   std::unique_ptr<NEP_Training> training;
   NEP_Energy_Loss energy_loss;
   NEP_Batch_Data<NEP_Charge_Dataset> charge_data;
   EnergyDifference energy_difference;
-  std::vector<float> fitness_charge;
-  std::vector<float> fitness_bec;
+  std::vector<double> fitness_charge;
+  std::vector<double> fitness_bec;
   NEP_Neighbor neighbor[16];
+  struct NeighborCacheEntry {
+    int device;
+    const Dataset* dataset;
+    std::unique_ptr<NEP_Neighbor> neighbor;
+    std::unique_ptr<GPU_Vector<float>> erfc_r, f2_coeff;
+    std::unique_ptr<GPU_Vector<float>> zbl_force, zbl_virial;
+    std::unique_ptr<GPU_Vector<double>> zbl_energy;
+    bool coefficients_attempted = false;
+    bool zbl_attempted = false;
+    ~NeighborCacheEntry() {
+      int previous = device;
+      CHECK(gpuGetDevice(&previous));
+      CHECK(gpuSetDevice(device));
+      erfc_r.reset();
+      f2_coeff.reset();
+      zbl_force.reset();
+      zbl_virial.reset();
+      zbl_energy.reset();
+      neighbor.reset();
+      CHECK(gpuSetDevice(previous));
+    }
+  };
+  std::vector<std::unique_ptr<NeighborCacheEntry>> neighbor_cache[16];
+  std::vector<const Dataset*> uncached_neighbors[16];
+  bool cache_training_data = false;
   ParaMB paramb;
   ANN annmb[16];
   NEP_Charge_Data nep_data[16];
@@ -172,6 +217,7 @@ private:
   void initialize_compiled_kernel(const NEP_Charge_Parameters& para);
   void bind_parameters(const float* parameters, ANN& ann);
   void prepare_kpoints(Dataset& dataset, int device_id);
+  void ensure_kpoint_capacity(size_t capacity, int device_id);
   void compute_descriptors(
     const ANN& ann, const Dataset& data, const NEP_Neighbor& neighbors,
     NEP_Charge_Data& storage);

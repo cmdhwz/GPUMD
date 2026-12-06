@@ -41,15 +41,16 @@ static __global__ void find_structure_factor(
   const int kpoint_begin = g_kpoint_offset[blockIdx.x];
   const int num_kpoints = g_kpoint_offset[blockIdx.x + 1] - kpoint_begin;
 
-  for (int nk = threadIdx.x; nk < num_kpoints; nk += blockDim.x) {
+  for (int nk = threadIdx.x + blockIdx.y * blockDim.x; nk < num_kpoints;
+       nk += blockDim.x * gridDim.y) {
     const int nc_nk = kpoint_begin + nk;
     float S_real = 0.0f;
     float S_imag = 0.0f;
     for (int n = N1; n < N2; ++n) {
       float kr = g_kx[nc_nk] * g_x[n] + g_ky[nc_nk] * g_y[n] + g_kz[nc_nk] * g_z[n];
       const float weight = g_weight[n];
-      float sin_kr = sin(kr);
-      float cos_kr = cos(kr);
+      float sin_kr, cos_kr;
+      sincosf(kr, &sin_kr, &cos_kr);
       S_real += weight * cos_kr;
       S_imag -= weight * sin_kr;
     }
@@ -68,11 +69,11 @@ static __global__ void zero_total_charge(
   int tid = threadIdx.x;
   int N1 = Na_sum[blockIdx.x];
   int N2 = N1 + Na[blockIdx.x];
-  int number_of_batches = (N2 - N1 - 1) / 1024 + 1;
-  __shared__ float s_charge[1024];
+  int number_of_batches = (N2 - N1 - 1) / blockDim.x + 1;
+  __shared__ float s_charge[256];
   float charge = 0.0f;
   for (int batch = 0; batch < number_of_batches; ++batch) {
-    int n = tid + batch * 1024 + N1;
+    int n = tid + batch * blockDim.x + N1;
     if (n < N2) {
       charge += g_charge[n];
     }
@@ -88,7 +89,7 @@ static __global__ void zero_total_charge(
   }
 
   for (int batch = 0; batch < number_of_batches; ++batch) {
-    int n = tid + batch * 1024 + N1;
+    int n = tid + batch * blockDim.x + N1;
     if (n < N2) {
       g_charge_shifted[n] = g_charge[n] + (g_charge_ref[blockIdx.x] - s_charge[0]) / (N2 - N1);
     }
@@ -97,7 +98,7 @@ static __global__ void zero_total_charge(
 
 // Per-structure mean subtraction of D_real for training.
 // Chain rule correction for zero_total_charge (see MD-side comment for derivation).
-// Launch: <<<Nc, 1024>>>
+// Launch: <<<Nc, 256>>>
 static __global__ void zero_mean_D_real_train(
   const int* Na,
   const int* Na_sum,
@@ -106,11 +107,11 @@ static __global__ void zero_mean_D_real_train(
   int tid = threadIdx.x;
   int N1 = Na_sum[blockIdx.x];
   int N2 = N1 + Na[blockIdx.x];
-  int number_of_batches = (N2 - N1 - 1) / 1024 + 1;
-  __shared__ double s_sum[1024];
+  int number_of_batches = (N2 - N1 - 1) / blockDim.x + 1;
+  __shared__ double s_sum[256];
   double sum = 0.0;
   for (int batch = 0; batch < number_of_batches; ++batch) {
-    int n = tid + batch * 1024 + N1;
+    int n = tid + batch * blockDim.x + N1;
     if (n < N2) {
       sum += (double)g_D_real[n];
     }
@@ -127,7 +128,7 @@ static __global__ void zero_mean_D_real_train(
 
   float mean_D = (float)(s_sum[0] / (N2 - N1));
   for (int batch = 0; batch < number_of_batches; ++batch) {
-    int n = tid + batch * 1024 + N1;
+    int n = tid + batch * blockDim.x + N1;
     if (n < N2) {
       g_D_real[n] -= mean_D;
     }
@@ -299,7 +300,7 @@ static __global__ void find_force_vdw_long_range(
 
 void enforce_nep_total_charge(Dataset& dataset, NEP_Charge_Dataset& charge_dataset)
 {
-  zero_total_charge<<<dataset.Nc, 1024>>>(
+  zero_total_charge<<<dataset.Nc, 256>>>(
     dataset.Na.data(), dataset.Na_sum.data(), charge_dataset.charge_ref_gpu.data(),
     charge_dataset.charge.data(), charge_dataset.charge_shifted.data());
   GPU_CHECK_KERNEL
@@ -307,14 +308,14 @@ void enforce_nep_total_charge(Dataset& dataset, NEP_Charge_Dataset& charge_datas
 
 void subtract_nep_charge_derivative_mean(const Dataset& dataset, float* D_real)
 {
-  zero_mean_D_real_train<<<dataset.Nc, 1024>>>(
+  zero_mean_D_real_train<<<dataset.Nc, 256>>>(
     dataset.Na.data(), dataset.Na_sum.data(), D_real);
   GPU_CHECK_KERNEL
 }
 
 void initialize_nep_bec(Dataset& dataset, NEP_Charge_Dataset& charge_dataset)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (dataset.N - 1) / block_size + 1;
   find_bec_diagonal<<<grid_size, block_size>>>(
     dataset.N, charge_dataset.charge_shifted.data(), charge_dataset.bec.data());
@@ -323,7 +324,7 @@ void initialize_nep_bec(Dataset& dataset, NEP_Charge_Dataset& charge_dataset)
 
 void scale_nep_bec(Dataset& dataset, NEP_Charge_Dataset& charge_dataset, const float* sqrt_epsilon_inf)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (dataset.N - 1) / block_size + 1;
   scale_bec<<<grid_size, block_size>>>(dataset.N, sqrt_epsilon_inf, charge_dataset.bec.data());
   GPU_CHECK_KERNEL
@@ -336,7 +337,8 @@ void compute_nep_structure_factor(
   const float* kx, const float* ky, const float* kz,
   float* S_real, float* S_imag)
 {
-  find_structure_factor<<<dataset.Nc, 1024>>>(
+  const dim3 grid(dataset.Nc, 4);
+  find_structure_factor<<<grid, 256>>>(
     dataset.Na.data(), dataset.Na_sum.data(), weights,
     dataset.r.data(), dataset.r.data() + dataset.N, dataset.r.data() + dataset.N * 2,
     kpoint_offset, kx, ky, kz, S_real, S_imag);

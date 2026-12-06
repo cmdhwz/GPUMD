@@ -19,6 +19,7 @@
 #include "utilities/read_file.cuh"
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 Parameters::Parameters()
 {
@@ -40,6 +41,7 @@ Parameters::Parameters()
   save_potential = 100000;     // write checkpoint nep.txt files at these intervals
   save_potential_format = 1;   // include time stamp in checkpoint names
   save_potential_restart = 0;  // do not write checkpoint restart files by default
+  predict_interval = 1000;
   output_interval = 100;       // write loss.out, nep.txt, nep.restart (and related output) every N generations
   initial_para = 1.0f;
   sigma0 = 0.1f;
@@ -63,6 +65,26 @@ bool Parameters::parse_keyword(const char** param, int num_param)
     parse_lambda_2(param, num_param);
   } else if (strcmp(param[0], "batch") == 0) {
     parse_batch(param, num_param);
+  } else if (strcmp(param[0], "snes_antithetic") == 0) {
+    if (num_param != 2 || !is_valid_int(param[1], &snes_antithetic) || snes_antithetic < 0 || snes_antithetic > 2) {
+      PRINT_INPUT_ERROR("snes_antithetic must be 0, 1 or 2.");
+    }
+  } else if (strcmp(param[0], "output_mean_ema") == 0) {
+    if (num_param != 2 || !is_valid_int(param[1], &output_mean_ema) || output_mean_ema < 0 || output_mean_ema > 1) {
+      PRINT_INPUT_ERROR("output_mean_ema must be 0 or 1.");
+    }
+  } else if (strcmp(param[0], "eta_mu") == 0) {
+    double value;
+    if (num_param != 2 || !is_valid_real(param[1], &value) || !std::isfinite(value) || value <= 0 || value > std::numeric_limits<float>::max() || static_cast<float>(value) == 0.0f) {
+      PRINT_INPUT_ERROR("eta_mu must be positive and representable as float.");
+    }
+    eta_mu = static_cast<float>(value);
+  } else if (strcmp(param[0], "ema_beta") == 0) {
+    double value;
+    if (num_param != 2 || !is_valid_real(param[1], &value) || !std::isfinite(value) || value < 0 || value >= 1 || static_cast<float>(value) >= 1.0f) {
+      PRINT_INPUT_ERROR("ema_beta must be in [0, 1) when represented as float.");
+    }
+    ema_beta = static_cast<float>(value);
   } else if (strcmp(param[0], "population") == 0) {
     parse_population(param, num_param);
   } else if (strcmp(param[0], "seed") == 0) {
@@ -71,6 +93,10 @@ bool Parameters::parse_keyword(const char** param, int num_param)
     parse_generation(param, num_param);
   } else if (strcmp(param[0], "save_potential") == 0) {
     parse_save_potential(param, num_param);
+  } else if (strcmp(param[0], "predict_interval") == 0) {
+    if (num_param != 2 || !is_valid_int(param[1], &predict_interval) || predict_interval < 0) {
+      PRINT_INPUT_ERROR("predict_interval should be a non-negative integer.");
+    }
   } else if (strcmp(param[0], "output_interval") == 0) {
     parse_output_interval(param, num_param);
   } else if (strcmp(param[0], "initial_para") == 0) {

@@ -19,6 +19,7 @@ Get the fitness
 
 #include "fitness.cuh"
 #include "parameters.cuh"
+#include "qnep_profile.cuh"
 #include "utilities/error.cuh"
 #include <cmath>
 #include <ctime>
@@ -27,6 +28,14 @@ Fitness::Fitness(Potential& potential) : potential(potential)
 {
   Parameters& para = potential.get_parameters();
   num_batches = potential.prepare_data();
+  int a = num_batches, b = para.output_interval;
+  while (b != 0) {
+    int remainder = a % b;
+    a = b;
+    b = remainder;
+  }
+  batch_phase_count = a;
+  batch_phase_span = static_cast<long long>(num_batches / a) * para.output_interval;
   if (para.prediction == 0) {
     fitness_L1.resize(para.population_size * (para.num_types + 1));
     fitness_L2.resize(para.population_size * (para.num_types + 1));
@@ -43,21 +52,32 @@ void Fitness::print_training_header()
   potential.print_training_header();
 }
 
+int Fitness::select_batch(int generation) const
+{
+  if (batch_phase_count == 1) return generation % num_batches;
+  // The LCM spans whole epochs and report periods; shifting its phase changes
+  // reported residue classes while preserving each epoch's batch coverage.
+  const long long phase = (generation / batch_phase_span) % batch_phase_count;
+  return (generation % num_batches + phase) % num_batches;
+}
+
 void Fitness::compute(
   const int generation,
   Parameters& para,
   const float* population,
   const float* gpu_population,
   const int* gpu_type_of_variable,
-  float* fitness_total)
+  double* fitness_total)
 {
-  if (generation == 0) {
-    potential.prepare_training();
+  if (potential.supports_device_population()) {
+    potential.evaluate_device(select_batch(generation), gpu_population);
   } else {
-    potential.evaluate(generation % num_batches, population);
+    potential.evaluate(select_batch(generation), population);
   }
-  regularize(para, gpu_population, gpu_type_of_variable, fitness_total);
-  potential.accumulate_fitness(fitness_total);
+  if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
+  { QnepProfileScope profile("loss_reduce");
+    regularize(para, gpu_population, gpu_type_of_variable, fitness_total);
+    potential.accumulate_fitness(fitness_total); }
 }
 
 static __global__ void gpu_find_L1_L2(
@@ -66,13 +86,13 @@ static __global__ void gpu_find_L1_L2(
   const int g_type,
   const int* g_type_of_variable,
   const float* g_population,
-  float* gpu_cost_L1reg,
-  float* gpu_cost_L2reg)
+  double* gpu_cost_L1reg,
+  double* gpu_cost_L2reg)
 {
   int bid = blockIdx.x;
   int tid = threadIdx.x;
-  __shared__ float s_cost_L1reg[1024];
-  __shared__ float s_cost_L2reg[1024];
+  __shared__ double s_cost_L1reg[1024];
+  __shared__ double s_cost_L2reg[1024];
   s_cost_L1reg[tid] = 0.0f;
   s_cost_L2reg[tid] = 0.0f;
   for (int v = tid; v < number_of_variables; v += blockDim.x) {
@@ -80,7 +100,7 @@ static __global__ void gpu_find_L1_L2(
     if ((g_type_of_variable[v] == g_type) && (g_type != g_num_types) ||
         (g_type_of_variable[v] != g_type) && (g_type == g_num_types))  {
       s_cost_L1reg[tid] += abs(para);
-      s_cost_L2reg[tid] += para * para;
+      s_cost_L2reg[tid] += double(para) * para;
     }
   }
   __syncthreads();
@@ -103,14 +123,14 @@ void Fitness::regularize(
   Parameters& para,
   const float* gpu_population,
   const int* gpu_type_of_variable,
-  float* fitness_total)
+  double* fitness_total)
 {
   const int population_size = para.population_size;
   const int number_of_variables = para.number_of_variables;
   gpuSetDevice(0); // normally use GPU-0
 
   for (int t = 0; t <= para.num_types; ++t) {
-    float num_variables = float(para.number_of_variables) / para.num_types;
+    double num_variables = double(para.number_of_variables) / para.num_types;
     if (t == para.num_types) {
       num_variables = para.number_of_variables;
     }
@@ -129,8 +149,8 @@ void Fitness::regularize(
     gpu_cost_L2reg.copy_to_host(cost_L2reg.data());
 
     for (int p = 0; p < population_size; ++p) {
-      float cost_L1 = para.lambda_1 * cost_L1reg[p] / num_variables;
-      float cost_L2 = para.lambda_2 * sqrt(cost_L2reg[p] / num_variables);
+      double cost_L1 = para.lambda_1 * cost_L1reg[p] / num_variables;
+      double cost_L2 = para.lambda_2 * sqrt(cost_L2reg[p] / num_variables);
       fitness_total[p + t * population_size] = cost_L1 + cost_L2;
       fitness_L1[p + t * population_size] = cost_L1;
       fitness_L2[p + t * population_size] = cost_L2;
@@ -154,26 +174,38 @@ void Fitness::get_save_potential_label(Parameters& para, const int generation, s
 void Fitness::report_error(
   Parameters& para,
   const int generation,
-  const float loss_total,
+  const double loss_total,
   const int best_index,
   float* elite,
   const std::string& checkpoint_base)
 {
   if ((generation + 1) % para.output_interval == 0) {
     int index = para.num_types * para.population_size + best_index;
-    TrainingReport report = {generation, generation % num_batches,
+    TrainingReport report = {generation, select_batch(generation),
                              loss_total, fitness_L1[index], fitness_L2[index], elite, ""};
     if (!checkpoint_base.empty()) {
       report.checkpoint = checkpoint_base + ".txt";
     }
     potential.report_error(report);
   }
-  if ((generation + 1) % 1000 == 0) {
-    predict(elite);
+  if (para.predict_interval > 0 && (generation + 1) % para.predict_interval == 0) {
+    if ((generation + 1) % para.output_interval == 0) {
+      predict(elite);
+    } else {
+      std::vector<float> prediction_parameters(elite, elite + para.number_of_variables);
+      potential.apply_training_energy_bias(best_index, prediction_parameters.data());
+      predict(prediction_parameters.data());
+    }
   }
 }
 
 void Fitness::predict(float* elite)
 {
   potential.predict(elite);
+}
+
+void Fitness::report_alternative(Parameters& para, int generation, float* values, const char* filename)
+{
+  TrainingReport report = {generation, select_batch(generation), 0.0f, 0.0f, 0.0f, values, "", filename};
+  potential.report_error(report);
 }

@@ -34,6 +34,7 @@ static __global__ void bec_radial_jit(
   const int t1 = (NUM_TYPES_JIT == 1) ? 0 : type[n1];
   const int neighbor_number = NN[n1];
 
+  float center_bec[9] = {0.0f};
   for (int i1 = 0; i1 < neighbor_number; ++i1) {
     const int index = NN_sum[n1] + i1;
     const int n2 = NL[index];
@@ -91,15 +92,15 @@ static __global__ void bec_radial_jit(
     const float bec_zy = 0.5f * r12[2] * f12[1];
     const float bec_zz = 0.5f * r12[2] * f12[2];
 
-    atomicAdd(&bec[n1], bec_xx);
-    atomicAdd(&bec[n1 + N], bec_xy);
-    atomicAdd(&bec[n1 + 2 * N], bec_xz);
-    atomicAdd(&bec[n1 + 3 * N], bec_yx);
-    atomicAdd(&bec[n1 + 4 * N], bec_yy);
-    atomicAdd(&bec[n1 + 5 * N], bec_yz);
-    atomicAdd(&bec[n1 + 6 * N], bec_zx);
-    atomicAdd(&bec[n1 + 7 * N], bec_zy);
-    atomicAdd(&bec[n1 + 8 * N], bec_zz);
+    center_bec[0] += bec_xx;
+    center_bec[1] += bec_xy;
+    center_bec[2] += bec_xz;
+    center_bec[3] += bec_yx;
+    center_bec[4] += bec_yy;
+    center_bec[5] += bec_yz;
+    center_bec[6] += bec_zx;
+    center_bec[7] += bec_zy;
+    center_bec[8] += bec_zz;
 
     atomicAdd(&bec[n2], -bec_xx);
     atomicAdd(&bec[n2 + N], -bec_xy);
@@ -111,6 +112,15 @@ static __global__ void bec_radial_jit(
     atomicAdd(&bec[n2 + 7 * N], -bec_zy);
     atomicAdd(&bec[n2 + 8 * N], -bec_zz);
   }
+  atomicAdd(&bec[n1 + 0 * N], center_bec[0]);
+  atomicAdd(&bec[n1 + 1 * N], center_bec[1]);
+  atomicAdd(&bec[n1 + 2 * N], center_bec[2]);
+  atomicAdd(&bec[n1 + 3 * N], center_bec[3]);
+  atomicAdd(&bec[n1 + 4 * N], center_bec[4]);
+  atomicAdd(&bec[n1 + 5 * N], center_bec[5]);
+  atomicAdd(&bec[n1 + 6 * N], center_bec[6]);
+  atomicAdd(&bec[n1 + 7 * N], center_bec[7]);
+  atomicAdd(&bec[n1 + 8 * N], center_bec[8]);
 }
 
 static __global__ void bec_angular_jit(
@@ -151,6 +161,7 @@ static __global__ void bec_angular_jit(
   const int t1 = (NUM_TYPES_JIT == 1) ? 0 : type[n1];
   const int neighbor_number = NN[n1];
 
+  float center_bec[9] = {0.0f};
   for (int i1 = 0; i1 < neighbor_number; ++i1) {
     const int index = NN_sum[n1] + i1;
     const int n2 = NL[index];
@@ -228,15 +239,15 @@ static __global__ void bec_angular_jit(
     const float bec_zy = 0.5f * r12[2] * f12[1];
     const float bec_zz = 0.5f * r12[2] * f12[2];
 
-    atomicAdd(&bec[n1], bec_xx);
-    atomicAdd(&bec[n1 + N], bec_xy);
-    atomicAdd(&bec[n1 + 2 * N], bec_xz);
-    atomicAdd(&bec[n1 + 3 * N], bec_yx);
-    atomicAdd(&bec[n1 + 4 * N], bec_yy);
-    atomicAdd(&bec[n1 + 5 * N], bec_yz);
-    atomicAdd(&bec[n1 + 6 * N], bec_zx);
-    atomicAdd(&bec[n1 + 7 * N], bec_zy);
-    atomicAdd(&bec[n1 + 8 * N], bec_zz);
+    center_bec[0] += bec_xx;
+    center_bec[1] += bec_xy;
+    center_bec[2] += bec_xz;
+    center_bec[3] += bec_yx;
+    center_bec[4] += bec_yy;
+    center_bec[5] += bec_yz;
+    center_bec[6] += bec_zx;
+    center_bec[7] += bec_zy;
+    center_bec[8] += bec_zz;
 
     atomicAdd(&bec[n2], -bec_xx);
     atomicAdd(&bec[n2 + N], -bec_xy);
@@ -248,6 +259,15 @@ static __global__ void bec_angular_jit(
     atomicAdd(&bec[n2 + 7 * N], -bec_zy);
     atomicAdd(&bec[n2 + 8 * N], -bec_zz);
   }
+  atomicAdd(&bec[n1 + 0 * N], center_bec[0]);
+  atomicAdd(&bec[n1 + 1 * N], center_bec[1]);
+  atomicAdd(&bec[n1 + 2 * N], center_bec[2]);
+  atomicAdd(&bec[n1 + 3 * N], center_bec[3]);
+  atomicAdd(&bec[n1 + 4 * N], center_bec[4]);
+  atomicAdd(&bec[n1 + 5 * N], center_bec[5]);
+  atomicAdd(&bec[n1 + 6 * N], center_bec[6]);
+  atomicAdd(&bec[n1 + 7 * N], center_bec[7]);
+  atomicAdd(&bec[n1 + 8 * N], center_bec[8]);
 }
 
 extern "C" int nep_train_launch_bec_radial(
@@ -263,7 +283,7 @@ extern "C" int nep_train_launch_bec_radial(
   const float* charge_derivative,
   float* bec)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (N - 1) / block_size + 1;
   bec_radial_jit<<<grid_size, block_size>>>(
     N, NN_sum, NN, NL, type, x12, y12, z12,

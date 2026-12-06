@@ -27,6 +27,7 @@ https://doi.org/10.1145/2001576.2001692
 #include "potential.cuh"
 #include "parameters.cuh"
 #include "snes.cuh"
+#include "qnep_profile.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include <chrono>
@@ -45,6 +46,10 @@ SNES::SNES(Parameters& para, Potential& potential) : potential(potential)
   maximum_generation = para.maximum_generation;
   number_of_variables = para.number_of_variables;
   population_size = para.population_size;
+  eta_mu = para.eta_mu;
+  antithetic = para.snes_antithetic;
+  output_mean_ema = para.output_mean_ema != 0;
+  ema_beta = para.ema_beta;
   const int N = population_size * number_of_variables;
   int num = number_of_variables / para.num_types;
   eta_sigma = (3.0f + std::log(num * 1.0f)) / (5.0f * sqrt(num * 1.0f)) / 2.0f;
@@ -72,6 +77,10 @@ SNES::SNES(Parameters& para, Potential& potential) : potential(potential)
   potential.initialize_parameters(rng, mu, sigma);
   gpuSetDevice(0); // normally use GPU-0
   gpu_mu.copy_from_host(mu.data());
+  if (output_mean_ema) {
+    gpu_ema_mu.resize(number_of_variables);
+    gpu_ema_mu.copy_from_host(mu.data());
+  }
   gpu_sigma.copy_from_host(sigma.data());
 
   calculate_utility();
@@ -112,9 +121,20 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
   print_line_2();
 
   fitness_function->print_training_header();
+  potential.prepare_training();
 
+  const bool profile_enabled = QnepProfile::instance().is_enabled();
+  const int cold_batch = profile_enabled && maximum_generation > 0 ? fitness_function->select_batch(0) : -1;
+  bool warm_sampled = false;
   for (int n = 0; n < maximum_generation; ++n) {
-    create_population();
+    const bool sample = profile_enabled &&
+      (n == 0 || (!warm_sampled && fitness_function->select_batch(n) == cold_batch));
+    if (sample) {
+      QnepProfile::instance().begin_generation();
+      if (n > 0) warm_sampled = true;
+    }
+    if (sample) CHECK(gpuSetDevice(0));
+    { QnepProfileScope profile_population("population"); create_population(); }
     potential.set_population_mean(gpu_mu.data());
     fitness_function->compute(
       n,
@@ -124,6 +144,7 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
       gpu_type_of_variable.data(),
       fitness_total.data());
 
+    if (sample) QnepProfile::instance().pause();
     sort_population(para);
 
     std::string checkpoint_base;
@@ -132,6 +153,13 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
     }
 
     int best_index = index[para.num_types * population_size];
+    if (potential.supports_device_population() &&
+        ((n + 1) % para.output_interval == 0 ||
+         (para.predict_interval > 0 && (n + 1) % para.predict_interval == 0))) {
+      CHECK(gpuSetDevice(0));
+      gpu_population.copy_to_host(population.data() + number_of_variables * best_index,
+        number_of_variables, number_of_variables * best_index);
+    }
     fitness_function->report_error(
       para,
       n,
@@ -140,10 +168,24 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
       population.data() + number_of_variables * best_index,
       checkpoint_base);
 
-    update_mu_and_sigma();
+    if (output_mean_ema && (n + 1) % para.output_interval == 0) {
+      std::vector<float> copy(number_of_variables);
+      gpu_mu.copy_to_host(copy.data());
+      fitness_function->report_alternative(para, n, copy.data(), "nep_mean.txt");
+      gpu_ema_mu.copy_to_host(copy.data());
+      fitness_function->report_alternative(para, n, copy.data(), "nep_ema.txt");
+    }
+
+    if (sample) QnepProfile::instance().resume();
+    if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
+    {
+      QnepProfileScope profile_update("snes_update");
+      update_mu_and_sigma();
+    }
+    if (sample) QnepProfile::instance().finish(n == 0 ? "cold" : "warm", n + 1, cold_batch);
     if (0 == (n + 1) % para.output_interval) {
       const char* filename = "nep.restart";
-      output_mu_and_sigma(para, filename);
+      output_mu_and_sigma(para, filename, true);
     }
     // Optionally save the nep.restart file at the same time as save_potential
     if (!checkpoint_base.empty() && para.save_potential_restart) {
@@ -173,26 +215,53 @@ static __global__ void gpu_create_population(
   }
 }
 
+static __global__ void gpu_create_antithetic_population(
+  int variables, int paired, int population_size, const float* mu, const float* sigma,
+  gpurandState* states, float* samples, float* population)
+{
+  int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= variables * population_size) return;
+  int candidate = n / variables;
+  if (candidate < paired && (candidate & 1)) return;
+  int v = n % variables;
+  gpurandState state = states[n];
+  float s = gpurand_normal(&state);
+  states[n] = state;
+  samples[n] = s;
+  population[n] = mu[v] + sigma[v] * s;
+  if (candidate < paired) {
+    samples[n + variables] = -s;
+    population[n + variables] = mu[v] - sigma[v] * s;
+  }
+}
+
 void SNES::create_population()
 {
   gpuSetDevice(0); // normally use GPU-0
   const int N = population_size * number_of_variables;
-  gpu_create_population<<<(N - 1) / 128 + 1, 128>>>(
-    N,
-    number_of_variables,
-    gpu_mu.data(),
-    gpu_sigma.data(),
-    curand_states.data(),
-    gpu_s.data(),
-    gpu_population.data());
+  if (antithetic == 0) {
+    gpu_create_population<<<(N - 1) / 128 + 1, 128>>>(
+      N,
+      number_of_variables,
+      gpu_mu.data(),
+      gpu_sigma.data(),
+      curand_states.data(),
+      gpu_s.data(),
+      gpu_population.data());
+  } else {
+    const int paired = antithetic == 2 ? (population_size / 2) * 2 : (population_size / 4) * 2;
+    gpu_create_antithetic_population<<<(N - 1) / 128 + 1, 128>>>(
+      number_of_variables, paired, population_size, gpu_mu.data(), gpu_sigma.data(),
+      curand_states.data(), gpu_s.data(), gpu_population.data());
+  }
   GPU_CHECK_KERNEL
-  gpu_population.copy_to_host(population.data());
+  if (!potential.supports_device_population()) gpu_population.copy_to_host(population.data());
 }
 
-static void insertion_sort(float array[], int index[], int n)
+static void insertion_sort(double array[], int index[], int n)
 {
   for (int i = 1; i < n; i++) {
-    float key = array[i];
+    double key = array[i];
     int j = i - 1;
     while (j >= 0 && array[j] > key) {
       array[j + 1] = array[j];
@@ -222,6 +291,7 @@ static __global__ void gpu_update_mu_and_sigma(
   const int population_size,
   const int number_of_variables,
   const float eta_sigma,
+  const float eta_mu,
   const int* g_type_of_variable,
   const int* g_index,
   const float* g_utility,
@@ -241,9 +311,19 @@ static __global__ void gpu_update_mu_and_sigma(
       gradient_sigma += (s * s - 1.0f) * utility;
     }
     const float sigma = g_sigma[v];
-    g_mu[v] += sigma * gradient_mu;
+    if (eta_mu == 1.0f) {
+      g_mu[v] += sigma * gradient_mu;
+    } else {
+      g_mu[v] += sigma * (eta_mu * gradient_mu);
+    }
     g_sigma[v] = fminf(sigma * exp(eta_sigma * gradient_sigma), 1.0f);
   }
+}
+
+static __global__ void gpu_update_ema(int n, float beta, const float* mu, float* ema)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) ema[i] = beta * ema[i] + (1.0f - beta) * mu[i];
 }
 
 void SNES::update_mu_and_sigma()
@@ -254,6 +334,7 @@ void SNES::update_mu_and_sigma()
     population_size,
     number_of_variables,
     eta_sigma,
+    eta_mu,
     gpu_type_of_variable.data(),
     gpu_index.data(),
     gpu_utility.data(),
@@ -261,12 +342,31 @@ void SNES::update_mu_and_sigma()
     gpu_mu.data(),
     gpu_sigma.data());
   GPU_CHECK_KERNEL;
+  if (output_mean_ema) {
+    gpu_update_ema<<<(number_of_variables - 1) / 128 + 1, 128>>>(
+      number_of_variables, ema_beta, gpu_mu.data(), gpu_ema_mu.data());
+    GPU_CHECK_KERNEL;
+  }
 }
 
-void SNES::output_mu_and_sigma(Parameters& para, const char* filename)
+void SNES::output_mu_and_sigma(Parameters& para, const char* filename, bool log_sigma)
 {
   gpuSetDevice(0); // normally use GPU-0
   gpu_mu.copy_to_host(mu.data());
   gpu_sigma.copy_to_host(sigma.data());
+  const char* names[] = {"ANN", "descriptor c", "charge output"};
+  for (int group = 0; log_sigma && group < 3; ++group) {
+    double sum = 0.0;
+    float lo = 1.0f, hi = 0.0f;
+    int count = 0;
+    for (int i = 0; i < number_of_variables; ++i) {
+      if (para.sigma_groups[i] != group) continue;
+      sum += sigma[i];
+      lo = std::min(lo, sigma[i]);
+      hi = std::max(hi, sigma[i]);
+      ++count;
+    }
+    if (count) printf("sigma %s: mean %.7g min %.7g max %.7g\n", names[group], sum / count, lo, hi);
+  }
   potential.write_restart(filename, mu, sigma);
 }

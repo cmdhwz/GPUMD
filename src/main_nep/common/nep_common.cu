@@ -251,7 +251,7 @@ void output_nep_descriptors(
 
 void zero_nep_outputs(Dataset& dataset)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (dataset.N - 1) / block_size + 1;
   zero_force<<<grid_size, block_size>>>(
     dataset.N,
@@ -264,7 +264,8 @@ void zero_nep_outputs(Dataset& dataset)
   GPU_CHECK_KERNEL
 }
 
-void add_nep_zbl(const NEP_ZBL& zbl, Dataset& dataset, const NEP_Neighbor& neighbor)
+void calculate_nep_zbl(const NEP_ZBL& zbl, Dataset& dataset, const NEP_Neighbor& neighbor,
+  float* force, float* virial, double* energy)
 {
   const int block_size = 32;
   const int grid_size = (dataset.N - 1) / block_size + 1;
@@ -278,17 +279,35 @@ void add_nep_zbl(const NEP_ZBL& zbl, Dataset& dataset, const NEP_Neighbor& neigh
     neighbor.x12_angular.data(),
     neighbor.y12_angular.data(),
     neighbor.z12_angular.data(),
-    dataset.force.data(),
-    dataset.force.data() + dataset.N,
-    dataset.force.data() + dataset.N * 2,
-    dataset.virial.data(),
-    dataset.energy.data());
+    force, force + dataset.N, force + dataset.N * 2, virial, energy);
+  GPU_CHECK_KERNEL
+}
+
+void add_nep_zbl(const NEP_ZBL& zbl, Dataset& dataset, const NEP_Neighbor& neighbor)
+{
+  calculate_nep_zbl(zbl, dataset, neighbor, dataset.force.data(), dataset.virial.data(), dataset.energy.data());
+}
+
+static __global__ void add_zbl_cache(int N, const float* f, const float* v, const double* e,
+  float* out_f, float* out_v, double* out_e)
+{
+  int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= N) return;
+  out_e[n] += e[n];
+  for (int i = 0; i < 3; ++i) out_f[n + i * N] += f[n + i * N];
+  for (int i = 0; i < 6; ++i) out_v[n + i * N] += v[n + i * N];
+}
+
+void add_cached_nep_zbl(Dataset& dataset, const float* force, const float* virial, const double* energy)
+{
+  add_zbl_cache<<<(dataset.N + 127) / 128, 128>>>(dataset.N, force, virial, energy,
+    dataset.force.data(), dataset.virial.data(), dataset.energy.data());
   GPU_CHECK_KERNEL
 }
 
 void zero_nep_long_range_outputs(Dataset& dataset)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (dataset.N - 1) / block_size + 1;
   zero_force_long_range<<<grid_size, block_size>>>(
     dataset.N,

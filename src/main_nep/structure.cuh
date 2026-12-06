@@ -27,6 +27,7 @@ struct Structure {
   int num_cell[3];
   int num_atom;
   int has_virial = 0;
+  bool has_bec = false;
   float weight;
   double energy = 0.0;
   double energy_total = 0.0; // the reference total energy, for the combinations of ediff.in

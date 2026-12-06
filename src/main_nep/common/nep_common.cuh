@@ -55,3 +55,6 @@ void zero_nep_outputs(Dataset& dataset);
 void zero_nep_long_range_outputs(Dataset& dataset);
 
 void add_nep_zbl(const NEP_ZBL& zbl, Dataset& dataset, const NEP_Neighbor& neighbor);
+void calculate_nep_zbl(const NEP_ZBL& zbl, Dataset& dataset, const NEP_Neighbor& neighbor,
+  float* force, float* virial, double* energy);
+void add_cached_nep_zbl(Dataset& dataset, const float* force, const float* virial, const double* energy);

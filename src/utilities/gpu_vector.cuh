@@ -45,6 +45,7 @@ public:
     memory_ = 0;
     memory_type_ = Memory_Type::global;
     allocated_ = false;
+    data_ = nullptr;
   }
 
   // only allocate memory
@@ -87,6 +88,25 @@ public:
       CHECK(gpuMallocManaged((void**)&data_, memory_));
       allocated_ = true;
     }
+  }
+
+  // Allocate an optional fresh buffer without terminating on allocation failure.
+  bool try_allocate(const size_t size)
+  {
+    if (allocated_ || size == 0 || size > size_t(-1) / sizeof(T)) return false;
+    T* ptr = nullptr;
+    const gpuError_t error = gpuMalloc((void**)&ptr, size * sizeof(T));
+    if (error == gpuErrorMemoryAllocation) {
+      gpuGetLastError();
+      return false;
+    }
+    CHECK(error);
+    data_ = ptr;
+    size_ = size;
+    memory_ = size * sizeof(T);
+    memory_type_ = Memory_Type::global;
+    allocated_ = true;
+    return true;
   }
 
   // allocate memory and initialize

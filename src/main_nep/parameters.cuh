@@ -14,6 +14,7 @@
 */
 
 #pragma once
+#include <vector>
 
 // Settings used by the optimizer and scheduler, independent of the model.
 class Parameters
@@ -26,11 +27,17 @@ public:
   int batch_size;         // number of configurations in one batch
   int num_types;          // number of atom types
   int population_size;    // population size for SNES
+  int snes_antithetic = 0;
+  int output_mean_ema = 0;
+  float eta_mu = 1.0f;
+  float ema_beta = 0.999f;
+  std::vector<int> sigma_groups;
   int seed;               // seed of the SNES random draws; negative keeps the built-in seeds
   int maximum_generation; // maximum number of generations for SNES;
   int save_potential;     // number of generations between writing a checkpoint nep.txt file.
   int save_potential_format;   // format of checkpoint nep.txt file name
   int save_potential_restart;  // if restart files should be written or not. 0=no, 1=yes
+  int predict_interval;   // periodic prediction interval, or 0 to disable
   int output_interval;    // number of generations between writing loss.out, nep.txt, nep.restart and related output
   float lambda_1;         // weight parameter for L1 regularization loss
   float lambda_2;         // weight parameter for L2 regularization loss

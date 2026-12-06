@@ -20,6 +20,13 @@
 void calculate_nep_model_parameters(
   NEP_Parameters& para, int extra_inputs, int extra_outputs, int global_parameters, int ann_count)
 {
+  if (para.L_max < 3 && (para.has_q_123 || para.has_q_233)) {
+    PRINT_INPUT_ERROR("q_123 and q_233 require l_max for 3-body descriptors >= 3.");
+  }
+  if (para.L_max < 4 && para.has_q_134) {
+    PRINT_INPUT_ERROR("q_134 requires l_max for 3-body descriptors >= 4.");
+  }
+
   para.ann_count = ann_count;
   para.global_parameters = global_parameters;
   para.dim_radial = para.n_max_radial + 1;                // 2-body descriptors q^i_n

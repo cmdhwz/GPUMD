@@ -87,7 +87,7 @@ extern "C" int nep_train_launch_ann_charge(
   float* charge,
   float* charge_derivative)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (N - 1) / block_size + 1;
   ann_charge_jit<<<grid_size, block_size>>>(
     N,

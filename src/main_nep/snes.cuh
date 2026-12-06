@@ -40,9 +40,13 @@ protected:
   int number_of_variables = 10;
   int population_size = 20;
   float eta_sigma = 0.1f;
+  float eta_mu = 1.0f;
+  int antithetic = 0;
+  float ema_beta = 0.999f;
+  bool output_mean_ema = false;
 
   std::vector<int> index;
-  std::vector<float> fitness_total;
+  std::vector<double> fitness_total;
   std::vector<float> population;
   std::vector<float> mu;
   std::vector<float> sigma;
@@ -57,11 +61,12 @@ protected:
   GPU_Vector<float> gpu_s;
   GPU_Vector<float> gpu_sigma;
   GPU_Vector<float> gpu_mu;
+  GPU_Vector<float> gpu_ema_mu;
 
   void initialize_rng(const int seed);
   void calculate_utility();
   void create_population();
   void sort_population(Parameters& para);
   void update_mu_and_sigma();
-  void output_mu_and_sigma(Parameters& para, const char* filename);
+  void output_mu_and_sigma(Parameters& para, const char* filename, bool log_sigma = false);
 };

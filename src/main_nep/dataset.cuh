@@ -26,6 +26,7 @@ public:
   int device_id;
   int Nc;             // number of configurations
   int N;              // total number of atoms (sum of Na[])
+  bool single_cell_neighbors = true;
   int max_Na;         // number of atoms in the largest configuration
   int max_NN_radial;  // radial neighbor list size
   int max_NN_angular; // angular neighbor list size
@@ -68,25 +69,32 @@ public:
 
   GPU_Vector<float> type_weight_gpu; // relative force weight for different atom types (GPU)
 
-  std::vector<double> energy_error_cpu;
   GPU_Vector<double> energy_error_gpu;
   std::vector<float> error_cpu; // error in virial or force
   GPU_Vector<float> error_gpu;  // error in virial or force
 
   std::vector<bool> has_type;
+  GPU_Vector<unsigned char> has_type_gpu;
+  GPU_Vector<unsigned char> has_virial_gpu;
+  GPU_Vector<float> weight_gpu;
+  GPU_Vector<double> loss_result_gpu;
 
   std::vector<Structure> structures;
 
+  enum class LossMode { structure, force, virial, bec };
+  std::vector<double> reduce_structure_errors(int num_types, bool use_weight, LossMode mode, int components,
+    const unsigned char* valid = nullptr, double* energy_shift = nullptr);
+
   void construct(NEP_Parameters& para, std::vector<Structure>& structures,
     int n1, int n2, int device_id, int batch_index);
-  std::vector<float> get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id);
+  std::vector<double> get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id);
   std::vector<double> get_rmse_energy(
     NEP_Parameters& para,
     double& energy_shift_per_structure,
     const bool use_weight,
     const bool do_shift,
     int device_id);
-  std::vector<float> get_rmse_virial(
+  std::vector<double> get_rmse_virial(
     NEP_Parameters& para, const bool use_weight, int device_id, int num_components = 6);
 
 private:
@@ -110,6 +118,8 @@ public:
   GPU_Vector<float> z12_angular;
 
   void prepare(NEP_Parameters& para, Dataset& dataset, int device_id);
+  bool try_allocate(NEP_Parameters& para, Dataset& dataset);
+  size_t additional_bytes(const NEP_Parameters& para, size_t radial, size_t angular) const;
 
 private:
   GPU_Vector<float> rc_radial;

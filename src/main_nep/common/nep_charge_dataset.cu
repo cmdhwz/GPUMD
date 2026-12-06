@@ -43,6 +43,10 @@ void NEP_Charge_Dataset::construct(
       }
     }
   }
+  std::vector<unsigned char> bec_mask(Nc);
+  for (int n = 0; n < Nc; ++n) bec_mask[n] = has_bec[n];
+  has_bec_gpu.resize(Nc);
+  has_bec_gpu.copy_from_host(bec_mask.data());
   charge_ref_gpu.copy_from_host(charge_ref_cpu.data());
   bec_ref_gpu.copy_from_host(bec_ref_cpu.data());
 }
@@ -52,14 +56,14 @@ static __global__ void gpu_sum_charge_error(
   int* g_Na_sum,
   float* g_charge,
   float* g_charge_ref,
-  float* error_gpu)
+  double* error_gpu)
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
   int Na = g_Na[bid];
   int N1 = g_Na_sum[bid];
   int N2 = N1 + Na;
-  extern __shared__ float s_charge[];
+  extern __shared__ double s_charge[];
   s_charge[tid] = 0.0f;
 
   for (int n = N1 + tid; n < N2; n += blockDim.x) {
@@ -75,7 +79,7 @@ static __global__ void gpu_sum_charge_error(
   }
 
   if (tid == 0) {
-    float diff = (s_charge[0] - g_charge_ref[bid]) / Na;
+    double diff = (s_charge[0] - g_charge_ref[bid]) / Na;
     error_gpu[bid] = diff * diff;
   }
 }
@@ -86,19 +90,19 @@ static __global__ void gpu_sum_bec_error(
   int* g_Na_sum,
   float* g_bec,
   float* g_bec_ref,
-  float* error_gpu)
+  double* error_gpu)
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
   int N1 = g_Na_sum[bid];
   int N2 = N1 + g_Na[bid];
-  extern __shared__ float s_error[];
+  extern __shared__ double s_error[];
   s_error[tid] = 0.0f;
 
   for (int n = N1 + tid; n < N2; n += blockDim.x) {
-    float diff_square = 0.0f;
+    double diff_square = 0.0;
     for (int d = 0; d < 9; ++d) {
-      const float diff = g_bec[n + N * d] - g_bec_ref[n + N * d];
+      const double diff = double(g_bec[n + N * d]) - g_bec_ref[n + N * d];
       diff_square += diff * diff;
     }
     s_error[tid] += diff_square;
@@ -117,84 +121,46 @@ static __global__ void gpu_sum_bec_error(
   }
 }
 
-std::vector<float> NEP_Charge_Dataset::get_rmse_charge(
+std::vector<double> NEP_Charge_Dataset::get_rmse_charge(
   NEP_Charge_Parameters& para, Dataset& dataset, int device_id)
 {
-  std::vector<float> rmse_array(para.num_types + 1, 0.0f);
-
   CHECK(gpuSetDevice(device_id));
 
-  std::vector<int> count_array(para.num_types + 1, 0);
-
-  int mem = sizeof(float) * dataset.Nc;
   const int block_size = 256;
 
-  gpu_sum_charge_error<<<dataset.Nc, block_size, sizeof(float) * block_size>>>(
+  gpu_sum_charge_error<<<dataset.Nc, block_size, sizeof(double) * block_size>>>(
     dataset.Na.data(),
     dataset.Na_sum.data(),
     charge.data(),
     charge_ref_gpu.data(),
-    dataset.error_gpu.data());
-  CHECK(gpuMemcpy(dataset.error_cpu.data(), dataset.error_gpu.data(), mem, gpuMemcpyDeviceToHost));
-  for (int n = 0; n < dataset.Nc; ++n) {
-    float rmse_temp = dataset.error_cpu[n];
-    for (int t = 0; t < para.num_types + 1; ++t) {
-      if (dataset.has_type[t * dataset.Nc + n]) {
-        rmse_array[t] += rmse_temp;
-        count_array[t] += 1;
-      }
-    }
-  }
-
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      rmse_array[t] = sqrt(rmse_array[t] / count_array[t]);
-    }
-  }
-  return rmse_array;
+    dataset.energy_error_gpu.data());
+  GPU_CHECK_KERNEL
+  auto values = dataset.reduce_structure_errors(para.num_types, false, Dataset::LossMode::structure, 1);
+  return values;
 }
 
-std::vector<float> NEP_Charge_Dataset::get_rmse_bec(
+std::vector<double> NEP_Charge_Dataset::get_rmse_bec(
   NEP_Charge_Parameters& para, Dataset& dataset, int device_id)
 {
-  std::vector<float> rmse_array(para.num_types + 1, 0.0f);
+  std::vector<double> rmse_array(para.num_types + 1, 0.0);
   if (!para.has_bec) {
     return rmse_array;
   }
 
   CHECK(gpuSetDevice(device_id));
 
-  std::vector<int> count_array(para.num_types + 1, 0);
-
-  int mem = sizeof(float) * dataset.Nc;
   const int block_size = 256;
 
-  gpu_sum_bec_error<<<dataset.Nc, block_size, sizeof(float) * block_size>>>(
+  gpu_sum_bec_error<<<dataset.Nc, block_size, sizeof(double) * block_size>>>(
     dataset.N,
     dataset.Na.data(),
     dataset.Na_sum.data(),
     bec.data(),
     bec_ref_gpu.data(),
-    dataset.error_gpu.data());
-  CHECK(gpuMemcpy(dataset.error_cpu.data(), dataset.error_gpu.data(), mem, gpuMemcpyDeviceToHost));
-  for (int n = 0; n < dataset.Nc; ++n) {
-    if (has_bec[n]) {
-      float rmse_temp = dataset.error_cpu[n];
-      for (int t = 0; t < para.num_types + 1; ++t) {
-        if (dataset.has_type[t * dataset.Nc + n]) {
-          rmse_array[t] += rmse_temp / (dataset.Na_cpu[n]);
-          count_array[t] += 9;
-        }
-      }
-    }
-  }
-
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      rmse_array[t] = sqrt(rmse_array[t] / count_array[t]);
-    }
-  }
-  return rmse_array;
+    dataset.energy_error_gpu.data());
+  GPU_CHECK_KERNEL
+  auto values = dataset.reduce_structure_errors(para.num_types, false, Dataset::LossMode::bec, 9, has_bec_gpu.data());
+  return values;
 }
 
 static void update_charge(

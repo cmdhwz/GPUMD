@@ -22,6 +22,7 @@
 #include "utilities/error.cuh"
 #include <algorithm>
 #include <numeric>
+#include <tuple>
 
 // Number of structures in one mini-batch. The first n_total % num_batches batches take one
 // structure more than the rest, so the batches differ in size by at most one.
@@ -34,18 +35,24 @@ static int get_batch_size(const int batch_id, const int n_total, const int num_b
 
 static void find_permuted_indices(
   const int num_batches,
+  const int num_types,
   const std::vector<Structure>& structures,
   std::vector<int>& permuted_indices)
 {
-  std::vector<double> energy(structures.size());
+  std::vector<std::vector<int>> fractions(structures.size(), std::vector<int>(num_types, 0));
   for (int nc = 0; nc < structures.size(); ++nc) {
-    energy[nc] = structures[nc].energy;
+    for (int type : structures[nc].type) ++fractions[nc][type];
+    for (int& count : fractions[nc]) count = (static_cast<long long>(count) * 20 + structures[nc].num_atom / 2) / structures[nc].num_atom;
   }
 
   std::vector<int> energy_index(structures.size());
   std::iota(energy_index.begin(), energy_index.end(), 0);
-  std::stable_sort(energy_index.begin(), energy_index.end(), [&energy](size_t i1, size_t i2) {
-    return energy[i1] < energy[i2];
+  std::stable_sort(energy_index.begin(), energy_index.end(), [&](size_t i1, size_t i2) {
+    const auto& a = structures[i1];
+    const auto& b = structures[i2];
+    if (fractions[i1] != fractions[i2]) return fractions[i1] < fractions[i2];
+    return std::make_tuple(a.has_bec, a.has_virial, a.num_atom / 128, a.energy) <
+           std::make_tuple(b.has_bec, b.has_virial, b.num_atom / 128, b.energy);
   });
 
   int count = 0;
@@ -58,10 +65,10 @@ static void find_permuted_indices(
   }
 }
 
-static void reorder(const int num_batches, std::vector<Structure>& structures)
+static void reorder(const int num_batches, const int num_types, std::vector<Structure>& structures)
 {
   std::vector<int> configuration_id(structures.size());
-  find_permuted_indices(num_batches, structures, configuration_id);
+  find_permuted_indices(num_batches, num_types, structures, configuration_id);
 
   std::vector<Structure> structures_reordered;
   structures_reordered.reserve(structures.size());
@@ -87,7 +94,7 @@ void NEP_Training::prepare_datasets(
   const bool uses_grouped_batches = reader.uses_grouped_batches();
   if (
     (para.prediction == 0) && (para.batch_size < structures_train.size()) && !uses_grouped_batches) {
-    reorder(num_batches, structures_train);
+    reorder(num_batches, para.num_types, structures_train);
   }
   printf("Number of devices = %d\n", deviceCount);
   printf("Number of batches = %d\n", num_batches);
@@ -192,6 +199,12 @@ void NEP_Training::open_loss_file(
 
 void NEP_Training::write_model(NEP_Parameters& para, const TrainingReport& report)
 {
+  if (!report.alternative.empty()) {
+    FILE* file = my_fopen(report.alternative.c_str(), "w");
+    write_nep_model(file, para, report.parameters, max_NN_radial, max_NN_angular);
+    fclose(file);
+    return;
+  }
   FILE* file = my_fopen("nep.txt", "w");
   write_nep_model(file, para, report.parameters, max_NN_radial, max_NN_angular);
   fclose(file);
@@ -226,17 +239,18 @@ void NEP_Energy_Loss::initialize(const NEP_Energy_Parameters& para)
   fitness_force.resize(para.population_size * (para.num_types + 1));
   fitness_virial.resize(para.population_size * (para.num_types + 1));
   fitness_ediff.resize(para.population_size, 0.0f);
+  energy_shift.resize(para.population_size);
 }
 
 void NEP_Energy_Loss::evaluate(
   NEP_Energy_Parameters& para, Dataset& data, EnergyDifference& energy_difference,
   int batch, int candidate, int device_id)
 {
-  double energy_shift_per_structure_not_used;
   auto rmse_energy_array =
-    data.get_rmse_energy(para, energy_shift_per_structure_not_used, true, true, device_id);
+    data.get_rmse_energy(para, energy_shift[candidate], true, true, device_id);
   auto rmse_force_array = data.get_rmse_force(para, true, device_id);
-  auto rmse_virial_array = data.get_rmse_virial(para, true, device_id);
+  std::vector<double> rmse_virial_array(para.num_types + 1, 0.0);
+  if (para.lambda_v != 0.0f) rmse_virial_array = data.get_rmse_virial(para, true, device_id);
   for (int t = 0; t <= para.num_types; ++t) {
     int index = candidate + t * para.population_size;
     fitness_energy[index] = para.lambda_e * rmse_energy_array[t];
@@ -247,7 +261,13 @@ void NEP_Energy_Loss::evaluate(
     para.lambda_d * energy_difference.get_rmse_train(data, batch, device_id);
 }
 
-void NEP_Energy_Loss::accumulate_fitness(const NEP_Energy_Parameters& para, float* fitness_total)
+void NEP_Energy_Loss::apply_training_energy_bias(
+  int candidate, int bias_index, float* parameters) const
+{
+  parameters[bias_index] += energy_shift[candidate];
+}
+
+void NEP_Energy_Loss::accumulate_fitness(const NEP_Energy_Parameters& para, double* fitness_total)
 {
   for (int t = 0; t <= para.num_types; ++t) {
     for (int p = 0; p < para.population_size; ++p) {
@@ -259,7 +279,7 @@ void NEP_Energy_Loss::accumulate_fitness(const NEP_Energy_Parameters& para, floa
 }
 
 void NEP_Energy_Loss::accumulate_energy_difference(
-  const NEP_Energy_Parameters& para, float* fitness_total)
+  const NEP_Energy_Parameters& para, double* fitness_total)
 {
   for (int t = 0; t <= para.num_types; ++t) {
     for (int p = 0; p < para.population_size; ++p) {

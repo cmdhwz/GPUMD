@@ -136,6 +136,62 @@ static __global__ void descriptor_angular_jit(
   const float* c = get_c_jit(parameters);
   const int t1 = (NUM_TYPES_JIT == 1) ? 0 : type[n1];
   const int neighbor_number = NN[n1];
+#if L_MAX_JIT <= 4
+  for (int n = 0; n <= N_MAX_ANGULAR_JIT; n += 2) {
+    float s0[24] = {0.0f};
+    float s1[24] = {0.0f};
+    const bool has_second = n + 1 <= N_MAX_ANGULAR_JIT;
+    for (int i1 = 0; i1 < neighbor_number; ++i1) {
+      const int index = NN_sum[n1] + i1;
+      const int n2 = NL[index];
+      const int t2 = (NUM_TYPES_JIT == 1) ? 0 : type[n2];
+      const float x12 = x12_all[index];
+      const float y12 = y12_all[index];
+      const float z12 = z12_all[index];
+      const float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
+      const float rc = get_rc_angular_jit(t1, t2);
+      const float rcinv = 1.0f / rc;
+      float fc12;
+      find_fc(rc, rcinv, d12, fc12);
+      float fn12[BASIS_SIZE_ANGULAR_JIT + 1];
+      find_fn(BASIS_SIZE_ANGULAR_JIT, rcinv, d12, fc12, fn12);
+      const int type_index = descriptor_type_index_jit(t1, t2);
+      float gn0 = 0.0f, gn1 = 0.0f;
+#pragma unroll
+      for (int k = 0; k <= BASIS_SIZE_ANGULAR_JIT; ++k) {
+        const int c0 = get_c_index(type_index, n, k, N_MAX_ANGULAR_JIT,
+          BASIS_SIZE_ANGULAR_JIT, NUM_C_RADIAL_JIT);
+        gn0 += fn12[k] * c[c0];
+        if (has_second) {
+          const int c1 = get_c_index(type_index, n + 1, k, N_MAX_ANGULAR_JIT,
+            BASIS_SIZE_ANGULAR_JIT, NUM_C_RADIAL_JIT);
+          gn1 += fn12[k] * c[c1];
+        }
+      }
+      accumulate_s(L_MAX_JIT, d12, x12, y12, z12, gn0, s0);
+      if (has_second) accumulate_s(L_MAX_JIT, d12, x12, y12, z12, gn1, s1);
+    }
+    float q0[NUM_L_JIT] = {0.0f};
+    float q1[NUM_L_JIT] = {0.0f};
+    find_q(L_MAX_JIT, HAS_Q_222_JIT, HAS_Q_1111_JIT, HAS_Q_112_JIT,
+      HAS_Q_123_JIT, HAS_Q_233_JIT, HAS_Q_134_JIT, 1, 0, s0, q0);
+    if (has_second) {
+      find_q(L_MAX_JIT, HAS_Q_222_JIT, HAS_Q_1111_JIT, HAS_Q_112_JIT,
+        HAS_Q_123_JIT, HAS_Q_233_JIT, HAS_Q_134_JIT, 1, 0, s1, q1);
+    }
+#pragma unroll
+    for (int abc = 0; abc < NUM_ABC_JIT; ++abc) {
+      sum_fxyz[(n * NUM_ABC_JIT + abc) * N + n1] = s0[abc];
+      if (has_second) sum_fxyz[((n + 1) * NUM_ABC_JIT + abc) * N + n1] = s1[abc];
+    }
+#pragma unroll
+    for (int l = 0; l < NUM_L_JIT; ++l) {
+      const int ln = l * (N_MAX_ANGULAR_JIT + 1) + n;
+      descriptors[n1 + (DIM_RADIAL_JIT + ln) * N] = q0[l];
+      if (has_second) descriptors[n1 + (DIM_RADIAL_JIT + ln + 1) * N] = q1[l];
+    }
+  }
+#else
   float q[DIM_ANGULAR_JIT] = {0.0f};
 
 #pragma unroll
@@ -199,6 +255,7 @@ static __global__ void descriptor_angular_jit(
       descriptors[n1 + (DIM_RADIAL_JIT + ln) * N] = q[ln];
     }
   }
+#endif
 }
 
 static __device__ __forceinline__ float effective_fp_jit(
@@ -264,6 +321,7 @@ static __global__ void force_radial_jit(
   float syz = 0.0f;
   float szx = 0.0f;
 
+  float center_force[3] = {0.0f};
   for (int i1 = 0; i1 < neighbor_number; ++i1) {
     const int index = NN_sum[n1] + i1;
     const int n2 = NL[index];
@@ -319,9 +377,9 @@ static __global__ void force_radial_jit(
       f12[2] += tmp12 * r12[2];
     }
 
-    atomicAdd(&fx[n1], f12[0]);
-    atomicAdd(&fy[n1], f12[1]);
-    atomicAdd(&fz[n1], f12[2]);
+    center_force[0] += f12[0];
+    center_force[1] += f12[1];
+    center_force[2] += f12[2];
     atomicAdd(&fx[n2], -f12[0]);
     atomicAdd(&fy[n2], -f12[1]);
     atomicAdd(&fz[n2], -f12[2]);
@@ -348,6 +406,9 @@ static __global__ void force_radial_jit(
     syz -= r12[1] * f12[2];
     szx -= r12[2] * f12[0];
   }
+  atomicAdd(&fx[n1], center_force[0]);
+  atomicAdd(&fy[n1], center_force[1]);
+  atomicAdd(&fz[n1], center_force[2]);
 
   virial[n1] += sxx;
   virial[n1 + N] += syy;
@@ -428,6 +489,7 @@ static __global__ void force_angular_jit(
   float syz = 0.0f;
   float szx = 0.0f;
 
+  float center_force[3] = {0.0f};
   for (int i1 = 0; i1 < neighbor_number; ++i1) {
     const int index = NN_sum[n1] + i1;
     const int n2 = NL[index];
@@ -495,9 +557,9 @@ static __global__ void force_angular_jit(
         f12);
     }
 
-    atomicAdd(&fx[n1], f12[0]);
-    atomicAdd(&fy[n1], f12[1]);
-    atomicAdd(&fz[n1], f12[2]);
+    center_force[0] += f12[0];
+    center_force[1] += f12[1];
+    center_force[2] += f12[2];
     atomicAdd(&fx[n2], -f12[0]);
     atomicAdd(&fy[n2], -f12[1]);
     atomicAdd(&fz[n2], -f12[2]);
@@ -524,6 +586,9 @@ static __global__ void force_angular_jit(
     syz -= r12[1] * f12[2];
     szx -= r12[2] * f12[0];
   }
+  atomicAdd(&fx[n1], center_force[0]);
+  atomicAdd(&fy[n1], center_force[1]);
+  atomicAdd(&fz[n1], center_force[2]);
 
   virial[n1] += sxx;
   virial[n1 + N] += syy;
@@ -550,7 +615,7 @@ extern "C" int nep_train_launch_descriptor_radial(
   const float* parameters,
   float* descriptors)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (N - 1) / block_size + 1;
   descriptor_radial_jit<<<grid_size, block_size>>>(
     N, NN_sum, NN, NL, type, x12, y12, z12, parameters, descriptors);
@@ -608,7 +673,7 @@ extern "C" int nep_train_launch_force_radial(
   float* fz,
   float* virial)
 {
-  const int block_size = 32;
+  const int block_size = 128;
   const int grid_size = (N - 1) / block_size + 1;
   force_radial_jit<<<grid_size, block_size>>>(
     N,

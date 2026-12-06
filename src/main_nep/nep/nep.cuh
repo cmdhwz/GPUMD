@@ -43,9 +43,12 @@ public:
   int prepare_data() override;
   void prepare_training() override;
   void evaluate(int batch, const float* population) override;
-  void accumulate_fitness(float* fitness_total) override;
+  void accumulate_fitness(double* fitness_total) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
+  void apply_training_energy_bias(int candidate, float* parameters) const override {
+    energy_loss.apply_training_energy_bias(candidate, model_parameters->number_of_variables_ann - 1, parameters);
+  }
   void predict(float* parameters) override;
   Parameters& get_parameters() override { return *model_parameters; }
 

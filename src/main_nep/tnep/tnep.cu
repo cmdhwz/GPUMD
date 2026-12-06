@@ -928,6 +928,7 @@ void TNEP::find_force(
         dataset[device_id].N, annmb[device_id].dim, nep_data[device_id].descriptors.data(),
         para.q_scaler_gpu[device_id].data(), para.q_scaler_max[device_id].data(),
         para.q_scaler_min[device_id].data());
+      continue;
     }
 
     zero_nep_outputs(dataset[device_id]);
@@ -960,6 +961,9 @@ void TNEP::parameter_groups(std::vector<int>& groups)
 {
   TNEP_Parameters& para = *model_parameters;
   find_nep_type_of_variable(para, groups, 1, para.model_type == 2 ? 2 : 1);
+  para.sigma_groups.assign(para.number_of_variables, 1);
+  std::fill(para.sigma_groups.begin(), para.sigma_groups.begin() +
+    para.number_of_variables_ann * (para.model_type == 2 ? 2 : 1), 0);
 }
 
 void TNEP::read_model(float* parameters)
@@ -1146,11 +1150,12 @@ int TNEP::prepare_data()
 void TNEP::prepare_training()
 {
   TNEP_Parameters& para = *model_parameters;
+  if (para.fine_tune || para.import_q_scaler) return;
   int devices = training->device_count;
   std::vector<float> dummy_solution(para.number_of_variables * devices, para.initial_para);
   for (int batch = 0; batch < training->num_batches; ++batch) {
     find_force(para, dummy_solution.data(), training->train_set[batch],
-      (para.fine_tune || para.import_q_scaler) ? false : true, devices);
+      true, devices);
   }
 }
 
@@ -1172,7 +1177,7 @@ void TNEP::evaluate(int batch, const float* population)
   }
 }
 
-void TNEP::accumulate_fitness(float* fitness_total)
+void TNEP::accumulate_fitness(double* fitness_total)
 {
   TNEP_Parameters& para = *model_parameters;
   for (int i = 0; i < para.population_size * (para.num_types + 1); ++i) {
@@ -1198,6 +1203,11 @@ void TNEP::report_error(const TrainingReport& report)
     test = get_rmse(training->test_set[0], false, 0).back();
   }
   training->write_model(para, report);
+  if (!report.alternative.empty()) {
+    printf("%s %s RMSE: %.7g\n", report.alternative.c_str(),
+      training->has_test_set ? "validation" : "train-only", training->has_test_set ? test : train);
+    return;
+  }
   write_tnep_error(stdout, report, train, test);
   write_tnep_error(training->fid_loss_out, report, train, test);
   if (training->has_test_set) {
@@ -1230,7 +1240,8 @@ std::vector<float> TNEP::get_rmse(Dataset& dataset, bool use_weight, int device_
   if (para.atomic_v) {
     return atomic_data.get(dataset).get_rmse(para, dataset, use_weight, device_id);
   }
-  return dataset.get_rmse_virial(para, use_weight, device_id, para.model_type == 1 ? 3 : 6);
+  auto values = dataset.get_rmse_virial(para, use_weight, device_id, para.model_type == 1 ? 3 : 6);
+  return std::vector<float>(values.begin(), values.end());
 }
 
 bool TNEP_Parameters::parse_keyword(const char** param, int num_param)

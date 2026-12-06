@@ -27,6 +27,12 @@ void Dataset::copy_structures(std::vector<Structure>& structures_input, int n1, 
 {
   Nc = n2 - n1;
   structures.assign(structures_input.begin() + n1, structures_input.begin() + n2);
+  single_cell_neighbors = true;
+  for (const auto& structure : structures) {
+    for (int k = 0; k < 3; ++k) {
+      single_cell_neighbors = single_cell_neighbors && structure.num_cell[k] == 1;
+    }
+  }
 }
 
 void Dataset::find_has_type(NEP_Parameters& para)
@@ -38,6 +44,11 @@ void Dataset::find_has_type(NEP_Parameters& para)
       has_type[structures[n].type[na] * Nc + n] = true;
     }
   }
+  std::vector<unsigned char> mask(has_type.size());
+  for (size_t i = 0; i < mask.size(); ++i) mask[i] = has_type[i];
+  has_type_gpu.resize(mask.size());
+  has_type_gpu.copy_from_host(mask.data());
+  loss_result_gpu.resize(para.num_types + 2);
 }
 
 void Dataset::find_Na(NEP_Parameters& para)
@@ -93,7 +104,9 @@ void Dataset::initialize_gpu_data(NEP_Parameters& para)
   virial_ref_cpu.resize(Nc * 6);
   force_ref_cpu.resize(N * 3);
 
+  std::vector<unsigned char> has_virial_cpu(Nc);
   for (int n = 0; n < Nc; ++n) {
+    has_virial_cpu[n] = structures[n].has_virial != 0;
     pbc_cpu[n] = structures[n].pbc;
     weight_cpu[n] = structures[n].weight;
     energy_ref_cpu[n] = structures[n].energy;
@@ -121,6 +134,10 @@ void Dataset::initialize_gpu_data(NEP_Parameters& para)
     }
   }
 
+  has_virial_gpu.resize(Nc);
+  has_virial_gpu.copy_from_host(has_virial_cpu.data());
+  weight_gpu.resize(Nc);
+  weight_gpu.copy_from_host(weight_cpu.data());
   type_weight_gpu.resize(NUM_ELEMENTS);
   
   energy_ref_gpu.resize(Nc);
@@ -297,14 +314,45 @@ static __global__ void gpu_find_neighbor_list(
   }
 }
 
+size_t NEP_Neighbor::additional_bytes(
+  const NEP_Parameters& para, size_t radial, size_t angular) const
+{
+  const size_t limit = size_t(-1);
+  const auto add = [limit](size_t a, size_t b) { return b > limit - a ? limit : a + b; };
+  const auto bytes = [limit](size_t n, size_t width) {
+    return n > limit / width ? limit : n * width;
+  };
+  radial = radial > NL_radial.size() ? radial : 0;
+  angular = angular > NL_angular.size() ? angular : 0;
+  const size_t rc = rc_radial.size() == 0 ? add(para.rc_radial.size(), para.rc_angular.size()) : 0;
+  return add(bytes(add(radial, angular), sizeof(int) + 3 * sizeof(float)),
+    bytes(rc, sizeof(float)));
+}
+
+bool NEP_Neighbor::try_allocate(NEP_Parameters& para, Dataset& dataset)
+{
+  const size_t nr = dataset.total_NN_radial;
+  const size_t na = dataset.total_NN_angular;
+  const bool allocated = rc_radial.try_allocate(para.rc_radial.size()) &&
+    rc_angular.try_allocate(para.rc_angular.size()) &&
+    (!nr || (NL_radial.try_allocate(nr) && x12_radial.try_allocate(nr) &&
+      y12_radial.try_allocate(nr) && z12_radial.try_allocate(nr))) &&
+    (!na || (NL_angular.try_allocate(na) && x12_angular.try_allocate(na) &&
+      y12_angular.try_allocate(na) && z12_angular.try_allocate(na)));
+  if (allocated) {
+    rc_radial.copy_from_host(para.rc_radial.data());
+    rc_angular.copy_from_host(para.rc_angular.data());
+  }
+  return allocated;
+}
+
 void NEP_Neighbor::prepare(NEP_Parameters& para, Dataset& dataset, int device_id)
 {
+  CHECK(gpuSetDevice(device_id));
   // Training datasets and their positions are immutable after construction.
   if (neighbor_dataset == &dataset) {
     return;
   }
-
-  CHECK(gpuSetDevice(device_id));
 
   if (rc_radial.size() == 0) {
     rc_radial.resize(para.rc_radial.size());
@@ -464,7 +512,6 @@ void Dataset::construct(
   CHECK(gpuSetDevice(device_id));
   copy_structures(structures_input, n1, n2);
   find_has_type(para);
-  energy_error_cpu.resize(Nc);
   energy_error_gpu.resize(Nc);
   error_cpu.resize(Nc);
   error_gpu.resize(Nc);
@@ -472,6 +519,52 @@ void Dataset::construct(
   find_Na(para);
   initialize_gpu_data(para);
   find_neighbor(para);
+}
+
+static __global__ void reduce_structure_errors_kernel(
+  int Nc, const int* Na, const unsigned char* has_type, const unsigned char* valid,
+  const float* weight, const double* errors, bool use_weight, Dataset::LossMode mode, int components,
+  double* result)
+{
+  const int t = blockIdx.x;
+  __shared__ double sums[256];
+  __shared__ double counts[256];
+  double sum = 0.0, count = 0.0;
+  for (int n = threadIdx.x; n < Nc; n += blockDim.x) {
+    if (!has_type[t * Nc + n] || (valid && !valid[n])) continue;
+    double value = errors[n];
+    if (use_weight) value *= double(weight[n]) * weight[n];
+    if (mode == Dataset::LossMode::bec) value /= Na[n];
+    sum += value;
+    count += mode == Dataset::LossMode::force ? 3.0 * Na[n] : (mode == Dataset::LossMode::virial ? components : (mode == Dataset::LossMode::bec ? 9 : 1));
+  }
+  sums[threadIdx.x] = sum;
+  counts[threadIdx.x] = count;
+  __syncthreads();
+  for (int offset = blockDim.x / 2; offset; offset /= 2) {
+    if (threadIdx.x < offset) {
+      sums[threadIdx.x] += sums[threadIdx.x + offset];
+      counts[threadIdx.x] += counts[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) result[t] = counts[0] > 0.0 ? sqrt(sums[0] / counts[0]) : 0.0;
+}
+
+std::vector<double> Dataset::reduce_structure_errors(
+  int num_types, bool use_weight, LossMode mode, int components, const unsigned char* valid,
+  double* energy_shift)
+{
+  reduce_structure_errors_kernel<<<num_types + 1, 256>>>(Nc, Na.data(), has_type_gpu.data(), valid,
+    weight_gpu.data(), energy_error_gpu.data(), use_weight, mode, components, loss_result_gpu.data());
+  GPU_CHECK_KERNEL
+  std::vector<double> result(num_types + 1 + (energy_shift ? 1 : 0));
+  CHECK(gpuMemcpy(result.data(), loss_result_gpu.data(), result.size() * sizeof(double), gpuMemcpyDeviceToHost));
+  if (energy_shift) {
+    *energy_shift = result.back();
+    result.pop_back();
+  }
+  return result;
 }
 
 static __global__ void gpu_sum_force_error(
@@ -487,23 +580,23 @@ static __global__ void gpu_sum_force_error(
   float* g_fx_ref,
   float* g_fy_ref,
   float* g_fz_ref,
-  float* error_gpu)
+  double* error_gpu)
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
   int N1 = g_Na_sum[bid];
   int N2 = N1 + g_Na[bid];
-  extern __shared__ float s_error[];
-  s_error[tid] = 0.0f;
+  extern __shared__ double s_error[];
+  s_error[tid] = 0.0;
 
   for (int n = N1 + tid; n < N2; n += blockDim.x) {
     float fx_ref = g_fx_ref[n];
     float fy_ref = g_fy_ref[n];
     float fz_ref = g_fz_ref[n];
-    float dx = g_fx[n] - fx_ref;
-    float dy = g_fy[n] - fy_ref;
-    float dz = g_fz[n] - fz_ref;
-    float diff_square = dx * dx + dy * dy + dz * dz;
+    double dx = g_fx[n] - fx_ref;
+    double dy = g_fy[n] - fy_ref;
+    double dz = g_fz[n] - fz_ref;
+    double diff_square = dx * dx + dy * dy + dz * dz;
     if (use_weight) {
       float type_weight = g_type_weight[g_type[n]];
       diff_square *= type_weight * type_weight;
@@ -528,11 +621,11 @@ static __global__ void gpu_sum_force_error(
   }
 }
 
-std::vector<float> Dataset::get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id)
+std::vector<double> Dataset::get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id)
 {
   CHECK(gpuSetDevice(device_id));
   const int block_size = 256;
-  gpu_sum_force_error<<<Nc, block_size, sizeof(float) * block_size>>>(
+  gpu_sum_force_error<<<Nc, block_size, sizeof(double) * block_size>>>(
     use_weight,
     para.force_delta,
     Na.data(),
@@ -545,162 +638,75 @@ std::vector<float> Dataset::get_rmse_force(NEP_Parameters& para, const bool use_
     force_ref_gpu.data(),
     force_ref_gpu.data() + N,
     force_ref_gpu.data() + N * 2,
-    error_gpu.data());
-  int mem = sizeof(float) * Nc;
-  CHECK(gpuMemcpy(error_cpu.data(), error_gpu.data(), mem, gpuMemcpyDeviceToHost));
-
-  std::vector<float> rmse_array(para.num_types + 1, 0.0f);
-  std::vector<int> count_array(para.num_types + 1, 0);
-  for (int n = 0; n < Nc; ++n) {
-    float rmse_temp = use_weight ? weight_cpu[n] * weight_cpu[n] * error_cpu[n] : error_cpu[n];
-    for (int t = 0; t < para.num_types + 1; ++t) {
-      if (has_type[t * Nc + n]) {
-        rmse_array[t] += rmse_temp;
-        count_array[t] += Na_cpu[n];
-      }
-    }
-  }
-
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      rmse_array[t] = sqrt(rmse_array[t] / (count_array[t] * 3));
-    }
-  }
-  return rmse_array;
+    energy_error_gpu.data());
+  GPU_CHECK_KERNEL
+  auto values = reduce_structure_errors(para.num_types, use_weight, LossMode::force, 3);
+  return values;
 }
 
-static __global__ void
-gpu_get_energy_shift(
-  const int* g_Na,
-  const int* g_Na_sum,
-  const double* g_pe,
-  const double* g_pe_ref,
-  const float* g_pe_weight,
-  double* g_energy_shift)
+static __global__ void gpu_energy_residual(
+  const int* Na, const int* Na_sum, const double* pe, const double* ref, double* residual)
 {
-  int tid = threadIdx.x;
-  int bid = blockIdx.x;
-  int Na = g_Na[bid];
-  int N1 = g_Na_sum[bid];
-  int N2 = N1 + Na;
-  extern __shared__ double s_pe[];
-  s_pe[tid] = 0.0;
-
-  for (int n = N1 + tid; n < N2; n += blockDim.x) {
-    s_pe[tid] += g_pe[n];
-  }
+  const int nc = blockIdx.x, tid = threadIdx.x;
+  __shared__ double sum[256];
+  double value = 0.0;
+  for (int n = Na_sum[nc] + tid; n < Na_sum[nc] + Na[nc]; n += blockDim.x) value += pe[n];
+  sum[tid] = value;
   __syncthreads();
+  for (int offset = blockDim.x / 2; offset; offset /= 2) {
+    if (tid < offset) sum[tid] += sum[tid + offset];
+    __syncthreads();
+  }
+  if (tid == 0) residual[nc] = sum[0] / Na[nc] - ref[nc];
+}
 
-  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-    if (tid < offset) {
-      s_pe[tid] += s_pe[tid + offset];
+static __global__ void gpu_energy_shift(
+  int Nc, const double* residual, const float* weight, bool do_shift, double* output)
+{
+  __shared__ double sums[256], weights[256];
+  double sum = 0.0, total = 0.0;
+  for (int n = threadIdx.x; n < Nc; n += blockDim.x) {
+    if (do_shift) { sum += residual[n] * weight[n]; total += weight[n]; }
+  }
+  sums[threadIdx.x] = sum;
+  weights[threadIdx.x] = total;
+  __syncthreads();
+  for (int offset = blockDim.x / 2; offset; offset /= 2) {
+    if (threadIdx.x < offset) {
+      sums[threadIdx.x] += sums[threadIdx.x + offset];
+      weights[threadIdx.x] += weights[threadIdx.x + offset];
     }
     __syncthreads();
   }
-
-  if (tid == 0) {
-    double diff = s_pe[0] / Na - g_pe_ref[bid];
-    g_energy_shift[bid] = diff * g_pe_weight[bid];
-  }
+  if (threadIdx.x == 0) *output = weights[0] > 0.0 ? sums[0] / weights[0] : sums[0];
 }
 
-static __global__ void gpu_sum_pe_error(
-  double energy_shift,
-  const int* g_Na,
-  const int* g_Na_sum,
-  const double* g_pe,
-  const double* g_pe_ref,
-  const float* g_pe_weight,
-  double* error_gpu)
+static __global__ void gpu_energy_errors(
+  int Nc, const double* shift, const float* weight, double* residual)
 {
-  int tid = threadIdx.x;
-  int bid = blockIdx.x;
-  int Na = g_Na[bid];
-  int N1 = g_Na_sum[bid];
-  int N2 = N1 + Na;
-  extern __shared__ double s_pe[];
-  s_pe[tid] = 0.0;
-
-  for (int n = N1 + tid; n < N2; n += blockDim.x) {
-    s_pe[tid] += g_pe[n];
-  }
-  __syncthreads();
-
-  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-    if (tid < offset) {
-      s_pe[tid] += s_pe[tid + offset];
-    }
-    __syncthreads();
-  }
-
-  if (tid == 0) {
-    double diff = s_pe[0] / Na - g_pe_ref[bid] - energy_shift;
-    error_gpu[bid] = diff * diff * g_pe_weight[bid];
+  int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n < Nc) {
+    double d = residual[n] - *shift;
+    residual[n] = d * d * weight[n];
   }
 }
 
 std::vector<double> Dataset::get_rmse_energy(
-  NEP_Parameters& para,
-  double& energy_shift_per_structure,
-  const bool use_weight,
-  const bool do_shift,
-  int device_id)
+  NEP_Parameters& para, double& energy_shift_per_structure,
+  const bool use_weight, const bool do_shift, int device_id)
 {
   CHECK(gpuSetDevice(device_id));
-  energy_shift_per_structure = 0.0;
-
-  const int block_size = 256;
-  int mem = sizeof(double) * Nc;
-
-  if (do_shift) {
-    gpu_get_energy_shift<<<Nc, block_size, sizeof(double) * block_size>>>(
-      Na.data(),
-      Na_sum.data(),
-      energy.data(),
-      energy_ref_gpu.data(),
-      energy_weight_gpu.data(),
-      energy_error_gpu.data());
-    CHECK(gpuMemcpy(energy_error_cpu.data(), energy_error_gpu.data(), mem, gpuMemcpyDeviceToHost));
-    double Nc_with_weight = 0.0;
-    for (int n = 0; n < Nc; ++n) {
-      Nc_with_weight += energy_weight_cpu[n];
-      energy_shift_per_structure += energy_error_cpu[n];
-    }
-    if (Nc_with_weight > 0.0) {
-      energy_shift_per_structure /= Nc_with_weight;
-    }
-  }
-
-  gpu_sum_pe_error<<<Nc, block_size, sizeof(double) * block_size>>>(
-    energy_shift_per_structure,
-    Na.data(),
-    Na_sum.data(),
-    energy.data(),
-    energy_ref_gpu.data(),
-    energy_weight_gpu.data(),
-    energy_error_gpu.data());
-  CHECK(gpuMemcpy(energy_error_cpu.data(), energy_error_gpu.data(), mem, gpuMemcpyDeviceToHost));
-
-  std::vector<double> rmse_array(para.num_types + 1, 0.0);
-  std::vector<int> count_array(para.num_types + 1, 0);
-  for (int n = 0; n < Nc; ++n) {
-    double rmse_temp = energy_error_cpu[n];
-    if (use_weight) {
-      rmse_temp *= double(weight_cpu[n]) * weight_cpu[n];
-    }
-    for (int t = 0; t < para.num_types + 1; ++t) {
-      if (has_type[t * Nc + n]) {
-        rmse_array[t] += rmse_temp;
-        ++count_array[t];
-      }
-    }
-  }
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      rmse_array[t] = sqrt(rmse_array[t] / count_array[t]);
-    }
-  }
-  return rmse_array;
+  gpu_energy_residual<<<Nc, 256>>>(Na.data(), Na_sum.data(), energy.data(),
+    energy_ref_gpu.data(), energy_error_gpu.data());
+  GPU_CHECK_KERNEL
+  gpu_energy_shift<<<1, 256>>>(Nc, energy_error_gpu.data(), energy_weight_gpu.data(), do_shift,
+    loss_result_gpu.data() + para.num_types + 1);
+  GPU_CHECK_KERNEL
+  gpu_energy_errors<<<(Nc + 255) / 256, 256>>>(Nc, loss_result_gpu.data() + para.num_types + 1,
+    energy_weight_gpu.data(), energy_error_gpu.data());
+  GPU_CHECK_KERNEL
+  return reduce_structure_errors(para.num_types, use_weight, LossMode::structure, 1,
+    nullptr, &energy_shift_per_structure);
 }
 
 static __global__ void gpu_sum_virial_error(
@@ -710,16 +716,16 @@ static __global__ void gpu_sum_virial_error(
   int* g_Na_sum,
   float* g_virial,
   float* g_virial_ref,
-  float* error_gpu)
+  double* error_gpu)
 {
   int tid = threadIdx.x;
   int bid = blockIdx.x;
   int Na = g_Na[bid];
   int N1 = g_Na_sum[bid];
   int N2 = N1 + Na;
-  extern __shared__ float s_virial[];
+  extern __shared__ double s_virial[];
   for (int d = 0; d < 6; ++d) {
-    s_virial[d * blockDim.x + tid] = 0.0f;
+    s_virial[d * blockDim.x + tid] = 0.0;
   }
 
   for (int n = N1 + tid; n < N2; n += blockDim.x) {
@@ -739,53 +745,34 @@ static __global__ void gpu_sum_virial_error(
   }
 
   if (tid == 0) {
-    float error_sum = 0.0f;
+    double error_sum = 0.0;
     for (int d = 0; d < 6; ++d) {
-      float diff = s_virial[d * blockDim.x + 0] / Na - g_virial_ref[d * gridDim.x + bid];
+      double diff = s_virial[d * blockDim.x + 0] / Na - g_virial_ref[d * gridDim.x + bid];
       error_sum += (d >= 3) ? (shear_weight * diff * diff) : (diff * diff);
     }
     error_gpu[bid] = error_sum;
   }
 }
 
-std::vector<float> Dataset::get_rmse_virial(
+std::vector<double> Dataset::get_rmse_virial(
   NEP_Parameters& para, const bool use_weight, int device_id, int num_components)
 {
   CHECK(gpuSetDevice(device_id));
 
-  std::vector<float> rmse_array(para.num_types + 1, 0.0f);
-  std::vector<int> count_array(para.num_types + 1, 0);
-
-  int mem = sizeof(float) * Nc;
   const int block_size = 256;
 
   float shear_weight =
     (num_components == 6) ? (use_weight ? para.lambda_shear * para.lambda_shear : 1.0f) : 0.0f;
-  gpu_sum_virial_error<<<Nc, block_size, sizeof(float) * block_size * 6>>>(
+  gpu_sum_virial_error<<<Nc, block_size, sizeof(double) * block_size * 6>>>(
     N,
     shear_weight,
     Na.data(),
     Na_sum.data(),
     virial.data(),
     virial_ref_gpu.data(),
-    error_gpu.data());
-  CHECK(gpuMemcpy(error_cpu.data(), error_gpu.data(), mem, gpuMemcpyDeviceToHost));
-  for (int n = 0; n < Nc; ++n) {
-    if (structures[n].has_virial) {
-      float rmse_temp = use_weight ? weight_cpu[n] * weight_cpu[n] * error_cpu[n] : error_cpu[n];
-      for (int t = 0; t < para.num_types + 1; ++t) {
-        if (has_type[t * Nc + n]) {
-          rmse_array[t] += rmse_temp;
-          count_array[t] += num_components;
-        }
-      }
-    }
-  }
-
-  for (int t = 0; t <= para.num_types; ++t) {
-    if (count_array[t] > 0) {
-      rmse_array[t] = sqrt(rmse_array[t] / count_array[t]);
-    }
-  }
-  return rmse_array;
+    energy_error_gpu.data());
+  GPU_CHECK_KERNEL
+  auto values = reduce_structure_errors(para.num_types, use_weight, LossMode::virial, num_components,
+    has_virial_gpu.data());
+  return values;
 }

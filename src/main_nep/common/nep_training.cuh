@@ -71,14 +71,16 @@ public:
   void initialize(const NEP_Energy_Parameters& para);
   void evaluate(NEP_Energy_Parameters& para, Dataset& data, EnergyDifference& energy_difference,
     int batch, int candidate, int device_id);
-  void accumulate_fitness(const NEP_Energy_Parameters& para, float* fitness_total);
-  void accumulate_energy_difference(const NEP_Energy_Parameters& para, float* fitness_total);
+  void apply_training_energy_bias(int candidate, int bias_index, float* parameters) const;
+  void accumulate_fitness(const NEP_Energy_Parameters& para, double* fitness_total);
+  void accumulate_energy_difference(const NEP_Energy_Parameters& para, double* fitness_total);
   NEP_Energy_Error get_error(NEP_Energy_Parameters& para, Dataset& data,
     EnergyDifference& energy_difference, bool is_train, int batch);
 
 private:
-  std::vector<float> fitness_energy;
-  std::vector<float> fitness_force;
-  std::vector<float> fitness_virial;
-  std::vector<float> fitness_ediff;
+  std::vector<double> fitness_energy;
+  std::vector<double> fitness_force;
+  std::vector<double> fitness_virial;
+  std::vector<double> fitness_ediff;
+  std::vector<double> energy_shift;
 };

@@ -40,10 +40,11 @@ public:
   std::vector<float> bec_ref_cpu;         // reference BEC in CPU
 
   std::vector<bool> has_bec;
+  GPU_Vector<unsigned char> has_bec_gpu;
 
   void construct(const Dataset& dataset, const std::vector<NEP_Charge_Labels>& labels);
-  std::vector<float> get_rmse_charge(NEP_Charge_Parameters& para, Dataset& dataset, int device_id);
-  std::vector<float> get_rmse_bec(NEP_Charge_Parameters& para, Dataset& dataset, int device_id);
+  std::vector<double> get_rmse_charge(NEP_Charge_Parameters& para, Dataset& dataset, int device_id);
+  std::vector<double> get_rmse_bec(NEP_Charge_Parameters& para, Dataset& dataset, int device_id);
 };
 
 void copy_nep_charge_predictions(NEP_Charge_Dataset& data, bool has_bec);

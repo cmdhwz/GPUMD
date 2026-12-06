@@ -161,9 +161,10 @@ void NEP::find_force(
 
     if (calculate_q_scaler) {
       update_nep_q_scaler(
-        dataset[device_id].N, annmb[device_id].dim, nep_data[device_id].descriptors.data(),
+        dataset[device_id].N, annmb[device_id].dim - (para.model_type == 3 ? 1 : 0), nep_data[device_id].descriptors.data(),
         para.q_scaler_gpu[device_id].data(), para.q_scaler_max[device_id].data(),
         para.q_scaler_min[device_id].data());
+      continue;
     }
 
     zero_nep_outputs(dataset[device_id]);
@@ -202,6 +203,8 @@ void NEP::parameter_groups(std::vector<int>& groups)
 {
   NEP_Potential_Parameters& para = *model_parameters;
   find_nep_type_of_variable(para, groups, 1, 1);
+  para.sigma_groups.assign(para.number_of_variables, 1);
+  std::fill(para.sigma_groups.begin(), para.sigma_groups.begin() + para.number_of_variables_ann, 0);
 }
 
 void NEP::read_model(float* parameters)
@@ -307,11 +310,19 @@ int NEP::prepare_data()
 void NEP::prepare_training()
 {
   NEP_Potential_Parameters& para = *model_parameters;
+  if (para.model_type == 3) {
+    const float temperature_scaler = 0.001f;
+    for (int device = 0; device < training->device_count; ++device) {
+      CHECK(gpuSetDevice(device));
+      para.q_scaler_gpu[device].copy_from_host(&temperature_scaler, 1, annmb[device].dim - 1);
+    }
+  }
+  if (para.fine_tune || para.import_q_scaler) return;
   int devices = training->device_count;
   std::vector<float> dummy_solution(para.number_of_variables * devices, para.initial_para);
   for (int batch = 0; batch < training->num_batches; ++batch) {
     find_force(para, dummy_solution.data(), training->train_set[batch],
-      (para.fine_tune || para.import_q_scaler) ? false : true, devices);
+      true, devices);
   }
 }
 
@@ -330,7 +341,7 @@ void NEP::evaluate(int batch, const float* population)
   }
 }
 
-void NEP::accumulate_fitness(float* fitness_total)
+void NEP::accumulate_fitness(double* fitness_total)
 {
   NEP_Potential_Parameters& para = *model_parameters;
   energy_loss.accumulate_fitness(para, fitness_total);
@@ -357,6 +368,13 @@ void NEP::report_error(const TrainingReport& report)
     test = energy_loss.get_error(para, training->test_set[0], energy_difference, false, 0);
   }
   training->write_model(para, report);
+  if (!report.alternative.empty()) {
+    const auto& error = training->has_test_set ? test : train;
+    printf("%s %s RMSE: energy %.7g force %.7g virial %.7g ediff %.7g\n",
+      report.alternative.c_str(), training->has_test_set ? "validation" : "train-only",
+      error.energy, error.force, error.virial, error.ediff);
+    return;
+  }
   write_nep_energy_error(stdout, report, train, test, para.has_ediff_combinations);
   write_nep_energy_error(training->fid_loss_out, report, train, test, para.has_ediff_combinations);
   if (training->has_test_set) {

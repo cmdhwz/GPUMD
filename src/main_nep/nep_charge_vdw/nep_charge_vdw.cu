@@ -1430,6 +1430,7 @@ void NEP_Charge_VDW::find_force(
         data.N, ann.dim, storage.descriptors.data(),
         para.q_scaler_gpu[device_id].data(), para.q_scaler_max[device_id].data(),
         para.q_scaler_min[device_id].data());
+      continue;
     }
 
     zero_nep_long_range_outputs(data);
@@ -1515,6 +1516,14 @@ void NEP_Charge_VDW::parameter_groups(std::vector<int>& groups)
 {
   NEP_Charge_Parameters& para = *model_parameters;
   find_nep_type_of_variable(para, groups, 2, 1);
+  para.sigma_groups.assign(para.number_of_variables, 1);
+  std::fill(para.sigma_groups.begin(), para.sigma_groups.begin() + para.number_of_variables_ann, 0);
+  const auto& ann = annmb[0];
+  const int stride = ann.num_neurons1 * (ann.dim + 4);
+  for (int t = 0; t < para.num_types; ++t) {
+    int first = t * stride + ann.num_neurons1 * (ann.dim + 2);
+    std::fill(para.sigma_groups.begin() + first, para.sigma_groups.begin() + first + ann.num_neurons1, 2);
+  }
 }
 
 void NEP_Charge_VDW::read_model(float* parameters)
@@ -1563,11 +1572,12 @@ int NEP_Charge_VDW::prepare_data()
 void NEP_Charge_VDW::prepare_training()
 {
   NEP_Charge_Parameters& para = *model_parameters;
+  if (para.fine_tune || para.import_q_scaler) return;
   int devices = training->device_count;
   std::vector<float> dummy_solution(para.number_of_variables * devices, para.initial_para);
   for (int batch = 0; batch < training->num_batches; ++batch) {
     find_force(para, dummy_solution.data(), training->train_set[batch],
-      (para.fine_tune || para.import_q_scaler) ? false : true, devices);
+      true, devices);
   }
 }
 
@@ -1582,7 +1592,9 @@ void NEP_Charge_VDW::evaluate(int batch, const float* population)
     for (int device = 0; device < count; ++device) {
       Dataset& data = training->train_set[batch][device];
       energy_loss.evaluate(para, data, energy_difference, batch, first + device, device);
-      auto rmse_charge_array = charge_data.get(data).get_rmse_charge(para, data, device);
+      std::vector<double> rmse_charge_array(para.num_types + 1, 0.0);
+      if (para.lambda_q != 0.0f)
+        rmse_charge_array = charge_data.get(data).get_rmse_charge(para, data, device);
       auto rmse_bec_array = charge_data.get(data).get_rmse_bec(para, data, device);
       for (int t = 0; t <= para.num_types; ++t) {
         int index = first + device + t * para.population_size;
@@ -1593,7 +1605,7 @@ void NEP_Charge_VDW::evaluate(int batch, const float* population)
   }
 }
 
-void NEP_Charge_VDW::accumulate_fitness(float* fitness_total)
+void NEP_Charge_VDW::accumulate_fitness(double* fitness_total)
 {
   NEP_Charge_Parameters& para = *model_parameters;
   energy_loss.accumulate_fitness(para, fitness_total);
@@ -1630,6 +1642,14 @@ void NEP_Charge_VDW::report_error(const TrainingReport& report)
     bec_test = charge_data.get(test_data).get_rmse_bec(para, test_data, 0).back();
   }
   training->write_model(para, report);
+  if (!report.alternative.empty()) {
+    const auto& error = training->has_test_set ? test : train;
+    printf("%s %s RMSE: energy %.7g force %.7g virial %.7g charge %.7g bec %.7g ediff %.7g\n",
+      report.alternative.c_str(), training->has_test_set ? "validation" : "train-only",
+      error.energy, error.force, error.virial, training->has_test_set ? charge_test : charge_train,
+      training->has_test_set ? bec_test : bec_train, error.ediff);
+    return;
+  }
   write_nep_charge_error(stdout, report, train, test,
     charge_train, bec_train, charge_test, bec_test, para.has_ediff_combinations);
   write_nep_charge_error(training->fid_loss_out, report, train, test,

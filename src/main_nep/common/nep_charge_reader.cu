@@ -38,6 +38,7 @@ void NEP_Charge_Reader::read_structure(const XYZ_Record& record, Structure& stru
 
   int bec_offset = record.get_property_offset("bec");
   label.has_bec = bec_offset >= 0;
+  structure.has_bec = label.has_bec;
   label.bec.resize(structure.num_atom * 9);
   if (label.has_bec) {
     charge_parameters.has_bec = true;
