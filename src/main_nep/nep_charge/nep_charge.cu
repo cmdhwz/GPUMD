@@ -604,13 +604,13 @@ struct QnepBatchPointers {
 
 template <int B>
 static __global__ void find_force_charge_real_space_batched(
-  int N, const int* NN_sum, const int* NN, const int* NL, const int* reverse, const int* symmetric,
+  int N, const int* NN_sum, const int* NN, const int* NL, const int* symmetric,
   const float* x, const float* y, const float* z, const float* er, const float* f2,
   float self_coefficient, QnepBatchPointers views)
 {
   const int lane = threadIdx.x & 31, atom = blockIdx.x * 4 + threadIdx.x / 32;
   if (atom >= N) return;
-  const bool fast = symmetric[atom];
+  const bool fast = symmetric && symmetric[atom];
   float d[B] = {}, sums[B][9] = {};
   float q_center[B];
   #pragma unroll
@@ -619,19 +619,13 @@ static __global__ void find_force_charge_real_space_batched(
   for (int j = lane; j < NN[atom]; j += 32) {
     const int e = NN_sum[atom] + j, other = NL[e];
     const float rx = x[e], ry = y[e], rz = z[e], er_edge = er[e], coeff = f2[e];
-    const int back = fast && other != atom ? reverse[e] : 0;
-    const float bx = fast && other != atom ? x[back] : 0.0f;
-    const float by = fast && other != atom ? y[back] : 0.0f;
-    const float bz = fast && other != atom ? z[back] : 0.0f;
-    const float back_coeff = fast && other != atom ? f2[back] : 0.0f;
     #pragma unroll
     for (int p = 0; p < B; ++p) {
       const float q2 = views.charge[p][other], qq = q_center[p] * q2;
       const float f = coeff * qq, fx = rx * f, fy = ry * f, fz = rz * f;
       d[p] += q2 * er_edge; energy[p] += double(qq) * er_edge;
       if (fast && other != atom) {
-        const float bf = back_coeff * qq;
-        sums[p][0] += fx - bx * bf; sums[p][1] += fy - by * bf; sums[p][2] += fz - bz * bf;
+        sums[p][0] += 2.0f * fx; sums[p][1] += 2.0f * fy; sums[p][2] += 2.0f * fz;
       } else if (!fast) {
         sums[p][0] += fx; sums[p][1] += fy; sums[p][2] += fz;
         atomicAdd(&views.force[p][other], -fx);
@@ -669,9 +663,9 @@ static __global__ void find_force_charge_real_space_batched(
   }
 }
 
-template <int B>
+template <int B, bool cached>
 static __global__ void find_force_radial_batched(int N, int edges, NEP_Charge::ParaMB p,
-  const int* NN_sum, const int* NN, const int* NL, const int* type, const int* reverse,
+  const int* NN_sum, const int* NN, const int* NL, const int* type,
   const int* symmetric, bool use_gather, const float* x, const float* y, const float* z, const float* fnp,
   QnepBatchPointers views)
 {
@@ -682,33 +676,36 @@ static __global__ void find_force_radial_batched(int N, int edges, NEP_Charge::P
   float* cache = shared_W + warp * B * slots;
   for (int i = lane; i < B * slots; i += 32) cache[i] = views.W[i / slots][size_t(i % slots) * N + atom];
   __syncwarp();
-  const bool fast = use_gather && symmetric[atom];
+  const bool fast = use_gather && symmetric && symmetric[atom];
   const int t1 = type[atom];
   float sums[B][9] = {};
   for (int j = lane; j < NN[atom]; j += 32) {
     const int e = NN_sum[atom] + j, other = NL[e], t2 = type[other];
     const float rx = x[e], ry = y[e], rz = z[e];
-    const int back = fast && other != atom ? reverse[e] : 0;
-    const float bx = fast && other != atom ? x[back] : 0.0f;
-    const float by = fast && other != atom ? y[back] : 0.0f;
-    const float bz = fast && other != atom ? z[back] : 0.0f;
+    float computed[MAX_NUM_N];
+    if (!cached) {
+      const float d = sqrt(rx * rx + ry * ry + rz * rz), inv = 1.0f / p.rc_radial;
+      float fc, fcp, fn[MAX_NUM_N], derivatives[MAX_NUM_N];
+      find_fc_and_fcp(p.rc_radial, inv, d, fc, fcp);
+      find_fn_and_fnp(p.basis_size_radial, inv, d, fc, fcp, fn, derivatives);
+      for (int k = 0; k <= p.basis_size_radial; ++k) computed[k] = derivatives[k] / d;
+    }
     float own[B] = {}, reaction[B] = {};
     for (int k = 0; k <= p.basis_size_radial; ++k) {
-      const float value = fnp[size_t(k) * edges + e];
-      const float back_value = fast && other != atom ? fnp[size_t(k) * edges + back] : 0.0f;
+      const float value = cached ? fnp[size_t(k) * edges + e] : computed[k];
       #pragma unroll
       for (int q = 0; q < B; ++q) {
         own[q] += value * cache[q * slots + t2 * (p.basis_size_radial + 1) + k];
         if (fast && other != atom)
-          reaction[q] += back_value * views.W[q][(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other];
+          reaction[q] += value * views.W[q][(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other];
       }
     }
     #pragma unroll
     for (int q = 0; q < B; ++q) {
       const float fx = own[q] * rx, fy = own[q] * ry, fz = own[q] * rz;
       if (fast && other != atom) {
-        sums[q][0] += fx - reaction[q] * bx; sums[q][1] += fy - reaction[q] * by;
-        sums[q][2] += fz - reaction[q] * bz;
+        sums[q][0] += fx + reaction[q] * rx; sums[q][1] += fy + reaction[q] * ry;
+        sums[q][2] += fz + reaction[q] * rz;
       } else if (!fast) {
         sums[q][0] += fx; sums[q][1] += fy; sums[q][2] += fz;
         atomicAdd(&views.force[q][other], -fx); atomicAdd(&views.force[q][N + other], -fy);
@@ -754,14 +751,13 @@ static __device__ int radial_structure(int atom, int Nc, const int* Na_sum)
 
 static __global__ void find_reverse_radial(int N, int Nc, const int* Na_sum,
   const int* NN_sum, const int* NN, const int* NL, const float* x, const float* y, const float* z,
-  int* reverse, int* symmetric)
+  int* symmetric)
 {
   const int atom = blockIdx.x * blockDim.x + threadIdx.x;
   if (atom >= N) return;
   const int structure = radial_structure(atom, Nc, Na_sum);
   for (int j = 0; j < NN[atom]; ++j) {
     const int e = NN_sum[atom] + j, other = NL[e];
-    reverse[e] = -1;
     if (other == atom) continue;
     int lo = NN_sum[other], hi = lo + NN[other];
     const int end = hi;
@@ -774,8 +770,8 @@ static __global__ void find_reverse_radial(int N, int Nc, const int* Na_sum,
       const float dx = x[e] + x[k], dy = y[e] + y[k], dz = z[e] + z[k];
       if (dx * dx + dy * dy + dz * dz < 1.0e-8f) { match = k; ++count; }
     }
-    if (count == 1) reverse[e] = match;
-    else atomicExch(&symmetric[structure], 0);
+    if (count != 1 || x[match] != -x[e] || y[match] != -y[e] || z[match] != -z[e])
+      atomicExch(&symmetric[structure], 0);
   }
 }
 
@@ -795,7 +791,7 @@ static bool qnep_use_radial_warp(int N, int edges, int types, int basis, bool ca
 static __global__ void find_force_radial_cached_warp(
   int N, const int* NN_sum, const int* NN, const int* NL, NEP_Charge::ParaMB p,
   const int* type, const float* x, const float* y, const float* z,
-  const float* W, const float* fnp, int edges, const int* reverse, const int* symmetric,
+  const float* W, const float* fnp, int edges, const int* symmetric,
   float* fx, float* fy, float* fz, float* virial)
 {
   extern __shared__ float shared_W[];
@@ -817,13 +813,12 @@ static __global__ void find_force_radial_cached_warp(
       coeff += fnp[size_t(k) * edges + edge] * cache[t * (p.basis_size_radial + 1) + k];
     const float f[3] = {coeff * r[0], coeff * r[1], coeff * r[2]};
     if (gather && other != atom) {
-      const int back = reverse[edge];
       float react = 0.0f;
       for (int k = 0; k <= p.basis_size_radial; ++k)
-        react += fnp[size_t(k) * edges + back] * W[(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other];
-      sums[0] += f[0] - react * x[back];
-      sums[1] += f[1] - react * y[back];
-      sums[2] += f[2] - react * z[back];
+        react += fnp[size_t(k) * edges + edge] * W[(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other];
+      sums[0] += f[0] + react * r[0];
+      sums[1] += f[1] + react * r[1];
+      sums[2] += f[2] + react * r[2];
     } else if (!gather) {
       sums[0] += f[0]; sums[1] += f[1]; sums[2] += f[2];
       atomicAdd(&fx[other], -f[0]); atomicAdd(&fy[other], -f[1]); atomicAdd(&fz[other], -f[2]);
@@ -1958,8 +1953,7 @@ static __global__ void find_force_charge_real_space(
 
 #ifndef USE_HIP
 static __global__ void find_force_charge_real_space_cooperative(
-  int N, int Nc, bool all_single, const int* Na_sum, const int* num_cell, const int* pbc,
-  const int* reverse, const int* atom_symmetric,
+  int N, const int* atom_symmetric,
   float alpha, float two_alpha_over_sqrt_pi,
   const int* NN_sum, const int* NN, const int* NL, const float* charge,
   const float* x, const float* y, const float* z, const float* cached_erfc,
@@ -1970,11 +1964,7 @@ static __global__ void find_force_charge_real_space_cooperative(
   const int n1 = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (n1 >= N) return;
   const float q1 = charge[n1];
-  int structure = 0;
-  if (!atom_symmetric && !all_single) structure = radial_structure(n1, Nc, Na_sum);
-  const bool old_fast = !atom_symmetric && (all_single || !pbc[structure] ||
-    (num_cell[3 * structure] == 1 && num_cell[3 * structure + 1] == 1 && num_cell[3 * structure + 2] == 1));
-  const bool fast = atom_symmetric ? atom_symmetric[n1] : old_fast;
+  const bool fast = atom_symmetric && atom_symmetric[n1];
   const int count = NN[n1], start = NN_sum[n1];
   float dsum = 0.0f, cx = 0.0f, cy = 0.0f, cz = 0.0f;
   float vxx = 0.0f, vyy = 0.0f, vzz = 0.0f, vxy = 0.0f, vyz = 0.0f, vzx = 0.0f;
@@ -1998,19 +1988,8 @@ static __global__ void find_force_charge_real_space_cooperative(
     dsum += q2 * er;
     esum += double(qq) * er;
     const float xf = rx * f2, yf = ry * f2, zf = rz * f2;
-    if (old_fast) {
+    if (fast && n2 != n1) {
       cx += 2.0f * xf; cy += 2.0f * yf; cz += 2.0f * zf;
-    } else if (fast && n2 != n1) {
-      const int back = reverse[index];
-      const float bx = x[back], by = y[back], bz = z[back];
-      float bf;
-      if (cached_f2) bf = cached_f2[back] * qq;
-      else {
-        const float d = sqrt(bx * bx + by * by + bz * bz), inv = 1.0f / d;
-        bf = erfc(alpha * d) * inv + two_alpha_over_sqrt_pi * exp(-alpha * alpha * d * d);
-        bf *= -0.5f * K_C_SP * qq * inv * inv;
-      }
-      cx += xf - bx * bf; cy += yf - by * bf; cz += zf - bz * bf;
     } else if (!fast) {
       cx += xf; cy += yf; cz += zf;
       atomicAdd(&fx[n2], -xf); atomicAdd(&fy[n2], -yf); atomicAdd(&fz[n2], -zf);
@@ -2613,24 +2592,23 @@ void NEP_Charge::prepare_radial_symmetry(Dataset& data, const NEP_Neighbor& neig
     if (!legacy_all && !entry->radial_symmetry_attempted) {
       QnepProfileScope build("cache_build");
       entry->radial_symmetry_attempted = true;
-      const size_t count = size_t(data.total_NN_radial) + size_t(data.N) + size_t(data.Nc);
+      const size_t count = size_t(data.N) + size_t(data.Nc);
       if (data.total_NN_radial > 0 && count <= size_t(-1) / sizeof(int) &&
           cache_fits(count * sizeof(int), data.device_id)) {
-        std::unique_ptr<GPU_Vector<int>> reverse(new GPU_Vector<int>), atoms(new GPU_Vector<int>),
+        std::unique_ptr<GPU_Vector<int>> atoms(new GPU_Vector<int>),
           structures(new GPU_Vector<int>);
-        if (reverse->try_allocate(data.total_NN_radial) && atoms->try_allocate(data.N) &&
+        if (atoms->try_allocate(data.N) &&
             structures->try_allocate(data.Nc)) {
           init_radial_symmetry<<<(data.Nc + 127) / 128, 128>>>(data.Nc, structures->data());
           GPU_CHECK_KERNEL
           find_reverse_radial<<<(data.N + 127) / 128, 128>>>(data.N, data.Nc, data.Na_sum.data(),
             data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(),
             neighbors.x12_radial.data(), neighbors.y12_radial.data(), neighbors.z12_radial.data(),
-            reverse->data(), structures->data());
+            structures->data());
           GPU_CHECK_KERNEL
           radial_symmetry_atoms<<<(data.N + 127) / 128, 128>>>(data.N, data.Nc, data.Na_sum.data(),
             structures->data(), atoms->data());
           GPU_CHECK_KERNEL
-          entry->reverse_radial = std::move(reverse);
           entry->radial_symmetric_atom = std::move(atoms);
           entry->radial_symmetric_structure = std::move(structures);
         }
@@ -2651,7 +2629,6 @@ void NEP_Charge::compute_charge_real_space(
 
   const float* erfc_r = nullptr;
   const float* f2_coeff = nullptr;
-  const int* reverse_radial = nullptr;
   const int* radial_symmetric_atom = nullptr;
   const int* radial_symmetric_structure = nullptr;
   for (auto& entry : neighbor_cache[data.device_id]) {
@@ -2682,8 +2659,7 @@ void NEP_Charge::compute_charge_real_space(
 
   prepare_radial_symmetry(data, neighbors);
   for (const auto& entry : neighbor_cache[data.device_id]) {
-    if (entry->dataset == &data && entry->neighbor.get() == &neighbors && entry->reverse_radial) {
-      reverse_radial = entry->reverse_radial->data();
+    if (entry->dataset == &data && entry->neighbor.get() == &neighbors && entry->radial_symmetric_atom) {
       radial_symmetric_atom = entry->radial_symmetric_atom->data();
       radial_symmetric_structure = entry->radial_symmetric_structure->data();
       break;
@@ -2715,7 +2691,7 @@ void NEP_Charge::compute_charge_real_space(
     int max_nn = 0, single_structures = 0;
     for (int i = 0; i < data.N; ++i) {
       const int structure = int(std::upper_bound(data.Na_sum_cpu.begin(), data.Na_sum_cpu.end(), i) - data.Na_sum_cpu.begin()) - 1;
-      if (cooperative ? (radial_symmetric_structure ? !symmetric[structure] : !single[i]) : !data.single_cell_neighbors)
+      if (cooperative ? (radial_symmetric_structure ? !symmetric[structure] : true) : !data.single_cell_neighbors)
         atomic_edges += static_cast<size_t>(nn[i]);
       max_nn = std::max(max_nn, nn[i]);
     }
@@ -2736,8 +2712,7 @@ void NEP_Charge::compute_charge_real_space(
 #ifndef USE_HIP
   if (!legacy_all) {
     find_force_charge_real_space_cooperative<<<(data.N - 1) / 4 + 1, 128>>>(
-      data.N, data.Nc, data.single_cell_neighbors, data.Na_sum.data(), data.num_cell.data(), data.pbc.data(),
-      reverse_radial, radial_symmetric_atom,
+      data.N, radial_symmetric_atom,
       charge_para.alpha, charge_para.two_alpha_over_sqrt_pi,
       data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(),
       charge_dataset.charge_shifted.data(), neighbors.x12_radial.data(), neighbors.y12_radial.data(),
@@ -2841,7 +2816,8 @@ void NEP_Charge::compute_forces(
           radial_W = storage.radial_W->data();
           for (auto& cached : neighbor_cache[data.device_id]) {
             if (cached->dataset != &data || cached->neighbor.get() != &neighbors) continue;
-            if (!cached->radial_fnp_attempted) {
+            const char* fnp_setting = std::getenv("GPUMD_QNEP_RADIAL_FNP_CACHE");
+            if ((!fnp_setting || std::strcmp(fnp_setting, "0") != 0) && !cached->radial_fnp_attempted) {
               QnepProfileScope build("cache_build");
               cached->radial_fnp_attempted = true;
               const size_t edges = size_t(data.total_NN_radial);
@@ -2919,14 +2895,12 @@ void NEP_Charge::compute_forces(
 #endif
   storage.angular_warp_used = angular_warp;
   storage.angular_edges_used = angular_edges != nullptr;
-  const int* radial_reverse = nullptr;
   const int* radial_symmetric = nullptr;
 #ifndef USE_HIP
   const char* gather_setting = std::getenv("GPUMD_QNEP_RADIAL_GATHER");
   if (radial_warp && (!gather_setting || std::strcmp(gather_setting, "0") != 0))
     for (const auto& entry : neighbor_cache[data.device_id])
-      if (entry->dataset == &data && entry->neighbor.get() == &neighbors && entry->reverse_radial) {
-        radial_reverse = entry->reverse_radial->data();
+      if (entry->dataset == &data && entry->neighbor.get() == &neighbors && entry->radial_symmetric_atom) {
         radial_symmetric = entry->radial_symmetric_atom->data();
         break;
       }
@@ -2960,7 +2934,7 @@ void NEP_Charge::compute_forces(
     find_force_radial_cached_warp<<<(data.N - 1) / 4 + 1, 128, radial_shared>>>(
       data.N, data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(),
       paramb, data.type.data(), neighbors.x12_radial.data(), neighbors.y12_radial.data(),
-      neighbors.z12_radial.data(), radial_W, radial_fnp, data.total_NN_radial, radial_reverse, radial_symmetric,
+      neighbors.z12_radial.data(), radial_W, radial_fnp, data.total_NN_radial, radial_symmetric,
       data.force.data(), data.force.data() + data.N, data.force.data() + 2 * data.N, data.virial.data());
     GPU_CHECK_KERNEL
   } else
@@ -3772,8 +3746,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
     if (cached->dataset == &data && cached->neighbor.get() == &neighbors) { entry = cached.get(); break; }
   const bool use_gather = !gather || std::strcmp(gather, "0") != 0;
   if (!entry || (paramb.charge_mode == 1 && (!entry->erfc_r || !entry->f2_coeff)) ||
-      ((paramb.charge_mode == 1 || use_gather) && (!entry->reverse_radial || !entry->radial_symmetric_atom)) ||
-      !entry->radial_fnp_over_d || !storage.radial_W ||
+      !storage.radial_W ||
       storage.radial_W->size() < size_t(data.N) * paramb.num_types * (paramb.basis_size_radial + 1) ||
       !qnep_use_radial_warp(data.N, data.total_NN_radial, paramb.num_types,
         paramb.basis_size_radial, true)) return 0;
@@ -3805,7 +3778,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
     QnepProfileScope profile("ewald_real");
 #define QNEP_REAL_BATCH(B) find_force_charge_real_space_batched<B><<<(data.N - 1) / 4 + 1, 128>>>( \
     data.N, data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(), \
-    entry->reverse_radial->data(), entry->radial_symmetric_atom->data(), neighbors.x12_radial.data(), \
+    entry->radial_symmetric_atom ? entry->radial_symmetric_atom->data() : nullptr, neighbors.x12_radial.data(), \
     neighbors.y12_radial.data(), neighbors.z12_radial.data(), entry->erfc_r->data(), entry->f2_coeff->data(), \
     charge_para.two_alpha_over_sqrt_pi, views)
     if (width == 4) { QNEP_REAL_BATCH(4); } else { QNEP_REAL_BATCH(2); }
@@ -3828,12 +3801,16 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
   {
     QnepProfileScope profile("force_radial");
     const size_t shared = size_t(4) * width * paramb.num_types * (paramb.basis_size_radial + 1) * sizeof(float);
-#define QNEP_RADIAL_BATCH(B) find_force_radial_batched<B><<<(data.N - 1) / 4 + 1, 128, shared>>>( \
+#define QNEP_RADIAL_BATCH(B, C) find_force_radial_batched<B, C><<<(data.N - 1) / 4 + 1, 128, shared>>>( \
     data.N, data.total_NN_radial, paramb, data.NN_radial_sum.data(), data.NN_radial.data(), \
-    neighbors.NL_radial.data(), data.type.data(), entry->reverse_radial ? entry->reverse_radial->data() : nullptr, \
+    neighbors.NL_radial.data(), data.type.data(), \
     entry->radial_symmetric_atom ? entry->radial_symmetric_atom->data() : nullptr, use_gather, \
-    neighbors.x12_radial.data(), neighbors.y12_radial.data(), neighbors.z12_radial.data(), entry->radial_fnp_over_d->data(), views)
-    if (width == 4) { QNEP_RADIAL_BATCH(4); } else { QNEP_RADIAL_BATCH(2); }
+    neighbors.x12_radial.data(), neighbors.y12_radial.data(), neighbors.z12_radial.data(), entry->radial_fnp_over_d ? entry->radial_fnp_over_d->data() : nullptr, views)
+    if (entry->radial_fnp_over_d) {
+      if (width == 4) { QNEP_RADIAL_BATCH(4, true); } else { QNEP_RADIAL_BATCH(2, true); }
+    } else {
+      if (width == 4) { QNEP_RADIAL_BATCH(4, false); } else { QNEP_RADIAL_BATCH(2, false); }
+    }
 #undef QNEP_RADIAL_BATCH
     GPU_CHECK_KERNEL
   }
@@ -3947,7 +3924,9 @@ bool NEP_Charge::profile_batch_ready(int batch) const
     const char* angular_setting = std::getenv("GPUMD_QNEP_ANGULAR_FORCE");
     if ((!angular_setting || std::strcmp(angular_setting, "legacy") != 0) && h && (!storage.angular_H || storage.angular_H->size() < h) &&
         (!storage.angular_H_failed_size || h < storage.angular_H_failed_size)) return false;
-    if (w_ready && w && selected && !selected->radial_fnp_attempted) return false;
+    const char* fnp_setting = std::getenv("GPUMD_QNEP_RADIAL_FNP_CACHE");
+    if ((!fnp_setting || std::strcmp(fnp_setting, "0") != 0) &&
+        w_ready && w && selected && !selected->radial_fnp_attempted) return false;
 #ifndef USE_HIP
     const char* radial_gather_setting = std::getenv("GPUMD_QNEP_RADIAL_GATHER");
     if ((!radial_gather_setting || std::strcmp(radial_gather_setting, "0") != 0) && selected &&

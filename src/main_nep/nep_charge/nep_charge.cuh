@@ -210,7 +210,7 @@ private:
     std::unique_ptr<GPU_Vector<float>> moment_angular;
     std::unique_ptr<GPU_Vector<float>> radial_fnp_over_d;
     std::unique_ptr<GPU_Vector<float>> angular_edges;
-    std::unique_ptr<GPU_Vector<int>> reverse_radial, radial_symmetric_structure, radial_symmetric_atom;
+    std::unique_ptr<GPU_Vector<int>> radial_symmetric_structure, radial_symmetric_atom;
     std::unique_ptr<GPU_Vector<float>> zbl_force, zbl_virial;
     std::unique_ptr<GPU_Vector<double>> zbl_energy;
     bool coefficients_attempted = false;
@@ -231,7 +231,6 @@ private:
       moment_angular.reset();
       radial_fnp_over_d.reset();
       angular_edges.reset();
-      reverse_radial.reset();
       radial_symmetric_structure.reset();
       radial_symmetric_atom.reset();
       zbl_force.reset();
