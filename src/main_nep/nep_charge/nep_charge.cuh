@@ -94,6 +94,8 @@ public:
     int scratch_device = 0;
     bool radial_W_used = false;
     bool angular_H_used = false;
+    bool angular_warp_used = false;
+    bool angular_edges_used = false;
     ~NEP_Charge_Data() {
       if (radial_W || angular_H) {
         int previous = scratch_device;
@@ -171,6 +173,7 @@ private:
     std::unique_ptr<GPU_Vector<float>> moment_radial;
     std::unique_ptr<GPU_Vector<float>> moment_angular;
     std::unique_ptr<GPU_Vector<float>> radial_fnp_over_d;
+    std::unique_ptr<GPU_Vector<float>> angular_edges;
     std::unique_ptr<GPU_Vector<float>> zbl_force, zbl_virial;
     std::unique_ptr<GPU_Vector<double>> zbl_energy;
     bool coefficients_attempted = false;
@@ -178,6 +181,7 @@ private:
     bool moment_angular_attempted = false;
     bool moments_reported = false;
     bool radial_fnp_attempted = false;
+    bool angular_edges_attempted = false;
     bool zbl_attempted = false;
     ~NeighborCacheEntry() {
       int previous = device;
@@ -188,6 +192,7 @@ private:
       moment_radial.reset();
       moment_angular.reset();
       radial_fnp_over_d.reset();
+      angular_edges.reset();
       zbl_force.reset();
       zbl_virial.reset();
       zbl_energy.reset();
