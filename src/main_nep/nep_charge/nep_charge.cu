@@ -2553,6 +2553,7 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
   data.kpoint_dataset = nullptr;
   data.kpoint_legacy = legacy_all;
   data.active_kpoint_offset = nullptr;
+  data.active_kpoint_capacity = 0;
   data.active_kx = data.active_ky = data.active_kz = data.active_G = nullptr;
 
   for (const auto& cached : data.kpoint_cache) {
@@ -2570,6 +2571,7 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
         data.S_real.resize(capacity); data.S_imag.resize(capacity);
       }
       data.active_kpoint_offset = cached.gpu_offsets->data();
+      data.active_kpoint_capacity = capacity;
       data.active_kx = cached.gpu_kx->data(); data.active_ky = cached.gpu_ky->data();
       data.active_kz = cached.gpu_kz->data(); data.active_G = cached.gpu_G->data();
       data.kpoint_dataset = &dataset;
@@ -2584,6 +2586,7 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
       data.G.copy_from_host(cached.G.data(), count);
     }
     data.active_kpoint_offset = data.kpoint_offset.data();
+    data.active_kpoint_capacity = capacity;
     data.active_kx = data.kx.data(); data.active_ky = data.ky.data();
     data.active_kz = data.kz.data(); data.active_G = data.G.data();
     data.kpoint_dataset = &dataset;
@@ -2629,6 +2632,7 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
   GPU_CHECK_KERNEL
   data.kpoint_dataset = &dataset;
   data.active_kpoint_offset = data.kpoint_offset.data();
+  data.active_kpoint_capacity = static_cast<size_t>(required_capacity);
   data.active_kx = data.kx.data(); data.active_ky = data.ky.data();
   data.active_kz = data.kz.data(); data.active_G = data.G.data();
   const size_t cache_bytes = (static_cast<size_t>(dataset.Nc) + 1) * sizeof(int) +
@@ -3861,33 +3865,29 @@ bool NEP_Charge::prepare_batch_long_range(size_t k_count, size_t nc_count, int w
 {
   if (batch_S_real && batch_lr_width >= width && batch_k_capacity >= k_count && batch_nc_capacity >= nc_count) return true;
   if (batch_failed_k && width >= batch_failed_width && k_count >= batch_failed_k && nc_count >= batch_failed_nc) return false;
-  size_t k = std::max(k_count, batch_k_capacity), nc = std::max(nc_count, batch_nc_capacity);
+  const size_t k = std::max(k_count, batch_k_capacity), nc = std::max(nc_count, batch_nc_capacity);
   const int count = width;
-  if (k <= size_t(-1) / (size_t(count) * 2 * sizeof(float)) &&
-      nc <= size_t(-1) / (size_t(count) * (6 * sizeof(float) + sizeof(double)))) {
-    const size_t kb = k * count * 2 * sizeof(float), nb = nc * count * (6 * sizeof(float) + sizeof(double));
-    if (kb > size_t(-1) - nb || !cache_fits(kb + nb, 0)) { k = k_count; nc = nc_count; }
-  } else { k = k_count; nc = nc_count; }
-  if (k > size_t(-1) / (size_t(count) * 2 * sizeof(float)) || nc > size_t(-1) / (size_t(count) * (6 * sizeof(float) + sizeof(double)))) return false;
-  const size_t kb = k * count * 2 * sizeof(float), nb = nc * count * (6 * sizeof(float) + sizeof(double));
-  if (kb > size_t(-1) - nb || !cache_fits(kb + nb, 0)) {
-    batch_failed_k = k_count; batch_failed_nc = nc_count; batch_failed_width = width;
-    return false;
-  }
-  std::unique_ptr<GPU_Vector<float>> sr(new GPU_Vector<float>), si(new GPU_Vector<float>),
-    virial(new GPU_Vector<float>);
-  std::unique_ptr<GPU_Vector<double>> energy(new GPU_Vector<double>);
-  if (!sr->try_allocate(size_t(count) * k) || !si->try_allocate(size_t(count) * k) ||
-      !energy->try_allocate(size_t(count) * nc) || !virial->try_allocate(size_t(count) * 6 * nc)) {
-    batch_failed_k = k_count; batch_failed_nc = nc_count; batch_failed_width = width;
-    return false;
-  }
-  batch_S_real = std::move(sr); batch_S_imag = std::move(si);
-  batch_reciprocal_energy = std::move(energy); batch_reciprocal_virial = std::move(virial);
-  batch_k_capacity = k; batch_nc_capacity = nc;
-  batch_lr_width = count;
-  batch_failed_k = batch_failed_nc = 0; batch_failed_width = 0;
-  return true;
+  auto attempt = [&](size_t attempt_k, size_t attempt_nc) {
+    if (attempt_k > size_t(-1) / (size_t(count) * 2 * sizeof(float)) ||
+        attempt_nc > size_t(-1) / (size_t(count) * (6 * sizeof(float) + sizeof(double)))) return false;
+    const size_t kb = attempt_k * count * 2 * sizeof(float);
+    const size_t nb = attempt_nc * count * (6 * sizeof(float) + sizeof(double));
+    if (kb > size_t(-1) - nb || !cache_fits(kb + nb, 0)) return false;
+    std::unique_ptr<GPU_Vector<float>> sr(new GPU_Vector<float>), si(new GPU_Vector<float>),
+      virial(new GPU_Vector<float>);
+    std::unique_ptr<GPU_Vector<double>> energy(new GPU_Vector<double>);
+    if (!sr->try_allocate(size_t(count) * attempt_k) || !si->try_allocate(size_t(count) * attempt_k) ||
+        !energy->try_allocate(size_t(count) * attempt_nc) || !virial->try_allocate(size_t(count) * 6 * attempt_nc)) return false;
+    batch_S_real = std::move(sr); batch_S_imag = std::move(si);
+    batch_reciprocal_energy = std::move(energy); batch_reciprocal_virial = std::move(virial);
+    batch_k_capacity = attempt_k; batch_nc_capacity = attempt_nc;
+    batch_lr_width = count;
+    batch_failed_k = batch_failed_nc = 0; batch_failed_width = 0;
+    return true;
+  };
+  if (attempt(k, nc) || ((k != k_count || nc != nc_count) && attempt(k_count, nc_count))) return true;
+  batch_failed_k = k_count; batch_failed_nc = nc_count; batch_failed_width = width;
+  return false;
 }
 
 int NEP_Charge::prepare_candidate_slots(int requested)
@@ -4224,7 +4224,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
   if (requested < 2) return 0;
   const int width = prepare_candidate_slots(requested);
   if (width < 2) return 0;
-  const bool long_range_batch = prepare_batch_long_range(storage.S_real.size(), size_t(data.Nc), width);
+  const bool long_range_batch = prepare_batch_long_range(storage.active_kpoint_capacity, size_t(data.Nc), width);
   candidate_slots_active = true;
   auto& ann = annmb[0];
   QnepBatchPointers views = {};
@@ -4431,14 +4431,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
     slot.swap_with(storage, data, charge);
   }
   candidate_slots_active = false;
-  if (width > candidate_batch_used) {
-    const auto& slot = *candidate_slots[0];
-    const size_t bytes = (slot.Fp.size() + slot.charge_derivative.size() + slot.sum_fxyz.size() +
-      slot.D_real.size() + slot.charge.size() + slot.charge_shifted.size() + slot.force.size() +
-      slot.virial.size() + slot.radial_W->size()) * sizeof(float) + slot.energy.size() * sizeof(double);
-    candidate_batch_used = width;
-    candidate_batch_bytes = bytes * candidate_slots.size();
-  }
+  candidate_batch_used = std::max(candidate_batch_used, width);
   return width;
 #endif
 }
@@ -4449,7 +4442,6 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
   int devices = training->device_count;
   cache_training_data = true;
   candidate_batch_used = 1;
-  candidate_batch_bytes = 0;
   candidate_first_width = candidate_angular_width = 1;
   candidate_desc_batch = candidate_lr_batch = candidate_h_reuse = false;
   candidate_radial_cache = candidate_angular_edges = false;
@@ -4497,13 +4489,24 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
     }
     first += devices;
   }
-  if (QnepProfile::instance().is_active())
+  if (QnepProfile::instance().is_active()) {
+    size_t candidate_batch_bytes = 0;
+    for (const auto& slot : candidate_slots) {
+      candidate_batch_bytes += (slot->Fp.size() + slot->charge_derivative.size() + slot->sum_fxyz.size() +
+        slot->D_real.size() + slot->charge.size() + slot->charge_shifted.size() + slot->force.size() +
+        slot->virial.size() + slot->radial_W->size()) * sizeof(float) + slot->energy.size() * sizeof(double);
+    }
+    if (batch_S_real) candidate_batch_bytes += batch_S_real->size() * sizeof(float);
+    if (batch_S_imag) candidate_batch_bytes += batch_S_imag->size() * sizeof(float);
+    if (batch_reciprocal_virial) candidate_batch_bytes += batch_reciprocal_virial->size() * sizeof(float);
+    if (batch_reciprocal_energy) candidate_batch_bytes += batch_reciprocal_energy->size() * sizeof(double);
     printf("qNEP batch path: batch_candidates=%d first_width=%d workspace=%.2f MiB "
       "radial_fnp_cache=%s desc_angular_batch=%d ewald_lr_batch=%d angular_batch=%d "
       "angular_H_reuse=%s angular_edge_cache=%s\n", candidate_batch_used, candidate_first_width,
       double(candidate_batch_bytes) / 1048576.0, candidate_radial_cache ? "yes" : "no",
       candidate_desc_batch ? candidate_first_width : 1, candidate_lr_batch ? candidate_first_width : 1,
       candidate_angular_width, candidate_h_reuse ? "yes" : "no", candidate_angular_edges ? "yes" : "no");
+  }
   cache_training_data = false;
 }
 

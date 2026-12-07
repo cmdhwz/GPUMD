@@ -113,6 +113,7 @@ public:
     }
     GPU_Vector<int> kpoint_offset;
     const int* active_kpoint_offset = nullptr;
+    size_t active_kpoint_capacity = 0;
     const float* active_kx = nullptr;
     const float* active_ky = nullptr;
     const float* active_kz = nullptr;
@@ -205,7 +206,6 @@ private:
   int candidate_first_width = 1, candidate_angular_width = 1;
   bool candidate_desc_batch = false, candidate_lr_batch = false, candidate_h_reuse = false;
   bool candidate_radial_cache = false, candidate_angular_edges = false;
-  size_t candidate_batch_bytes = 0;
   int prepare_candidate_slots(int requested);
   bool prepare_batch_long_range(size_t k_count, size_t nc_count, int width);
   int evaluate_candidate_batch(int batch, const float* population, int remaining);
