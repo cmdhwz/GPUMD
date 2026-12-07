@@ -617,14 +617,16 @@ static __global__ void angular_sums_from_moments_batched(
     for (int k = 0; k <= p.basis_size_angular; ++k) {
       const size_t base = (size_t(t) * (p.basis_size_angular + 1) + k) * num_abc;
       const float moment = moments[(base + a) * size_t(N) + atom];
-      for (int n = 0; n <= p.n_max_angular; ++n) {
+      #pragma unroll
+      for (int n = 0; n < 9; ++n) if (n <= p.n_max_angular) {
         const int c = get_c_index(type_base + t, n, k, p.n_max_angular,
           p.basis_size_angular, p.num_c_radial);
         #pragma unroll
         for (int q = 0; q < B; ++q) sum[q][n] += views.c[q][c] * moment;
       }
     }
-  for (int n = 0; n <= p.n_max_angular; ++n)
+  #pragma unroll
+  for (int n = 0; n < 9; ++n) if (n <= p.n_max_angular)
     #pragma unroll
     for (int q = 0; q < B; ++q)
       views.sum_fxyz[q][(size_t(n) * num_abc + a) * size_t(N) + atom] = sum[q][n];
@@ -1733,6 +1735,151 @@ static __global__ void find_bec_angular(
     atomicAdd(&g_bec[n1 + 6 * N], center_bec[6]);
     atomicAdd(&g_bec[n1 + 7 * N], center_bec[7]);
     atomicAdd(&g_bec[n1 + 8 * N], center_bec[8]);
+  }
+}
+
+struct QnepLongRangeBatchViews {
+  const float* charge[4];
+  const float* S_real[4];
+  const float* S_imag[4];
+  double* reciprocal_energy[4];
+  float* reciprocal_virial[4];
+  float* D[4];
+  float* force[4];
+  float* virial[4];
+  double* energy[4];
+};
+
+template <int B>
+static __global__ void find_charge_reciprocal_totals_batched(
+  const int Nc, const float alpha_factor, const int* pbc, const int* offsets,
+  const float* kx, const float* ky, const float* kz, const float* G,
+  QnepLongRangeBatchViews views)
+{
+  const int nc = blockIdx.x * blockDim.x + threadIdx.x;
+  if (nc >= Nc || !pbc[nc]) return;
+  double e[B] = {};
+  float v[B][6] = {};
+  for (int k = offsets[nc]; k < offsets[nc + 1]; ++k) {
+    const float x = kx[k], y = ky[k], z = kz[k];
+    const float g = G[k];
+    const float factor = 2.0f * alpha_factor + 2.0f / (x * x + y * y + z * z);
+    #pragma unroll
+    for (int p = 0; p < B; ++p) {
+      const float sr = views.S_real[p][k], si = views.S_imag[p][k];
+      const float gss = g * (sr * sr + si * si);
+      e[p] += gss;
+      v[p][0] += gss * (1.0f - factor * x * x);
+      v[p][1] += gss * (1.0f - factor * y * y);
+      v[p][2] += gss * (1.0f - factor * z * z);
+      v[p][3] -= gss * (factor * x * y);
+      v[p][4] -= gss * (factor * y * z);
+      v[p][5] -= gss * (factor * z * x);
+    }
+  }
+  #pragma unroll
+  for (int p = 0; p < B; ++p) {
+    views.reciprocal_energy[p][nc] = e[p];
+    for (int d = 0; d < 6; ++d) views.reciprocal_virial[p][nc * 6 + d] = v[p][d];
+  }
+}
+
+template <int B>
+static __global__ void find_force_charge_long_range_batched(
+  const int N, const float alpha, const float two_alpha_over_sqrt_pi,
+  const int* Na, const int* Na_sum, const int* g_pbc,
+  const float* g_x, const float* g_y, const float* g_z,
+  const int* g_kpoint_offset, const float* g_kx, const float* g_ky,
+  const float* g_kz, const float* g_G, QnepLongRangeBatchViews views)
+{
+  const int N1 = Na_sum[blockIdx.x];
+  const int N2 = N1 + Na[blockIdx.x];
+  const int is_periodic = g_pbc[blockIdx.x];
+  const int kpoint_begin = g_kpoint_offset[blockIdx.x];
+  const int num_kpoints = g_kpoint_offset[blockIdx.x + 1] - kpoint_begin;
+  for (int n = N1 + threadIdx.x + blockIdx.y * blockDim.x;
+       n < N2; n += gridDim.y * blockDim.x) {
+    const float x = g_x[n], y = g_y[n], z = g_z[n];
+    if (is_periodic) {
+      float force[B][3] = {};
+      float D[B] = {};
+      for (int nk = 0; nk < num_kpoints; ++nk) {
+        const int k = kpoint_begin + nk;
+        const float kx = g_kx[k], ky = g_ky[k], kz = g_kz[k];
+        const float kr = kx * x + ky * y + kz * z;
+        const float G = g_G[k];
+        float sin_kr, cos_kr;
+        sincosf(kr, &sin_kr, &cos_kr);
+        #pragma unroll
+        for (int p = 0; p < B; ++p) {
+          const float sr = views.S_real[p][k], si = views.S_imag[p][k];
+          const float imag_term = G * (sr * sin_kr + si * cos_kr);
+          D[p] += G * (sr * cos_kr - si * sin_kr);
+          force[p][0] += kx * imag_term;
+          force[p][1] += ky * imag_term;
+          force[p][2] += kz * imag_term;
+        }
+      }
+      #pragma unroll
+      for (int p = 0; p < B; ++p) {
+        views.energy[p][n] += K_C_SP * views.reciprocal_energy[p][blockIdx.x] / (N2 - N1);
+        for (int d = 0; d < 6; ++d) {
+          views.virial[p][n + N * d] += K_C_SP * views.reciprocal_virial[p][blockIdx.x * 6 + d] / (N2 - N1);
+        }
+        views.D[p][n] = 2.0f * K_C_SP * D[p];
+        const float charge_factor = K_C_SP * 2.0f * views.charge[p][n];
+        views.force[p][n] += charge_factor * force[p][0];
+        views.force[p][n + N] += charge_factor * force[p][1];
+        views.force[p][n + 2 * N] += charge_factor * force[p][2];
+      }
+    } else {
+      const float alpha_squared = alpha * alpha;
+      float q1[B], D[B], force[B][3] = {}, virial[B][6] = {};
+      double energy[B];
+      #pragma unroll
+      for (int p = 0; p < B; ++p) {
+        q1[p] = views.charge[p][n];
+        energy[p] = 0.5 * q1[p] * q1[p] * two_alpha_over_sqrt_pi;
+        D[p] = q1[p] * two_alpha_over_sqrt_pi;
+      }
+      for (int n2 = N1; n2 < N2; ++n2) {
+        if (n2 == n) continue;
+        const float x12 = g_x[n2] - x, y12 = g_y[n2] - y, z12 = g_z[n2] - z;
+        const float d12sq = x12 * x12 + y12 * y12 + z12 * z12;
+        const float d12 = sqrt(d12sq);
+        const float d12inv = 1.0f / d12;
+        const float exp_alpha = exp(-alpha_squared * d12sq);
+        const float erf_r = erf(alpha * d12) * d12inv;
+        #pragma unroll
+        for (int p = 0; p < B; ++p) {
+          const float q2 = views.charge[p][n2];
+          const float qq = q1[p] * q2;
+          const float f2 = -K_C_SP * qq *
+            (erf_r - two_alpha_over_sqrt_pi * exp_alpha) / d12sq;
+          const float f12[3] = {x12 * f2, y12 * f2, z12 * f2};
+          energy[p] += 0.5 * qq * erf_r;
+          D[p] += q2 * erf_r;
+          force[p][0] += f12[0];
+          force[p][1] += f12[1];
+          force[p][2] += f12[2];
+          virial[p][0] -= 0.5f * x12 * f12[0];
+          virial[p][1] -= 0.5f * y12 * f12[1];
+          virial[p][2] -= 0.5f * z12 * f12[2];
+          virial[p][3] -= 0.5f * x12 * f12[1];
+          virial[p][4] -= 0.5f * y12 * f12[2];
+          virial[p][5] -= 0.5f * z12 * f12[0];
+        }
+      }
+      #pragma unroll
+      for (int p = 0; p < B; ++p) {
+        views.energy[p][n] += K_C_SP * energy[p];
+        for (int d = 0; d < 6; ++d) views.virial[p][n + N * d] += virial[p][d];
+        views.D[p][n] = K_C_SP * D[p];
+        views.force[p][n] += force[p][0];
+        views.force[p][n + N] += force[p][1];
+        views.force[p][n + 2 * N] += force[p][2];
+      }
+    }
   }
 }
 
@@ -3130,6 +3277,8 @@ void NEP_Charge::evict_optional(int device_id)
   auto& data = nep_data[device_id];
   if (device_id == 0 && !candidate_slots_active) {
     candidate_slots.clear();
+    batch_S_real.reset(); batch_S_imag.reset(); batch_reciprocal_energy.reset(); batch_reciprocal_virial.reset();
+    batch_k_capacity = batch_nc_capacity = batch_failed_k = batch_failed_nc = 0;
     candidate_attempted_width = 0;
     candidate_attempted_W_size = 0;
   }
@@ -3229,7 +3378,7 @@ void NEP_Charge::apply_zbl(Dataset& data, const NEP_Neighbor& neighbors)
 
 void NEP_Charge::compute_candidate_front(const ANN& ann, Dataset& data,
   NEP_Charge_Dataset& charge_dataset, const NEP_Neighbor& neighbors,
-  NEP_Charge_Data& storage, const float* scaler, bool has_bec)
+  NEP_Charge_Data& storage, const float* scaler, bool has_bec, bool include_long_range)
 {
   zero_nep_long_range_outputs(data);
 
@@ -3244,6 +3393,7 @@ void NEP_Charge::compute_candidate_front(const ANN& ann, Dataset& data,
     compute_bec(ann, data, neighbors, storage);
   }
 
+  if (!include_long_range) return;
   // Long range: reciprocal-space Ewald for PPP and direct erf summation for FFF.
   { QnepProfileScope profile("ewald_sf"); compute_nep_structure_factor(
     data, charge_dataset.charge_shifted.data(), storage.active_kpoint_offset,
@@ -3458,6 +3608,32 @@ bool NEP_Charge::CandidateSlot::allocate(const NEP_Charge_Data& storage)
     energy.try_allocate(storage.D_real.size()) && radial_W->try_allocate(storage.radial_W->size());
 }
 
+bool NEP_Charge::prepare_batch_long_range(size_t k_count, size_t nc_count)
+{
+  if (batch_S_real && batch_k_capacity >= k_count && batch_nc_capacity >= nc_count) return true;
+  if (batch_failed_k && k_count >= batch_failed_k && nc_count >= batch_failed_nc) return false;
+  const size_t k = std::max(k_count, batch_k_capacity), nc = std::max(nc_count, batch_nc_capacity);
+  if (k > size_t(-1) / (8 * sizeof(float)) || nc > size_t(-1) / (4 * (6 * sizeof(float) + sizeof(double)))) return false;
+  const size_t kb = k * 8 * sizeof(float), nb = nc * 4 * (6 * sizeof(float) + sizeof(double));
+  if (kb > size_t(-1) - nb || !cache_fits(kb + nb, 0)) {
+    batch_failed_k = k_count; batch_failed_nc = nc_count;
+    return false;
+  }
+  std::unique_ptr<GPU_Vector<float>> sr(new GPU_Vector<float>), si(new GPU_Vector<float>),
+    virial(new GPU_Vector<float>);
+  std::unique_ptr<GPU_Vector<double>> energy(new GPU_Vector<double>);
+  if (!sr->try_allocate(4 * k) || !si->try_allocate(4 * k) ||
+      !energy->try_allocate(4 * nc) || !virial->try_allocate(24 * nc)) {
+    batch_failed_k = k_count; batch_failed_nc = nc_count;
+    return false;
+  }
+  batch_S_real = std::move(sr); batch_S_imag = std::move(si);
+  batch_reciprocal_energy = std::move(energy); batch_reciprocal_virial = std::move(virial);
+  batch_k_capacity = k; batch_nc_capacity = nc;
+  batch_failed_k = batch_failed_nc = 0;
+  return true;
+}
+
 int NEP_Charge::prepare_candidate_slots(int requested)
 {
   auto& storage = nep_data[0];
@@ -3498,10 +3674,11 @@ void NEP_Charge::CandidateSlot::swap_with(NEP_Charge_Data& storage, Dataset& dat
 
 NEP_Charge::~NEP_Charge()
 {
-  if (gpu_energy_loss || !candidate_slots.empty()) {
+  if (gpu_energy_loss || !candidate_slots.empty() || batch_S_real) {
     int previous = 0;
     CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(0));
     candidate_slots.clear();
+    batch_S_real.reset(); batch_S_imag.reset(); batch_reciprocal_energy.reset(); batch_reciprocal_virial.reset();
     gpu_energy_loss.reset(); gpu_force_loss.reset(); gpu_virial_loss.reset();
     gpu_charge_loss.reset(); gpu_bec_loss.reset(); gpu_energy_shift.reset(); gpu_ediff_loss.reset();
     CHECK(gpuSetDevice(previous));
@@ -3786,6 +3963,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
   if (requested < 2) return 0;
   const int width = prepare_candidate_slots(requested);
   if (width < 2) return 0;
+  const bool long_range_batch = prepare_batch_long_range(storage.S_real.size(), size_t(data.Nc));
   candidate_slots_active = true;
   auto& ann = annmb[0];
   QnepBatchPointers views = {};
@@ -3811,7 +3989,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
     storage.active_parameters = population + size_t(p) * para.number_of_variables;
     bind_parameters(storage.active_parameters, ann);
     compute_descriptors(ann, data, neighbors, storage, angular_batch);
-    compute_candidate_front(ann, data, charge, neighbors, storage, para.q_scaler_gpu[0].data(), false);
+    compute_candidate_front(ann, data, charge, neighbors, storage, para.q_scaler_gpu[0].data(), false, !long_range_batch);
     slot.swap_with(storage, data, charge);
   }
   for (int p = 0; p < width; ++p) {
@@ -3819,6 +3997,44 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
     views.charge[p] = slot.charge_shifted.data(); views.W[p] = slot.radial_W->data();
     views.D[p] = slot.D_real.data(); views.force[p] = slot.force.data();
     views.virial[p] = slot.virial.data(); views.energy[p] = slot.energy.data();
+  }
+  if (long_range_batch) {
+    QnepLongRangeBatchViews lr = {};
+    float* sr[4] = {}, *si[4] = {};
+    const float* charges[4] = {};
+    for (int p = 0; p < width; ++p) {
+      charges[p] = lr.charge[p] = views.charge[p];
+      sr[p] = batch_S_real->data() + size_t(p) * batch_k_capacity;
+      si[p] = batch_S_imag->data() + size_t(p) * batch_k_capacity;
+      lr.S_real[p] = sr[p]; lr.S_imag[p] = si[p];
+      lr.reciprocal_energy[p] = batch_reciprocal_energy->data() + size_t(p) * batch_nc_capacity;
+      lr.reciprocal_virial[p] = batch_reciprocal_virial->data() + size_t(p) * 6 * batch_nc_capacity;
+      lr.D[p] = views.D[p]; lr.force[p] = views.force[p];
+      lr.virial[p] = views.virial[p]; lr.energy[p] = views.energy[p];
+    }
+    {
+      QnepProfileScope profile("ewald_sf");
+      compute_nep_structure_factor_batched(data, width, charges, storage.active_kpoint_offset,
+        storage.active_kx, storage.active_ky, storage.active_kz, sr, si);
+#define QNEP_TOTALS(B) find_charge_reciprocal_totals_batched<B><<<(data.Nc + 127) / 128, 128>>>( \
+        data.Nc, charge_para.alpha_factor, data.pbc.data(), storage.active_kpoint_offset, \
+        storage.active_kx, storage.active_ky, storage.active_kz, storage.active_G, lr)
+      if (width == 4) { QNEP_TOTALS(4); } else { QNEP_TOTALS(2); }
+#undef QNEP_TOTALS
+      GPU_CHECK_KERNEL
+    }
+    {
+      QnepProfileScope profile("ewald_lr");
+      const int tiles = (data.max_Na - 1) / 128 + 1;
+      const dim3 grid(data.Nc, tiles < 65535 ? tiles : 65535);
+#define QNEP_LR(B) find_force_charge_long_range_batched<B><<<grid, 128>>>( \
+        data.N, charge_para.alpha, charge_para.two_alpha_over_sqrt_pi, data.Na.data(), data.Na_sum.data(), \
+        data.pbc.data(), data.r.data(), data.r.data() + data.N, data.r.data() + 2 * data.N, \
+        storage.active_kpoint_offset, storage.active_kx, storage.active_ky, storage.active_kz, storage.active_G, lr)
+      if (width == 4) { QNEP_LR(4); } else { QNEP_LR(2); }
+#undef QNEP_LR
+      GPU_CHECK_KERNEL
+    }
   }
   if (paramb.charge_mode == 1) {
     QnepProfileScope profile("ewald_real");

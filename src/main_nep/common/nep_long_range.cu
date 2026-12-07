@@ -59,6 +59,48 @@ static __global__ void find_structure_factor(
   }
 }
 
+#if !defined(USE_HIP) && !defined(USE_CJ)
+struct StructureFactorBatchPointers {
+  const float* weights[4];
+  float* S_real[4];
+  float* S_imag[4];
+};
+
+template <int B>
+static __global__ void find_structure_factor_batched(
+  const int* Na, const int* Na_sum, StructureFactorBatchPointers views,
+  const float* g_x, const float* g_y, const float* g_z,
+  const int* g_kpoint_offset, const float* g_kx, const float* g_ky, const float* g_kz)
+{
+  const int N1 = Na_sum[blockIdx.x];
+  const int N2 = N1 + Na[blockIdx.x];
+  const int kpoint_begin = g_kpoint_offset[blockIdx.x];
+  const int num_kpoints = g_kpoint_offset[blockIdx.x + 1] - kpoint_begin;
+  for (int nk = threadIdx.x + blockIdx.y * blockDim.x; nk < num_kpoints;
+       nk += blockDim.x * gridDim.y) {
+    const int nc_nk = kpoint_begin + nk;
+    const float kx = g_kx[nc_nk], ky = g_ky[nc_nk], kz = g_kz[nc_nk];
+    float real[B] = {}, imag[B] = {};
+    for (int n = N1; n < N2; ++n) {
+      const float kr = kx * g_x[n] + ky * g_y[n] + kz * g_z[n];
+      float sin_kr, cos_kr;
+      sincosf(kr, &sin_kr, &cos_kr);
+      #pragma unroll
+      for (int p = 0; p < B; ++p) {
+        const float weight = views.weights[p][n];
+        real[p] += weight * cos_kr;
+        imag[p] -= weight * sin_kr;
+      }
+    }
+    #pragma unroll
+    for (int p = 0; p < B; ++p) {
+      views.S_real[p][nc_nk] = real[p];
+      views.S_imag[p][nc_nk] = imag[p];
+    }
+  }
+}
+#endif
+
 static __global__ void zero_total_charge(
   const int* Na,
   const int* Na_sum,
@@ -344,6 +386,38 @@ void compute_nep_structure_factor(
     kpoint_offset, kx, ky, kz, S_real, S_imag);
   GPU_CHECK_KERNEL
 }
+
+#if !defined(USE_HIP) && !defined(USE_CJ)
+void compute_nep_structure_factor_batched(
+  const Dataset& dataset, int width, const float* const* weights,
+  const int* kpoint_offset,
+  const float* kx, const float* ky, const float* kz,
+  float* const* S_real, float* const* S_imag)
+{
+  if (width != 2 && width != 4) {
+    throw std::invalid_argument("structure factor batch width must be 2 or 4");
+  }
+  StructureFactorBatchPointers views = {};
+  for (int p = 0; p < width; ++p) {
+    views.weights[p] = weights[p];
+    views.S_real[p] = S_real[p];
+    views.S_imag[p] = S_imag[p];
+  }
+  const dim3 grid(dataset.Nc, 4);
+  if (width == 4) {
+    find_structure_factor_batched<4><<<grid, 256>>>(
+      dataset.Na.data(), dataset.Na_sum.data(), views,
+      dataset.r.data(), dataset.r.data() + dataset.N, dataset.r.data() + dataset.N * 2,
+      kpoint_offset, kx, ky, kz);
+  } else {
+    find_structure_factor_batched<2><<<grid, 256>>>(
+      dataset.Na.data(), dataset.Na_sum.data(), views,
+      dataset.r.data(), dataset.r.data() + dataset.N, dataset.r.data() + dataset.N * 2,
+      kpoint_offset, kx, ky, kz);
+  }
+  GPU_CHECK_KERNEL
+}
+#endif
 
 void add_nep_vdw_long_range(
   Dataset& dataset,

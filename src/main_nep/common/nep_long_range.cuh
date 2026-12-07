@@ -36,6 +36,15 @@ void compute_nep_structure_factor(
   const float* kx, const float* ky, const float* kz,
   float* S_real, float* S_imag);
 
+#if !defined(USE_HIP) && !defined(USE_CJ)
+// Pointer arrays reside on the host; their elements point to device buffers.
+void compute_nep_structure_factor_batched(
+  const Dataset& dataset, int width, const float* const* weights,
+  const int* kpoint_offset,
+  const float* kx, const float* ky, const float* kz,
+  float* const* S_real, float* const* S_imag);
+#endif
+
 void add_nep_vdw_long_range(
   Dataset& dataset,
   float alpha,

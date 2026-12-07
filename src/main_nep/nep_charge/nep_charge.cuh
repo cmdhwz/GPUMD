@@ -193,12 +193,17 @@ private:
     void swap_with(NEP_Charge_Data& storage, Dataset& data, NEP_Charge_Dataset& charge);
   };
   std::vector<std::unique_ptr<CandidateSlot>> candidate_slots;
+  std::unique_ptr<GPU_Vector<float>> batch_S_real, batch_S_imag, batch_reciprocal_virial;
+  std::unique_ptr<GPU_Vector<double>> batch_reciprocal_energy;
+  size_t batch_k_capacity = 0, batch_nc_capacity = 0;
+  size_t batch_failed_k = 0, batch_failed_nc = 0;
   bool candidate_slots_active = false;
   int candidate_attempted_width = 0;
   size_t candidate_attempted_W_size = 0;
   int candidate_batch_used = 1;
   size_t candidate_batch_bytes = 0;
   int prepare_candidate_slots(int requested);
+  bool prepare_batch_long_range(size_t k_count, size_t nc_count);
   int evaluate_candidate_batch(int batch, const float* population, int remaining);
   NEP_Neighbor neighbor[16];
   struct NeighborCacheEntry {
@@ -323,7 +328,8 @@ private:
     NEP_Charge_Data& storage);
   void evaluate_device_candidate(Dataset& data, int candidate, int device_id);
   void compute_candidate_front(const ANN& ann, Dataset& data, NEP_Charge_Dataset& charge_dataset,
-    const NEP_Neighbor& neighbors, NEP_Charge_Data& storage, const float* scaler, bool has_bec);
+    const NEP_Neighbor& neighbors, NEP_Charge_Data& storage, const float* scaler, bool has_bec,
+    bool include_long_range = true);
   void compute_forces(
     const ANN& ann, Dataset& data, const NEP_Neighbor& neighbors,
     NEP_Charge_Data& storage, bool skip_radial = false);
