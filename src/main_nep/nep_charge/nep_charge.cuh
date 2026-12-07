@@ -96,6 +96,7 @@ public:
     bool angular_H_used = false;
     bool angular_warp_used = false;
     bool angular_edges_used = false;
+    bool radial_gather_used = false;
     ~NEP_Charge_Data() {
       if (radial_W || angular_H) {
         int previous = scratch_device;
@@ -174,6 +175,7 @@ private:
     std::unique_ptr<GPU_Vector<float>> moment_angular;
     std::unique_ptr<GPU_Vector<float>> radial_fnp_over_d;
     std::unique_ptr<GPU_Vector<float>> angular_edges;
+    std::unique_ptr<GPU_Vector<int>> reverse_radial, radial_symmetric_structure, radial_symmetric_atom;
     std::unique_ptr<GPU_Vector<float>> zbl_force, zbl_virial;
     std::unique_ptr<GPU_Vector<double>> zbl_energy;
     bool coefficients_attempted = false;
@@ -182,6 +184,7 @@ private:
     bool moments_reported = false;
     bool radial_fnp_attempted = false;
     bool angular_edges_attempted = false;
+    bool radial_symmetry_attempted = false;
     bool zbl_attempted = false;
     ~NeighborCacheEntry() {
       int previous = device;
@@ -193,6 +196,9 @@ private:
       moment_angular.reset();
       radial_fnp_over_d.reset();
       angular_edges.reset();
+      reverse_radial.reset();
+      radial_symmetric_structure.reset();
+      radial_symmetric_atom.reset();
       zbl_force.reset();
       zbl_virial.reset();
       zbl_energy.reset();
@@ -200,6 +206,7 @@ private:
       CHECK(gpuSetDevice(previous));
     }
   };
+  void prepare_radial_symmetry(Dataset& data, const NEP_Neighbor& neighbors);
   std::vector<std::unique_ptr<NeighborCacheEntry>> neighbor_cache[16];
   std::vector<const Dataset*> uncached_neighbors[16];
   std::vector<const Dataset*> reported_real_path[16];
