@@ -36,6 +36,7 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include "utilities/gpu_vector.cuh"
 #include "utilities/nep_utilities.cuh"
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 
@@ -592,6 +593,149 @@ static __global__ void prepare_radial_W(int N, NEP_Charge::ParaMB p, NEP_Charge:
 }
 
 #ifndef USE_HIP
+struct QnepBatchPointers {
+  const float* charge[4];
+  const float* W[4];
+  float* D[4];
+  float* force[4];
+  float* virial[4];
+  double* energy[4];
+};
+
+template <int B>
+static __global__ void find_force_charge_real_space_batched(
+  int N, const int* NN_sum, const int* NN, const int* NL, const int* reverse, const int* symmetric,
+  const float* x, const float* y, const float* z, const float* er, const float* f2,
+  float self_coefficient, QnepBatchPointers views)
+{
+  const int lane = threadIdx.x & 31, atom = blockIdx.x * 4 + threadIdx.x / 32;
+  if (atom >= N) return;
+  const bool fast = symmetric[atom];
+  float d[B] = {}, sums[B][9] = {};
+  float q_center[B];
+  #pragma unroll
+  for (int p = 0; p < B; ++p) q_center[p] = views.charge[p][atom];
+  double energy[B] = {};
+  for (int j = lane; j < NN[atom]; j += 32) {
+    const int e = NN_sum[atom] + j, other = NL[e];
+    const float rx = x[e], ry = y[e], rz = z[e], er_edge = er[e], coeff = f2[e];
+    const int back = fast && other != atom ? reverse[e] : 0;
+    const float bx = fast && other != atom ? x[back] : 0.0f;
+    const float by = fast && other != atom ? y[back] : 0.0f;
+    const float bz = fast && other != atom ? z[back] : 0.0f;
+    const float back_coeff = fast && other != atom ? f2[back] : 0.0f;
+    #pragma unroll
+    for (int p = 0; p < B; ++p) {
+      const float q2 = views.charge[p][other], qq = q_center[p] * q2;
+      const float f = coeff * qq, fx = rx * f, fy = ry * f, fz = rz * f;
+      d[p] += q2 * er_edge; energy[p] += double(qq) * er_edge;
+      if (fast && other != atom) {
+        const float bf = back_coeff * qq;
+        sums[p][0] += fx - bx * bf; sums[p][1] += fy - by * bf; sums[p][2] += fz - bz * bf;
+      } else if (!fast) {
+        sums[p][0] += fx; sums[p][1] += fy; sums[p][2] += fz;
+        atomicAdd(&views.force[p][other], -fx);
+        atomicAdd(&views.force[p][N + other], -fy);
+        atomicAdd(&views.force[p][2 * N + other], -fz);
+      }
+      sums[p][3] -= rx * fx; sums[p][4] -= ry * fy; sums[p][5] -= rz * fz;
+      sums[p][6] -= rx * fy; sums[p][7] -= ry * fz; sums[p][8] -= rz * fx;
+    }
+  }
+  for (int offset = 16; offset; offset /= 2) {
+    #pragma unroll
+    for (int p = 0; p < B; ++p) {
+      d[p] += __shfl_down_sync(0xffffffff, d[p], offset);
+      energy[p] += __shfl_down_sync(0xffffffff, energy[p], offset);
+      #pragma unroll
+      for (int k = 0; k < 9; ++k) sums[p][k] += __shfl_down_sync(0xffffffff, sums[p][k], offset);
+    }
+  }
+  if (lane == 0) {
+    #pragma unroll
+    for (int p = 0; p < B; ++p) {
+      const float q = q_center[p];
+      if (fast) {
+        views.force[p][atom] += sums[p][0]; views.force[p][N + atom] += sums[p][1];
+        views.force[p][2 * N + atom] += sums[p][2];
+      } else {
+        atomicAdd(&views.force[p][atom], sums[p][0]); atomicAdd(&views.force[p][N + atom], sums[p][1]);
+        atomicAdd(&views.force[p][2 * N + atom], sums[p][2]);
+      }
+      views.D[p][atom] += K_C_SP * (d[p] - q * self_coefficient);
+      views.energy[p][atom] += K_C_SP * (0.5 * energy[p] - self_coefficient * 0.5 * q * q);
+      for (int k = 0; k < 6; ++k) views.virial[p][size_t(k) * N + atom] += sums[p][k + 3];
+    }
+  }
+}
+
+template <int B>
+static __global__ void find_force_radial_batched(int N, int edges, NEP_Charge::ParaMB p,
+  const int* NN_sum, const int* NN, const int* NL, const int* type, const int* reverse,
+  const int* symmetric, bool use_gather, const float* x, const float* y, const float* z, const float* fnp,
+  QnepBatchPointers views)
+{
+  extern __shared__ float shared_W[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x / 32, atom = blockIdx.x * 4 + warp;
+  if (atom >= N) return;
+  const int slots = p.num_types * (p.basis_size_radial + 1);
+  float* cache = shared_W + warp * B * slots;
+  for (int i = lane; i < B * slots; i += 32) cache[i] = views.W[i / slots][size_t(i % slots) * N + atom];
+  __syncwarp();
+  const bool fast = use_gather && symmetric[atom];
+  const int t1 = type[atom];
+  float sums[B][9] = {};
+  for (int j = lane; j < NN[atom]; j += 32) {
+    const int e = NN_sum[atom] + j, other = NL[e], t2 = type[other];
+    const float rx = x[e], ry = y[e], rz = z[e];
+    const int back = fast && other != atom ? reverse[e] : 0;
+    const float bx = fast && other != atom ? x[back] : 0.0f;
+    const float by = fast && other != atom ? y[back] : 0.0f;
+    const float bz = fast && other != atom ? z[back] : 0.0f;
+    float own[B] = {}, reaction[B] = {};
+    for (int k = 0; k <= p.basis_size_radial; ++k) {
+      const float value = fnp[size_t(k) * edges + e];
+      const float back_value = fast && other != atom ? fnp[size_t(k) * edges + back] : 0.0f;
+      #pragma unroll
+      for (int q = 0; q < B; ++q) {
+        own[q] += value * cache[q * slots + t2 * (p.basis_size_radial + 1) + k];
+        if (fast && other != atom)
+          reaction[q] += back_value * views.W[q][(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other];
+      }
+    }
+    #pragma unroll
+    for (int q = 0; q < B; ++q) {
+      const float fx = own[q] * rx, fy = own[q] * ry, fz = own[q] * rz;
+      if (fast && other != atom) {
+        sums[q][0] += fx - reaction[q] * bx; sums[q][1] += fy - reaction[q] * by;
+        sums[q][2] += fz - reaction[q] * bz;
+      } else if (!fast) {
+        sums[q][0] += fx; sums[q][1] += fy; sums[q][2] += fz;
+        atomicAdd(&views.force[q][other], -fx); atomicAdd(&views.force[q][N + other], -fy);
+        atomicAdd(&views.force[q][2 * N + other], -fz);
+      }
+      sums[q][3] -= rx * fx; sums[q][4] -= ry * fy; sums[q][5] -= rz * fz;
+      sums[q][6] -= rx * fy; sums[q][7] -= ry * fz; sums[q][8] -= rz * fx;
+    }
+  }
+  for (int offset = 16; offset; offset /= 2) {
+    #pragma unroll
+    for (int q = 0; q < B; ++q)
+      #pragma unroll
+      for (int k = 0; k < 9; ++k) sums[q][k] += __shfl_down_sync(0xffffffff, sums[q][k], offset);
+  }
+  if (lane == 0) for (int q = 0; q < B; ++q) {
+    if (fast) {
+      views.force[q][atom] += sums[q][0]; views.force[q][N + atom] += sums[q][1];
+      views.force[q][2 * N + atom] += sums[q][2];
+    } else {
+      atomicAdd(&views.force[q][atom], sums[q][0]); atomicAdd(&views.force[q][N + atom], sums[q][1]);
+      atomicAdd(&views.force[q][2 * N + atom], sums[q][2]);
+    }
+    for (int k = 0; k < 6; ++k) views.virial[q][size_t(k) * N + atom] += sums[q][k + 3];
+  }
+}
+
 static __global__ void init_radial_symmetry(int Nc, int* symmetric)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2627,7 +2771,7 @@ void NEP_Charge::compute_charge_real_space(
 
 void NEP_Charge::compute_forces(
   const ANN& ann, Dataset& data, const NEP_Neighbor& neighbors,
-  NEP_Charge_Data& storage)
+  NEP_Charge_Data& storage, bool skip_radial)
 {
   const char* radial_gather_setting = std::getenv("GPUMD_QNEP_RADIAL_GATHER");
   if (!radial_gather_setting || std::strcmp(radial_gather_setting, "0") != 0)
@@ -2800,7 +2944,9 @@ void NEP_Charge::compute_forces(
       angular_H ? double(storage.angular_H->size()) * sizeof(float) / 1048576.0 : 0.0,
       angular_H ? (angular_warp ? "warp" : "h") : "legacy", angular_shared, angular_edges ? "yes" : "no");
   }
-  size_t timer = QnepProfile::instance().begin("force_radial");
+  size_t timer;
+  if (!skip_radial) {
+  timer = QnepProfile::instance().begin("force_radial");
   if (radial_W) {
     prepare_radial_W<<<(data.N - 1) / 128 + 1, 128>>>(data.N, paramb, ann,
       data.type.data(), storage.Fp.data(), storage.charge_derivative.data(),
@@ -2862,6 +3008,7 @@ void NEP_Charge::compute_forces(
   }
 
   QnepProfile::instance().end(timer);
+  }
   timer = QnepProfile::instance().begin("force_angular");
   if (angular_H) {
 #define QNEP_LAUNCH_PREPARE_H(L) prepare_angular_H<L><<<(data.N - 1) / 128 + 1, 128>>>(data.N, paramb, \
@@ -2976,6 +3123,11 @@ size_t NEP_Charge::fallback_neighbor_bytes(int device_id) const
 void NEP_Charge::evict_optional(int device_id)
 {
   auto& data = nep_data[device_id];
+  if (device_id == 0 && !candidate_slots_active) {
+    candidate_slots.clear();
+    candidate_attempted_width = 0;
+    candidate_attempted_W_size = 0;
+  }
   for (auto& cached : data.kpoint_cache) {
     if (cached.dataset == data.kpoint_dataset) continue;
     cached.gpu_offsets.reset(); cached.gpu_kx.reset(); cached.gpu_ky.reset();
@@ -3070,6 +3222,33 @@ void NEP_Charge::apply_zbl(Dataset& data, const NEP_Neighbor& neighbors)
   add_nep_zbl(zbl, data, neighbors);
 }
 
+void NEP_Charge::compute_candidate_front(const ANN& ann, Dataset& data,
+  NEP_Charge_Dataset& charge_dataset, const NEP_Neighbor& neighbors,
+  NEP_Charge_Data& storage, const float* scaler, bool has_bec)
+{
+  zero_nep_long_range_outputs(data);
+
+  { QnepProfileScope profile("ann");
+    evaluate_ann(ann, data, storage, scaler); }
+
+  // enforce total charge is the target
+  { QnepProfileScope profile("charge_shift"); enforce_nep_total_charge(data, charge_dataset); }
+
+  if (has_bec) {
+    QnepProfileScope profile("bec");
+    compute_bec(ann, data, neighbors, storage);
+  }
+
+  // Long range: reciprocal-space Ewald for PPP and direct erf summation for FFF.
+  { QnepProfileScope profile("ewald_sf"); compute_nep_structure_factor(
+    data, charge_dataset.charge_shifted.data(), storage.active_kpoint_offset,
+    storage.active_kx, storage.active_ky, storage.active_kz,
+    storage.S_real.data(), storage.S_imag.data()); }
+
+  compute_charge_long_range(data, storage);
+
+}
+
 void NEP_Charge::find_force(
   NEP_Charge_Parameters& para,
   const float* parameters,
@@ -3121,26 +3300,8 @@ void NEP_Charge::find_force(
       continue;
     }
 
-    zero_nep_long_range_outputs(data);
-
-    { QnepProfileScope profile("ann");
-      evaluate_ann(ann, data, storage, para.q_scaler_gpu[device_id].data()); }
-
-    // enforce total charge is the target
-    { QnepProfileScope profile("charge_shift"); enforce_nep_total_charge(data, charge_dataset); }
-
-    if (para.has_bec) {
-      QnepProfileScope profile("bec");
-      compute_bec(ann, data, neighbors, storage);
-    }
-
-    // Long range: reciprocal-space Ewald for PPP and direct erf summation for FFF.
-    { QnepProfileScope profile("ewald_sf"); compute_nep_structure_factor(
-      data, charge_dataset.charge_shifted.data(), storage.active_kpoint_offset,
-      storage.active_kx, storage.active_ky, storage.active_kz,
-      storage.S_real.data(), storage.S_imag.data()); }
-
-    compute_charge_long_range(data, storage);
+    compute_candidate_front(ann, data, charge_dataset, neighbors, storage,
+      para.q_scaler_gpu[device_id].data(), para.has_bec);
 
     // mode 1 has real space
     if (paramb.charge_mode == 1) {
@@ -3281,11 +3442,61 @@ bool NEP_Charge::supports_device_population() const
   return training && training->device_count == 1;
 }
 
+bool NEP_Charge::CandidateSlot::allocate(const NEP_Charge_Data& storage)
+{
+  radial_W.reset(new GPU_Vector<float>);
+  return storage.radial_W && Fp.try_allocate(storage.Fp.size()) &&
+    charge_derivative.try_allocate(storage.charge_derivative.size()) &&
+    sum_fxyz.try_allocate(storage.sum_fxyz.size()) && D_real.try_allocate(storage.D_real.size()) &&
+    charge.try_allocate(storage.D_real.size()) && charge_shifted.try_allocate(storage.D_real.size()) &&
+    force.try_allocate(storage.D_real.size() * 3) && virial.try_allocate(storage.D_real.size() * 6) &&
+    energy.try_allocate(storage.D_real.size()) && radial_W->try_allocate(storage.radial_W->size());
+}
+
+int NEP_Charge::prepare_candidate_slots(int requested)
+{
+  auto& storage = nep_data[0];
+  if (!storage.radial_W) return 1;
+  if (int(candidate_slots.size()) >= requested && candidate_slots[0]->radial_W->size() >= storage.radial_W->size())
+    return requested;
+  if (candidate_attempted_width >= requested && candidate_attempted_W_size == storage.radial_W->size())
+    return candidate_slots.size() >= 2 ? std::min(requested, int(candidate_slots.size())) : 1;
+  candidate_slots.clear();
+  candidate_attempted_width = requested;
+  candidate_attempted_W_size = storage.radial_W->size();
+  const size_t floats = storage.Fp.size() + storage.charge_derivative.size() + storage.sum_fxyz.size() +
+    storage.D_real.size() * 12 + storage.radial_W->size();
+  const size_t bytes = floats * sizeof(float) + storage.D_real.size() * sizeof(double);
+  for (int count = requested; count >= 2; count /= 2) {
+    if (bytes > size_t(-1) / count || !cache_fits(bytes * count, 0)) continue;
+    for (int p = 0; p < count; ++p) {
+      std::unique_ptr<CandidateSlot> slot(new CandidateSlot);
+      if (!slot->allocate(storage)) { candidate_slots.clear(); break; }
+      candidate_slots.push_back(std::move(slot));
+    }
+    if (int(candidate_slots.size()) == count) {
+      return count;
+    }
+  }
+  return 1;
+}
+
+void NEP_Charge::CandidateSlot::swap_with(NEP_Charge_Data& storage, Dataset& data,
+  NEP_Charge_Dataset& charge_data)
+{
+  Fp.swap(storage.Fp); charge_derivative.swap(storage.charge_derivative);
+  sum_fxyz.swap(storage.sum_fxyz); D_real.swap(storage.D_real);
+  charge.swap(charge_data.charge); charge_shifted.swap(charge_data.charge_shifted);
+  force.swap(data.force); virial.swap(data.virial); energy.swap(data.energy);
+  radial_W.swap(storage.radial_W);
+}
+
 NEP_Charge::~NEP_Charge()
 {
-  if (gpu_energy_loss) {
+  if (gpu_energy_loss || !candidate_slots.empty()) {
     int previous = 0;
     CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(0));
+    candidate_slots.clear();
     gpu_energy_loss.reset(); gpu_force_loss.reset(); gpu_virial_loss.reset();
     gpu_charge_loss.reset(); gpu_bec_loss.reset(); gpu_energy_shift.reset(); gpu_ediff_loss.reset();
     CHECK(gpuSetDevice(previous));
@@ -3294,7 +3505,7 @@ NEP_Charge::~NEP_Charge()
 
 bool NEP_Charge::configure_device_loss(bool requested)
 {
-  device_loss = requested && supports_device_population() && !legacy_all && !compare_requested;
+  device_loss = requested && supports_device_population() && !legacy_all;
   if (device_loss && model_parameters->has_ediff_combinations) {
     CHECK(gpuSetDevice(0));
     if (!ediff_cache_attempted) {
@@ -3410,18 +3621,214 @@ static void qnep_compare_rmse(const char* name, const std::vector<double>& a,
   printf("  %-20s max_abs=%.9g nonfinite=%zu\n", name, maximum, nonfinite);
 }
 
+void NEP_Charge::set_generation(int generation)
+{
+  compare_generation = generation;
+  compare_selected = false;
+  if (!compare_requested || legacy_all || legacy_sr) return;
+  const char* list = std::getenv("GPUMD_QNEP_COMPARE_GENS");
+  if (!list || !*list) { compare_selected = generation == 1; return; }
+  while (*list) {
+    char* end = nullptr;
+    const long value = std::strtol(list, &end, 10);
+    if (end == list) break;
+    if (value == generation) compare_selected = true;
+    if (*end != ',') break;
+    list = end + 1;
+  }
+}
+
+void NEP_Charge::compare_device_fitness(int batch, const float* population, const double* gpu_total,
+  const double* base, std::vector<int>& reference_index)
+{
+  if (!compare_selected || !device_loss) return;
+  const bool profile_active = QnepProfile::instance().is_active();
+  QnepProfile::instance().pause();
+  const int size = model_parameters->population_size, groups = model_parameters->num_types + 1;
+  const size_t count = size_t(size) * groups;
+  std::vector<double> optimized(count), reference(base, base + count);
+  CHECK(gpuMemcpy(optimized.data(), gpu_total, count * sizeof(double), gpuMemcpyDeviceToHost));
+  auto saved_energy = energy_loss;
+  auto saved_charge = fitness_charge;
+  auto saved_bec = fitness_bec;
+  const bool ready = profile_batch_ready(batch);
+  const int used_width = candidate_batch_used;
+  device_loss = false;
+  legacy_all = true;
+  evaluate_population(batch, population, true);
+  legacy_all = false;
+  device_loss = true;
+  accumulate_fitness(reference.data());
+  energy_loss = std::move(saved_energy); fitness_charge = std::move(saved_charge); fitness_bec = std::move(saved_bec);
+  printf("qNEP generation compare: generation=%d batch=%d candidates=%d batch_candidates=%d cache_ready=%s\n",
+    compare_generation, batch, size, used_width, ready ? "yes" : "no (fallback)");
+  qnep_compare_rmse("total fitness", optimized, reference);
+  reference_index.resize(count);
+  for (int group = 0; group < groups; ++group) {
+    std::vector<int> expected(size);
+    for (int i = 0; i < size; ++i) expected[i] = i;
+    const auto less = [](double a, double b) {
+      return (std::isnan(b) && !std::isnan(a)) || (!std::isnan(a) && !std::isnan(b) && a < b);
+    };
+    std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return less(reference[group * size + a], reference[group * size + b]); });
+    for (int i = 0; i < size; ++i) reference_index[group * size + i] = expected[i];
+  }
+  CHECK(gpuSetDevice(0));
+  if (profile_active) QnepProfile::instance().resume();
+}
+
+void NEP_Charge::evaluate_device_candidate(Dataset& data, int candidate, int device_id)
+{
+  NEP_Charge_Parameters& para = *model_parameters;
+  const int stride = para.population_size;
+  double unused_shift = 0.0;
+  data.get_rmse_energy(para, unused_shift, true, true, device_id, gpu_energy_loss->data() + candidate,
+    stride, gpu_energy_shift->data() + candidate);
+  data.get_rmse_force(para, true, device_id, gpu_force_loss->data() + candidate, stride);
+  if (para.lambda_v != 0.0f)
+    data.get_rmse_virial(para, true, device_id, 6, gpu_virial_loss->data() + candidate, stride);
+  if (para.lambda_q != 0.0f)
+    charge_data.get(data).get_rmse_charge(para, data, device_id, gpu_charge_loss->data() + candidate, stride);
+  if (para.has_bec && para.lambda_z != 0.0f)
+    charge_data.get(data).get_rmse_bec(para, data, device_id, gpu_bec_loss->data() + candidate, stride);
+  if (para.has_ediff_combinations)
+    energy_difference.get_rmse_train_device(data, gpu_ediff_loss->data() + candidate);
+}
+
+int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int remaining)
+{
+#if defined(USE_HIP) || defined(USE_CJ)
+  return 0;
+#else
+  auto& para = *model_parameters;
+  const char* setting = std::getenv("GPUMD_QNEP_BATCH_CANDIDATES");
+  int requested = !setting ? 4 : (std::strcmp(setting, "4") == 0 ? 4 :
+    (std::strcmp(setting, "2") == 0 ? 2 : 1));
+  const char* gather = std::getenv("GPUMD_QNEP_RADIAL_GATHER");
+  if (requested == 1 || remaining < 2 || !device_loss || legacy_all || legacy_sr ||
+      para.has_bec || !profile_batch_ready(batch)) return 0;
+  CHECK(gpuSetDevice(0));
+  Dataset& data = training->train_set[batch][0];
+  auto& storage = nep_data[0];
+  auto& charge = charge_data.get(data);
+  { QnepProfileScope profile("kpoints"); prepare_kpoints(data, 0); }
+  const size_t neighbor_timer = QnepProfile::instance().begin("neighbors");
+  auto& neighbors = select_neighbor(para, data, 0);
+  neighbors.prepare(para, data, 0);
+  QnepProfile::instance().end(neighbor_timer);
+  NeighborCacheEntry* entry = nullptr;
+  for (auto& cached : neighbor_cache[0])
+    if (cached->dataset == &data && cached->neighbor.get() == &neighbors) { entry = cached.get(); break; }
+  const bool use_gather = !gather || std::strcmp(gather, "0") != 0;
+  if (!entry || (paramb.charge_mode == 1 && (!entry->erfc_r || !entry->f2_coeff)) ||
+      ((paramb.charge_mode == 1 || use_gather) && (!entry->reverse_radial || !entry->radial_symmetric_atom)) ||
+      !entry->radial_fnp_over_d || !storage.radial_W ||
+      storage.radial_W->size() < size_t(data.N) * paramb.num_types * (paramb.basis_size_radial + 1) ||
+      !qnep_use_radial_warp(data.N, data.total_NN_radial, paramb.num_types,
+        paramb.basis_size_radial, true)) return 0;
+  while (requested > remaining) requested /= 2;
+  while (requested >= 2 && size_t(4) * requested * paramb.num_types *
+      (paramb.basis_size_radial + 1) * sizeof(float) > 48 * 1024) requested /= 2;
+  if (requested < 2) return 0;
+  const int width = prepare_candidate_slots(requested);
+  if (width < 2) return 0;
+  candidate_slots_active = true;
+  auto& ann = annmb[0];
+  for (int p = 0; p < width; ++p) {
+    auto& slot = *candidate_slots[p];
+    slot.swap_with(storage, data, charge);
+    storage.active_parameters = population + size_t(p) * para.number_of_variables;
+    bind_parameters(storage.active_parameters, ann);
+    compute_descriptors(ann, data, neighbors, storage);
+    compute_candidate_front(ann, data, charge, neighbors, storage, para.q_scaler_gpu[0].data(), false);
+    slot.swap_with(storage, data, charge);
+  }
+  QnepBatchPointers views = {};
+  for (int p = 0; p < width; ++p) {
+    auto& slot = *candidate_slots[p];
+    views.charge[p] = slot.charge_shifted.data(); views.W[p] = slot.radial_W->data();
+    views.D[p] = slot.D_real.data(); views.force[p] = slot.force.data();
+    views.virial[p] = slot.virial.data(); views.energy[p] = slot.energy.data();
+  }
+  if (paramb.charge_mode == 1) {
+    QnepProfileScope profile("ewald_real");
+#define QNEP_REAL_BATCH(B) find_force_charge_real_space_batched<B><<<(data.N - 1) / 4 + 1, 128>>>( \
+    data.N, data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(), \
+    entry->reverse_radial->data(), entry->radial_symmetric_atom->data(), neighbors.x12_radial.data(), \
+    neighbors.y12_radial.data(), neighbors.z12_radial.data(), entry->erfc_r->data(), entry->f2_coeff->data(), \
+    charge_para.two_alpha_over_sqrt_pi, views)
+    if (width == 4) { QNEP_REAL_BATCH(4); } else { QNEP_REAL_BATCH(2); }
+#undef QNEP_REAL_BATCH
+    GPU_CHECK_KERNEL
+  }
+  for (int p = 0; p < width; ++p) {
+    auto& slot = *candidate_slots[p];
+    slot.swap_with(storage, data, charge);
+    storage.active_parameters = population + size_t(p) * para.number_of_variables;
+    bind_parameters(storage.active_parameters, ann);
+    subtract_nep_charge_derivative_mean(data, storage.D_real.data());
+    { QnepProfileScope profile("force_radial");
+      prepare_radial_W<<<(data.N - 1) / 128 + 1, 128>>>(data.N, paramb, ann,
+        data.type.data(), storage.Fp.data(), storage.charge_derivative.data(), storage.D_real.data(), storage.radial_W->data());
+      GPU_CHECK_KERNEL
+    }
+    slot.swap_with(storage, data, charge);
+  }
+  {
+    QnepProfileScope profile("force_radial");
+    const size_t shared = size_t(4) * width * paramb.num_types * (paramb.basis_size_radial + 1) * sizeof(float);
+#define QNEP_RADIAL_BATCH(B) find_force_radial_batched<B><<<(data.N - 1) / 4 + 1, 128, shared>>>( \
+    data.N, data.total_NN_radial, paramb, data.NN_radial_sum.data(), data.NN_radial.data(), \
+    neighbors.NL_radial.data(), data.type.data(), entry->reverse_radial ? entry->reverse_radial->data() : nullptr, \
+    entry->radial_symmetric_atom ? entry->radial_symmetric_atom->data() : nullptr, use_gather, \
+    neighbors.x12_radial.data(), neighbors.y12_radial.data(), neighbors.z12_radial.data(), entry->radial_fnp_over_d->data(), views)
+    if (width == 4) { QNEP_RADIAL_BATCH(4); } else { QNEP_RADIAL_BATCH(2); }
+#undef QNEP_RADIAL_BATCH
+    GPU_CHECK_KERNEL
+  }
+  const int first = para.population_size - remaining;
+  for (int p = 0; p < width; ++p) {
+    auto& slot = *candidate_slots[p];
+    slot.swap_with(storage, data, charge);
+    storage.active_parameters = population + size_t(p) * para.number_of_variables;
+    bind_parameters(storage.active_parameters, ann);
+    compute_forces(ann, data, neighbors, storage, true);
+    if (zbl.enabled) { QnepProfileScope profile("zbl"); apply_zbl(data, neighbors); }
+    { QnepProfileScope profile("loss_reduce"); evaluate_device_candidate(data, first + p, 0); }
+    slot.swap_with(storage, data, charge);
+  }
+  candidate_slots_active = false;
+  if (width > candidate_batch_used) {
+    const auto& slot = *candidate_slots[0];
+    const size_t bytes = (slot.Fp.size() + slot.charge_derivative.size() + slot.sum_fxyz.size() +
+      slot.D_real.size() + slot.charge.size() + slot.charge_shifted.size() + slot.force.size() +
+      slot.virial.size() + slot.radial_W->size()) * sizeof(float) + slot.energy.size() * sizeof(double);
+    candidate_batch_used = width;
+    candidate_batch_bytes = bytes * candidate_slots.size();
+  }
+  return width;
+#endif
+}
+
 void NEP_Charge::evaluate_population(int batch, const float* population, bool device_population)
 {
   NEP_Charge_Parameters& para = *model_parameters;
   int devices = training->device_count;
-  if (compare_requested && !legacy_all && !legacy_sr && !population_compared)
+  if (compare_requested && !device_loss && !legacy_all && !legacy_sr && !population_compared)
     population_was_ready = profile_batch_ready(batch);
   cache_training_data = true;
-  for (int first = 0; first < para.population_size; first += devices) {
+  candidate_batch_used = 1;
+  candidate_batch_bytes = 0;
+  for (int first = 0; first < para.population_size;) {
+    if (devices == 1 && device_population) {
+      const int done = evaluate_candidate_batch(batch,
+        population + size_t(first) * para.number_of_variables, para.population_size - first);
+      if (done) { first += done; continue; }
+    }
     int count = std::min(devices, para.population_size - first);
     find_force(para, population + first * para.number_of_variables,
       training->train_set[batch], false, count, device_population);
-    if (compare_requested && !legacy_all && !legacy_sr) {
+    if (compare_requested && !device_loss && !legacy_all && !legacy_sr) {
       Dataset& data = training->train_set[batch][0];
       NeighborCacheEntry* entry = nullptr;
       for (auto& cached : neighbor_cache[0])
@@ -3528,19 +3935,7 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
       if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(device));
       QnepProfileScope profile("loss_reduce");
       if (device_loss) {
-        const int candidate = first + device, stride = para.population_size;
-        double unused_shift = 0.0;
-        data.get_rmse_energy(para, unused_shift, true, true, device, gpu_energy_loss->data() + candidate,
-          stride, gpu_energy_shift->data() + candidate);
-        data.get_rmse_force(para, true, device, gpu_force_loss->data() + candidate, stride);
-        if (para.lambda_v != 0.0f)
-          data.get_rmse_virial(para, true, device, 6, gpu_virial_loss->data() + candidate, stride);
-        if (para.lambda_q != 0.0f)
-          charge_data.get(data).get_rmse_charge(para, data, device, gpu_charge_loss->data() + candidate, stride);
-        if (para.has_bec && para.lambda_z != 0.0f)
-          charge_data.get(data).get_rmse_bec(para, data, device, gpu_bec_loss->data() + candidate, stride);
-        if (para.has_ediff_combinations)
-          energy_difference.get_rmse_train_device(data, gpu_ediff_loss->data() + candidate);
+        evaluate_device_candidate(data, first + device, device);
         continue;
       }
       energy_loss.evaluate(para, data, energy_difference, batch, first + device, device);
@@ -3554,7 +3949,11 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
         fitness_bec[index] = para.lambda_z * rmse_bec_array[t];
       }
     }
+    first += devices;
   }
+  if (QnepProfile::instance().is_active())
+    printf("qNEP batch path: batch_candidates=%d workspace=%.2f MiB\n",
+      candidate_batch_used, double(candidate_batch_bytes) / 1048576.0);
   cache_training_data = false;
 }
 

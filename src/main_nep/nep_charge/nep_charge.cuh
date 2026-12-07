@@ -138,6 +138,10 @@ public:
   void accumulate_fitness(double* fitness_total) override;
   bool configure_device_loss(bool requested) override;
   void accumulate_device_fitness(double* fitness_total) override;
+  void set_generation(int generation) override;
+  bool comparison_selected() const override { return compare_selected; }
+  void compare_device_fitness(int batch, const float* population, const double* gpu_total,
+    const double* base, std::vector<int>& reference_index) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
   void apply_prediction_energy_bias(int batch, int candidate, float* parameters) override;
@@ -182,6 +186,21 @@ private:
   std::unique_ptr<GPU_Vector<double>> gpu_ediff_loss;
   bool device_loss_attempted = false;
   bool ediff_cache_attempted = false, ediff_cache_ready = false;
+  struct CandidateSlot {
+    GPU_Vector<float> Fp, charge_derivative, sum_fxyz, D_real, charge, charge_shifted, force, virial;
+    GPU_Vector<double> energy;
+    std::unique_ptr<GPU_Vector<float>> radial_W;
+    bool allocate(const NEP_Charge_Data& storage);
+    void swap_with(NEP_Charge_Data& storage, Dataset& data, NEP_Charge_Dataset& charge);
+  };
+  std::vector<std::unique_ptr<CandidateSlot>> candidate_slots;
+  bool candidate_slots_active = false;
+  int candidate_attempted_width = 0;
+  size_t candidate_attempted_W_size = 0;
+  int candidate_batch_used = 1;
+  size_t candidate_batch_bytes = 0;
+  int prepare_candidate_slots(int requested);
+  int evaluate_candidate_batch(int batch, const float* population, int remaining);
   NEP_Neighbor neighbor[16];
   struct NeighborCacheEntry {
     int device;
@@ -232,6 +251,8 @@ private:
   bool legacy_all = false;
   bool legacy_sr = false;
   bool compare_requested = false;
+  bool compare_selected = false;
+  int compare_generation = 0;
   std::vector<unsigned> compared_paths;
   bool population_compared = false;
   bool population_was_ready = false;
@@ -299,7 +320,10 @@ private:
   void compute_charge_real_space(
     Dataset& data, const NEP_Neighbor& neighbors,
     NEP_Charge_Data& storage);
+  void evaluate_device_candidate(Dataset& data, int candidate, int device_id);
+  void compute_candidate_front(const ANN& ann, Dataset& data, NEP_Charge_Dataset& charge_dataset,
+    const NEP_Neighbor& neighbors, NEP_Charge_Data& storage, const float* scaler, bool has_bec);
   void compute_forces(
     const ANN& ann, Dataset& data, const NEP_Neighbor& neighbors,
-    NEP_Charge_Data& storage);
+    NEP_Charge_Data& storage, bool skip_radial = false);
 };

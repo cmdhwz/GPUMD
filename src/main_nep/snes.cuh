@@ -62,11 +62,14 @@ protected:
   GPU_Vector<float> gpu_sigma;
   GPU_Vector<float> gpu_mu;
   GPU_Vector<float> gpu_ema_mu;
+  GPU_Vector<float> gpu_compare_mu, gpu_compare_sigma;
+  GPU_Vector<int> gpu_compare_index;
 
   void initialize_rng(const int seed);
   void calculate_utility();
   void create_population();
   void sort_population(Parameters& para);
   void update_mu_and_sigma(bool device_index = false);
+  void compare_update(const std::vector<int>& reference_index, int generation);
   void output_mu_and_sigma(Parameters& para, const char* filename, bool log_sigma = false);
 };

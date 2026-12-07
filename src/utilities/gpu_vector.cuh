@@ -17,6 +17,7 @@
 
 #include "error.cuh"
 #include "gpu_macro.cuh"
+#include <utility>
 
 namespace
 {
@@ -107,6 +108,13 @@ public:
     memory_type_ = Memory_Type::global;
     allocated_ = true;
     return true;
+  }
+
+  void swap(GPU_Vector& other)
+  {
+    using std::swap;
+    swap(size_, other.size_); swap(memory_, other.memory_); swap(memory_type_, other.memory_type_);
+    swap(allocated_, other.allocated_); swap(data_, other.data_);
   }
 
   // allocate memory and initialize

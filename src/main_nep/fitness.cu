@@ -106,6 +106,8 @@ void Fitness::compute(
   const int* gpu_type_of_variable,
   double* fitness_total)
 {
+  potential.set_generation(generation + 1);
+  reference_index.clear();
   device_fitness = potential.configure_device_loss(true);
   if (device_fitness) {
     CHECK(gpuSetDevice(0));
@@ -130,12 +132,22 @@ void Fitness::compute(
   }
   if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
   if (device_fitness) {
-    QnepProfileScope profile("loss_reduce");
-    gpu_find_L1_L2_all<<<dim3(para.population_size, para.num_types + 1), 256>>>(
-      para.number_of_variables, para.num_types, para.population_size, para.lambda_1, para.lambda_2,
-      gpu_type_of_variable, gpu_population, gpu_fitness_L1->data(), gpu_fitness_L2->data(), gpu_fitness_total->data());
-    GPU_CHECK_KERNEL
-    potential.accumulate_device_fitness(gpu_fitness_total->data());
+    {
+      QnepProfileScope profile("loss_reduce");
+      gpu_find_L1_L2_all<<<dim3(para.population_size, para.num_types + 1), 256>>>(
+        para.number_of_variables, para.num_types, para.population_size, para.lambda_1, para.lambda_2,
+        gpu_type_of_variable, gpu_population, gpu_fitness_L1->data(), gpu_fitness_L2->data(), gpu_fitness_total->data());
+      GPU_CHECK_KERNEL
+      potential.accumulate_device_fitness(gpu_fitness_total->data());
+    }
+    if (potential.comparison_selected()) {
+      const bool active = QnepProfile::instance().is_active();
+      if (active) QnepProfile::instance().pause();
+      regularize(para, gpu_population, gpu_type_of_variable, fitness_total);
+      potential.compare_device_fitness(select_batch(generation), gpu_population, gpu_fitness_total->data(),
+        fitness_total, reference_index);
+      if (active) QnepProfile::instance().resume();
+    }
     return;
   }
   { QnepProfileScope profile("loss_reduce");

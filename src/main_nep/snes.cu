@@ -31,6 +31,7 @@ https://doi.org/10.1145/2001576.2001692
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 
 static __global__ void initialize_curand_states(gpurandState* state, int N, int seed)
@@ -168,6 +169,17 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
       GPU_CHECK_KERNEL
     } else sort_population(para);
 
+    const bool compare_update_requested = !fitness_function->comparison_index().empty();
+    if (compare_update_requested) {
+      CHECK(gpuSetDevice(0));
+      if (!gpu_compare_mu.size()) {
+        gpu_compare_mu.resize(number_of_variables); gpu_compare_sigma.resize(number_of_variables);
+        gpu_compare_index.resize(fitness_function->comparison_index().size());
+      }
+      gpu_compare_mu.copy_from_device(gpu_mu.data()); gpu_compare_sigma.copy_from_device(gpu_sigma.data());
+      gpu_compare_index.copy_from_host(fitness_function->comparison_index().data());
+    }
+
     std::string checkpoint_base;
     if (0 == (n + 1) % para.save_potential) {
       fitness_function->get_save_potential_label(para, n, checkpoint_base);
@@ -209,6 +221,11 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
     {
       QnepProfileScope profile_update("snes_update");
       update_mu_and_sigma(fitness_function->uses_device_fitness());
+    }
+    if (compare_update_requested) {
+      if (sample) QnepProfile::instance().pause();
+      compare_update(fitness_function->comparison_index(), n + 1);
+      if (sample) QnepProfile::instance().resume();
     }
     if (sample) QnepProfile::instance().finish(n == 0 ? "cold" : "warm", n + 1, cold_batch);
     if (0 == (n + 1) % para.output_interval) {
@@ -377,6 +394,37 @@ void SNES::update_mu_and_sigma(bool device_index)
       number_of_variables, ema_beta, gpu_mu.data(), gpu_ema_mu.data());
     GPU_CHECK_KERNEL;
   }
+}
+
+void SNES::compare_update(const std::vector<int>& reference_index, int generation)
+{
+  std::vector<int> actual(reference_index.size());
+  gpu_index.copy_to_host(actual.data(), actual.size());
+  printf("qNEP GPU ranking compare: generation=%d\n", generation);
+  for (int group = 0; group < int(actual.size()) / population_size; ++group) {
+    const int start = group * population_size;
+    int changed = 0;
+    for (int p = 0; p < population_size; ++p) changed += actual[start + p] != reference_index[start + p];
+    printf("  group=%d ranking_changed=%d best_optimized=%d best_legacy=%d\n",
+      group, changed, actual[start], reference_index[start]);
+  }
+  gpu_update_mu_and_sigma<<<(number_of_variables - 1) / 128 + 1, 128>>>(
+    population_size, number_of_variables, eta_sigma, eta_mu, gpu_type_of_variable.data(),
+    gpu_compare_index.data(), gpu_utility.data(), gpu_s.data(), gpu_compare_mu.data(), gpu_compare_sigma.data());
+  GPU_CHECK_KERNEL
+  std::vector<float> mu_actual(number_of_variables), mu_reference(number_of_variables),
+    sigma_actual(number_of_variables), sigma_reference(number_of_variables);
+  gpu_mu.copy_to_host(mu_actual.data()); gpu_sigma.copy_to_host(sigma_actual.data());
+  gpu_compare_mu.copy_to_host(mu_reference.data()); gpu_compare_sigma.copy_to_host(sigma_reference.data());
+  double mu_error = 0.0, sigma_error = 0.0;
+  int nonfinite = 0;
+  for (int i = 0; i < number_of_variables; ++i) {
+    if (!std::isfinite(mu_actual[i]) || !std::isfinite(mu_reference[i]) ||
+        !std::isfinite(sigma_actual[i]) || !std::isfinite(sigma_reference[i])) { ++nonfinite; continue; }
+    mu_error = std::max(mu_error, std::abs(double(mu_actual[i]) - mu_reference[i]));
+    sigma_error = std::max(sigma_error, std::abs(double(sigma_actual[i]) - sigma_reference[i]));
+  }
+  printf("  SNES update max_abs_mu=%.9g max_abs_sigma=%.9g nonfinite=%d\n", mu_error, sigma_error, nonfinite);
 }
 
 void SNES::output_mu_and_sigma(Parameters& para, const char* filename, bool log_sigma)

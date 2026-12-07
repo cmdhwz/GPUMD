@@ -54,6 +54,10 @@ public:
   virtual void evaluate_device(int batch, const float* population) {}
   virtual bool configure_device_loss(bool requested) { return false; }
   virtual void accumulate_device_fitness(double* fitness_total) {}
+  virtual void set_generation(int generation) {}
+  virtual bool comparison_selected() const { return false; }
+  virtual void compare_device_fitness(int batch, const float* population, const double* gpu_total,
+    const double* base, std::vector<int>& reference_index) {}
   virtual void accumulate_fitness(double* fitness_total) = 0;
   virtual void print_training_header() = 0;
   virtual void report_error(const TrainingReport& report) = 0;
