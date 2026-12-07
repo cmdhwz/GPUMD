@@ -524,7 +524,7 @@ void Dataset::construct(
 static __global__ void reduce_structure_errors_kernel(
   int Nc, const int* Na, const unsigned char* has_type, const unsigned char* valid,
   const float* weight, const double* errors, bool use_weight, Dataset::LossMode mode, int components,
-  double* result)
+  double* result, int stride)
 {
   const int t = blockIdx.x;
   __shared__ double sums[256];
@@ -548,16 +548,18 @@ static __global__ void reduce_structure_errors_kernel(
     }
     __syncthreads();
   }
-  if (threadIdx.x == 0) result[t] = counts[0] > 0.0 ? sqrt(sums[0] / counts[0]) : 0.0;
+  if (threadIdx.x == 0) result[t * stride] = counts[0] > 0.0 ? sqrt(sums[0] / counts[0]) : 0.0;
 }
 
 std::vector<double> Dataset::reduce_structure_errors(
   int num_types, bool use_weight, LossMode mode, int components, const unsigned char* valid,
-  double* energy_shift)
+  double* energy_shift, double* device_result, int stride)
 {
   reduce_structure_errors_kernel<<<num_types + 1, 256>>>(Nc, Na.data(), has_type_gpu.data(), valid,
-    weight_gpu.data(), energy_error_gpu.data(), use_weight, mode, components, loss_result_gpu.data());
+    weight_gpu.data(), energy_error_gpu.data(), use_weight, mode, components,
+    device_result ? device_result : loss_result_gpu.data(), device_result ? stride : 1);
   GPU_CHECK_KERNEL
+  if (device_result) return {};
   std::vector<double> result(num_types + 1 + (energy_shift ? 1 : 0));
   CHECK(gpuMemcpy(result.data(), loss_result_gpu.data(), result.size() * sizeof(double), gpuMemcpyDeviceToHost));
   if (energy_shift) {
@@ -621,7 +623,7 @@ static __global__ void gpu_sum_force_error(
   }
 }
 
-std::vector<double> Dataset::get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id)
+std::vector<double> Dataset::get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id, double* device_result, int stride)
 {
   CHECK(gpuSetDevice(device_id));
   const int block_size = 256;
@@ -640,7 +642,7 @@ std::vector<double> Dataset::get_rmse_force(NEP_Parameters& para, const bool use
     force_ref_gpu.data() + N * 2,
     energy_error_gpu.data());
   GPU_CHECK_KERNEL
-  auto values = reduce_structure_errors(para.num_types, use_weight, LossMode::force, 3);
+  auto values = reduce_structure_errors(para.num_types, use_weight, LossMode::force, 3, nullptr, nullptr, device_result, stride);
   return values;
 }
 
@@ -693,20 +695,20 @@ static __global__ void gpu_energy_errors(
 
 std::vector<double> Dataset::get_rmse_energy(
   NEP_Parameters& para, double& energy_shift_per_structure,
-  const bool use_weight, const bool do_shift, int device_id)
+  const bool use_weight, const bool do_shift, int device_id, double* device_result, int stride, double* device_shift)
 {
   CHECK(gpuSetDevice(device_id));
   gpu_energy_residual<<<Nc, 256>>>(Na.data(), Na_sum.data(), energy.data(),
     energy_ref_gpu.data(), energy_error_gpu.data());
   GPU_CHECK_KERNEL
-  gpu_energy_shift<<<1, 256>>>(Nc, energy_error_gpu.data(), energy_weight_gpu.data(), do_shift,
-    loss_result_gpu.data() + para.num_types + 1);
+  double* shift = device_shift ? device_shift : loss_result_gpu.data() + para.num_types + 1;
+  gpu_energy_shift<<<1, 256>>>(Nc, energy_error_gpu.data(), energy_weight_gpu.data(), do_shift, shift);
   GPU_CHECK_KERNEL
-  gpu_energy_errors<<<(Nc + 255) / 256, 256>>>(Nc, loss_result_gpu.data() + para.num_types + 1,
+  gpu_energy_errors<<<(Nc + 255) / 256, 256>>>(Nc, shift,
     energy_weight_gpu.data(), energy_error_gpu.data());
   GPU_CHECK_KERNEL
   return reduce_structure_errors(para.num_types, use_weight, LossMode::structure, 1,
-    nullptr, &energy_shift_per_structure);
+    nullptr, &energy_shift_per_structure, device_result, stride);
 }
 
 static __global__ void gpu_sum_virial_error(
@@ -755,7 +757,7 @@ static __global__ void gpu_sum_virial_error(
 }
 
 std::vector<double> Dataset::get_rmse_virial(
-  NEP_Parameters& para, const bool use_weight, int device_id, int num_components)
+  NEP_Parameters& para, const bool use_weight, int device_id, int num_components, double* device_result, int stride)
 {
   CHECK(gpuSetDevice(device_id));
 
@@ -773,6 +775,6 @@ std::vector<double> Dataset::get_rmse_virial(
     energy_error_gpu.data());
   GPU_CHECK_KERNEL
   auto values = reduce_structure_errors(para.num_types, use_weight, LossMode::virial, num_components,
-    has_virial_gpu.data());
+    has_virial_gpu.data(), nullptr, device_result, stride);
   return values;
 }

@@ -25,6 +25,7 @@ class Fitness
 {
 public:
   explicit Fitness(Potential& potential);
+  ~Fitness();
   Fitness(const Fitness&) = delete;
   Fitness& operator=(const Fitness&) = delete;
   void print_training_header();
@@ -46,6 +47,9 @@ public:
   void report_alternative(Parameters& para, int generation, float* values, const char* filename);
   void get_save_potential_label(Parameters& para, const int generation, std::string& filename);
   int select_batch(int generation) const;
+  void read_device_best(const Parameters& para, int best, double& total);
+  bool uses_device_fitness() const { return device_fitness; }
+  double* device_fitness_total() { return gpu_fitness_total->data(); }
 
 private:
   Potential& potential;
@@ -58,6 +62,9 @@ private:
   std::vector<double> cost_L2reg;
   GPU_Vector<double> gpu_cost_L1reg;
   GPU_Vector<double> gpu_cost_L2reg;
+  std::unique_ptr<GPU_Vector<double>> gpu_fitness_total, gpu_fitness_L1, gpu_fitness_L2;
+  bool device_fitness_attempted = false;
+  bool device_fitness = false;
   void regularize(
     Parameters& para,
     const float* gpu_population,

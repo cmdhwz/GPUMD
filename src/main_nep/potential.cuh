@@ -52,6 +52,8 @@ public:
   virtual void evaluate(int batch, const float* population) = 0;
   virtual bool supports_device_population() const { return false; }
   virtual void evaluate_device(int batch, const float* population) {}
+  virtual bool configure_device_loss(bool requested) { return false; }
+  virtual void accumulate_device_fitness(double* fitness_total) {}
   virtual void accumulate_fitness(double* fitness_total) = 0;
   virtual void print_training_header() = 0;
   virtual void report_error(const TrainingReport& report) = 0;

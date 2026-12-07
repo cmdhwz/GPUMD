@@ -47,6 +47,16 @@ Fitness::Fitness(Potential& potential) : potential(potential)
   }
 }
 
+Fitness::~Fitness()
+{
+  if (gpu_fitness_total) {
+    int previous = 0;
+    CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(0));
+    gpu_fitness_total.reset(); gpu_fitness_L1.reset(); gpu_fitness_L2.reset();
+    CHECK(gpuSetDevice(previous));
+  }
+}
+
 void Fitness::print_training_header()
 {
   potential.print_training_header();
@@ -61,6 +71,33 @@ int Fitness::select_batch(int generation) const
   return (generation % num_batches + phase) % num_batches;
 }
 
+static __global__ void gpu_find_L1_L2_all(int variables, int types, int population,
+  double lambda1, double lambda2, const int* type_of_variable, const float* values,
+  double* l1, double* l2, double* total)
+{
+  const int p = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+  __shared__ double a[256], b[256];
+  double sum1 = 0.0, sum2 = 0.0;
+  for (int v = tid; v < variables; v += blockDim.x) {
+    if ((t != types && type_of_variable[v] == t) || (t == types && type_of_variable[v] != t)) {
+      const float x = values[size_t(p) * variables + v];
+      sum1 += abs(x); sum2 += double(x) * x;
+    }
+  }
+  a[tid] = sum1; b[tid] = sum2;
+  __syncthreads();
+  for (int offset = 128; offset; offset /= 2) {
+    if (tid < offset) { a[tid] += a[tid + offset]; b[tid] += b[tid + offset]; }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const double count = t == types ? double(variables) : double(variables) / types;
+    const int i = t * population + p;
+    l1[i] = lambda1 * a[0] / count; l2[i] = lambda2 * sqrt(b[0] / count);
+    total[i] = l1[i] + l2[i];
+  }
+}
+
 void Fitness::compute(
   const int generation,
   Parameters& para,
@@ -69,12 +106,38 @@ void Fitness::compute(
   const int* gpu_type_of_variable,
   double* fitness_total)
 {
+  device_fitness = potential.configure_device_loss(true);
+  if (device_fitness) {
+    CHECK(gpuSetDevice(0));
+    const size_t count = size_t(para.population_size) * (para.num_types + 1);
+    if (!device_fitness_attempted) {
+      device_fitness_attempted = true;
+      std::unique_ptr<GPU_Vector<double>> total(new GPU_Vector<double>), l1(new GPU_Vector<double>),
+        l2(new GPU_Vector<double>);
+      if (total->try_allocate(count) && l1->try_allocate(count) && l2->try_allocate(count)) {
+        gpu_fitness_total = std::move(total); gpu_fitness_L1 = std::move(l1); gpu_fitness_L2 = std::move(l2);
+      }
+    }
+    if (!gpu_fitness_total) {
+      device_fitness = false;
+      potential.configure_device_loss(false);
+    }
+  }
   if (potential.supports_device_population()) {
     potential.evaluate_device(select_batch(generation), gpu_population);
   } else {
     potential.evaluate(select_batch(generation), population);
   }
   if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
+  if (device_fitness) {
+    QnepProfileScope profile("loss_reduce");
+    gpu_find_L1_L2_all<<<dim3(para.population_size, para.num_types + 1), 256>>>(
+      para.number_of_variables, para.num_types, para.population_size, para.lambda_1, para.lambda_2,
+      gpu_type_of_variable, gpu_population, gpu_fitness_L1->data(), gpu_fitness_L2->data(), gpu_fitness_total->data());
+    GPU_CHECK_KERNEL
+    potential.accumulate_device_fitness(gpu_fitness_total->data());
+    return;
+  }
   { QnepProfileScope profile("loss_reduce");
     regularize(para, gpu_population, gpu_type_of_variable, fitness_total); }
   potential.compare_population(select_batch(generation), population, gpu_population, fitness_total);
@@ -210,4 +273,13 @@ void Fitness::report_alternative(Parameters& para, int generation, float* values
 {
   TrainingReport report = {generation, select_batch(generation), 0.0f, 0.0f, 0.0f, values, "", filename};
   potential.report_error(report);
+}
+
+void Fitness::read_device_best(const Parameters& para, int best, double& total)
+{
+  const size_t base = size_t(para.num_types) * para.population_size;
+  gpu_fitness_total->copy_to_host(&total, 1, base);
+  const size_t i = base + best;
+  gpu_fitness_L1->copy_to_host(&fitness_L1[i], 1, i);
+  gpu_fitness_L2->copy_to_host(&fitness_L2[i], 1, i);
 }

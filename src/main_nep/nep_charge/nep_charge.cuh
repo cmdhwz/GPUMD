@@ -120,12 +120,15 @@ public:
   };
 
   explicit NEP_Charge(const ParameterInput& input);
+  ~NEP_Charge() override;
   int prepare_data() override;
   void prepare_training() override;
   void evaluate(int batch, const float* population) override;
   bool supports_device_population() const override;
   void evaluate_device(int batch, const float* population) override;
   void accumulate_fitness(double* fitness_total) override;
+  bool configure_device_loss(bool requested) override;
+  void accumulate_device_fitness(double* fitness_total) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
   void apply_prediction_energy_bias(int batch, int candidate, float* parameters) override;
@@ -165,6 +168,9 @@ private:
   EnergyDifference energy_difference;
   std::vector<double> fitness_charge;
   std::vector<double> fitness_bec;
+  bool device_loss = false;
+  std::unique_ptr<GPU_Vector<double>> gpu_energy_loss, gpu_force_loss, gpu_virial_loss, gpu_charge_loss, gpu_bec_loss, gpu_energy_shift;
+  bool device_loss_attempted = false;
   NEP_Neighbor neighbor[16];
   struct NeighborCacheEntry {
     int device;

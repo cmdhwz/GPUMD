@@ -122,7 +122,7 @@ static __global__ void gpu_sum_bec_error(
 }
 
 std::vector<double> NEP_Charge_Dataset::get_rmse_charge(
-  NEP_Charge_Parameters& para, Dataset& dataset, int device_id)
+  NEP_Charge_Parameters& para, Dataset& dataset, int device_id, double* device_result, int stride)
 {
   CHECK(gpuSetDevice(device_id));
 
@@ -135,12 +135,12 @@ std::vector<double> NEP_Charge_Dataset::get_rmse_charge(
     charge_ref_gpu.data(),
     dataset.energy_error_gpu.data());
   GPU_CHECK_KERNEL
-  auto values = dataset.reduce_structure_errors(para.num_types, false, Dataset::LossMode::structure, 1);
+  auto values = dataset.reduce_structure_errors(para.num_types, false, Dataset::LossMode::structure, 1, nullptr, nullptr, device_result, stride);
   return values;
 }
 
 std::vector<double> NEP_Charge_Dataset::get_rmse_bec(
-  NEP_Charge_Parameters& para, Dataset& dataset, int device_id)
+  NEP_Charge_Parameters& para, Dataset& dataset, int device_id, double* device_result, int stride)
 {
   std::vector<double> rmse_array(para.num_types + 1, 0.0);
   if (!para.has_bec) {
@@ -159,7 +159,7 @@ std::vector<double> NEP_Charge_Dataset::get_rmse_bec(
     bec_ref_gpu.data(),
     dataset.energy_error_gpu.data());
   GPU_CHECK_KERNEL
-  auto values = dataset.reduce_structure_errors(para.num_types, false, Dataset::LossMode::bec, 9, has_bec_gpu.data());
+  auto values = dataset.reduce_structure_errors(para.num_types, false, Dataset::LossMode::bec, 9, has_bec_gpu.data(), nullptr, device_result, stride);
   return values;
 }
 

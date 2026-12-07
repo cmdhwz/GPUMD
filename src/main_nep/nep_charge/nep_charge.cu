@@ -3227,6 +3227,65 @@ bool NEP_Charge::supports_device_population() const
   return training && training->device_count == 1;
 }
 
+NEP_Charge::~NEP_Charge()
+{
+  if (gpu_energy_loss) {
+    int previous = 0;
+    CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(0));
+    gpu_energy_loss.reset(); gpu_force_loss.reset(); gpu_virial_loss.reset();
+    gpu_charge_loss.reset(); gpu_bec_loss.reset(); gpu_energy_shift.reset();
+    CHECK(gpuSetDevice(previous));
+  }
+}
+
+bool NEP_Charge::configure_device_loss(bool requested)
+{
+  device_loss = requested && supports_device_population() && !legacy_all && !compare_requested &&
+    !model_parameters->has_ediff_combinations;
+  if (device_loss && !device_loss_attempted) {
+    device_loss_attempted = true;
+    CHECK(gpuSetDevice(0));
+    const size_t count = size_t(model_parameters->population_size) * (model_parameters->num_types + 1);
+    const size_t bytes = (count * 8 + model_parameters->population_size) * sizeof(double);
+    if (cache_fits(bytes, 0)) {
+      std::unique_ptr<GPU_Vector<double>> e(new GPU_Vector<double>), f(new GPU_Vector<double>),
+        v(new GPU_Vector<double>), q(new GPU_Vector<double>), z(new GPU_Vector<double>), shift(new GPU_Vector<double>);
+      if (e->try_allocate(count) && f->try_allocate(count) && v->try_allocate(count) &&
+          q->try_allocate(count) && z->try_allocate(count) && shift->try_allocate(model_parameters->population_size)) {
+        gpu_energy_loss = std::move(e); gpu_force_loss = std::move(f); gpu_virial_loss = std::move(v);
+        gpu_charge_loss = std::move(q); gpu_bec_loss = std::move(z); gpu_energy_shift = std::move(shift);
+      }
+    }
+  }
+  device_loss = device_loss && bool(gpu_energy_loss);
+  return device_loss;
+}
+
+static __global__ void add_device_charge_loss(int count, double le, double lf, double lv, double lq, double lz,
+  const double* energy, const double* force, const double* virial, const double* charge, const double* bec,
+  double* total)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const double e = le * energy[i], f = lf * force[i];
+    const double v = lv != 0.0 ? lv * virial[i] : 0.0;
+    const double q = lq != 0.0 ? lq * charge[i] : 0.0;
+    const double z = lz != 0.0 ? lz * bec[i] : 0.0;
+    total[i] = total[i] + e + f + v;
+    total[i] = total[i] + q + z;
+  }
+}
+
+void NEP_Charge::accumulate_device_fitness(double* total)
+{
+  const auto& p = *model_parameters;
+  const int count = p.population_size * (p.num_types + 1);
+  add_device_charge_loss<<<(count + 255) / 256, 256>>>(count, p.lambda_e, p.lambda_f, p.lambda_v,
+    p.lambda_q, p.has_bec ? p.lambda_z : 0.0, gpu_energy_loss->data(), gpu_force_loss->data(),
+    gpu_virial_loss->data(), gpu_charge_loss->data(), gpu_bec_loss->data(), total);
+  GPU_CHECK_KERNEL
+}
+
 void NEP_Charge::evaluate(int batch, const float* population)
 {
   evaluate_population(batch, population, false);
@@ -3394,6 +3453,20 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
       Dataset& data = training->train_set[batch][device];
       if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(device));
       QnepProfileScope profile("loss_reduce");
+      if (device_loss) {
+        const int candidate = first + device, stride = para.population_size;
+        double unused_shift = 0.0;
+        data.get_rmse_energy(para, unused_shift, true, true, device, gpu_energy_loss->data() + candidate,
+          stride, gpu_energy_shift->data() + candidate);
+        data.get_rmse_force(para, true, device, gpu_force_loss->data() + candidate, stride);
+        if (para.lambda_v != 0.0f)
+          data.get_rmse_virial(para, true, device, 6, gpu_virial_loss->data() + candidate, stride);
+        if (para.lambda_q != 0.0f)
+          charge_data.get(data).get_rmse_charge(para, data, device, gpu_charge_loss->data() + candidate, stride);
+        if (para.has_bec && para.lambda_z != 0.0f)
+          charge_data.get(data).get_rmse_bec(para, data, device, gpu_bec_loss->data() + candidate, stride);
+        continue;
+      }
       energy_loss.evaluate(para, data, energy_difference, batch, first + device, device);
       std::vector<double> rmse_charge_array(para.num_types + 1, 0.0);
       if (para.lambda_q != 0.0f)

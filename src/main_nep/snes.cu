@@ -114,6 +114,23 @@ void SNES::calculate_utility()
   }
 }
 
+static __global__ void gpu_sort_population(int population, double* values, int* indices)
+{
+  const int base = blockIdx.x * population;
+  for (int i = 0; i < population; ++i) indices[base + i] = i;
+  for (int i = 1; i < population; ++i) {
+    const double key = values[base + i];
+    int j = i - 1;
+    while (j >= 0 && ((isnan(values[base + j]) && !isnan(key)) || values[base + j] > key)) {
+      values[base + j + 1] = values[base + j];
+      indices[base + j + 1] = indices[base + j];
+      --j;
+    }
+    values[base + j + 1] = key;
+    indices[base + j + 1] = i;
+  }
+}
+
 void SNES::run(Parameters& para, Fitness* fitness_function)
 {
   print_line_1();
@@ -145,7 +162,11 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
       fitness_total.data());
 
     if (sample) QnepProfile::instance().pause();
-    sort_population(para);
+    if (fitness_function->uses_device_fitness()) {
+      gpu_sort_population<<<para.num_types + 1, 1>>>(population_size,
+        fitness_function->device_fitness_total(), gpu_index.data());
+      GPU_CHECK_KERNEL
+    } else sort_population(para);
 
     std::string checkpoint_base;
     if (0 == (n + 1) % para.save_potential) {
@@ -153,14 +174,19 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
     }
 
     int best_index = index[para.num_types * population_size];
-    if (potential.supports_device_population() &&
-        ((n + 1) % para.output_interval == 0 ||
-         (para.predict_interval > 0 && (n + 1) % para.predict_interval == 0))) {
+    const bool reporting = (n + 1) % para.output_interval == 0 ||
+      (para.predict_interval > 0 && (n + 1) % para.predict_interval == 0);
+    if (fitness_function->uses_device_fitness() && reporting) {
+      CHECK(gpuSetDevice(0));
+      gpu_index.copy_to_host(&best_index, 1, para.num_types * population_size);
+      fitness_function->read_device_best(para, best_index, fitness_total[para.num_types * population_size]);
+    }
+    if (potential.supports_device_population() && reporting) {
       CHECK(gpuSetDevice(0));
       gpu_population.copy_to_host(population.data() + number_of_variables * best_index,
         number_of_variables, number_of_variables * best_index);
     }
-    fitness_function->report_error(
+    if (reporting) fitness_function->report_error(
       para,
       n,
       fitness_total[para.num_types * population_size + 0], // already sorted, hence 0
@@ -182,7 +208,7 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
     if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
     {
       QnepProfileScope profile_update("snes_update");
-      update_mu_and_sigma();
+      update_mu_and_sigma(fitness_function->uses_device_fitness());
     }
     if (sample) QnepProfile::instance().finish(n == 0 ? "cold" : "warm", n + 1, cold_batch);
     if (0 == (n + 1) % para.output_interval) {
@@ -330,10 +356,10 @@ static __global__ void gpu_update_ema(int n, float beta, const float* mu, float*
   if (i < n) ema[i] = beta * ema[i] + (1.0f - beta) * mu[i];
 }
 
-void SNES::update_mu_and_sigma()
+void SNES::update_mu_and_sigma(bool device_index)
 {
   gpuSetDevice(0); // normally use GPU-0
-  gpu_index.copy_from_host(index.data());
+  if (!device_index) gpu_index.copy_from_host(index.data());
   gpu_update_mu_and_sigma<<<(number_of_variables - 1) / 128 + 1, 128>>>(
     population_size,
     number_of_variables,

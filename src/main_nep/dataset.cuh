@@ -83,19 +83,19 @@ public:
 
   enum class LossMode { structure, force, virial, bec };
   std::vector<double> reduce_structure_errors(int num_types, bool use_weight, LossMode mode, int components,
-    const unsigned char* valid = nullptr, double* energy_shift = nullptr);
+    const unsigned char* valid = nullptr, double* energy_shift = nullptr, double* device_result = nullptr, int stride = 1);
 
   void construct(NEP_Parameters& para, std::vector<Structure>& structures,
     int n1, int n2, int device_id, int batch_index);
-  std::vector<double> get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id);
+  std::vector<double> get_rmse_force(NEP_Parameters& para, const bool use_weight, int device_id, double* device_result = nullptr, int stride = 1);
   std::vector<double> get_rmse_energy(
     NEP_Parameters& para,
     double& energy_shift_per_structure,
     const bool use_weight,
     const bool do_shift,
-    int device_id);
+    int device_id, double* device_result = nullptr, int stride = 1, double* device_shift = nullptr);
   std::vector<double> get_rmse_virial(
-    NEP_Parameters& para, const bool use_weight, int device_id, int num_components = 6);
+    NEP_Parameters& para, const bool use_weight, int device_id, int num_components = 6, double* device_result = nullptr, int stride = 1);
 
 private:
   void copy_structures(std::vector<Structure>& structures_input, int n1, int n2);
