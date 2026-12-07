@@ -53,11 +53,27 @@ public:
   double get_rmse_train(Dataset& dataset, const int batch_id, const int device_id);
   // Weighted RMSE of the test combinations, which the caller has evaluated.
   double get_rmse_test(Dataset& dataset, const int device_id);
+  size_t device_cache_bytes(int batch) const;
+  bool prepare_device_cache(Dataset& dataset);
+  void clear_device_cache(Dataset& dataset);
+  void get_rmse_train_device(Dataset& dataset, double* result);
 
 private:
   struct Total_Energy {
     GPU_Vector<double> gpu;
     std::vector<double> cpu;
+    int device = 0, groups = 0;
+    bool cache_ready = false;
+    std::unique_ptr<GPU_Vector<int>> offsets, indices;
+    std::unique_ptr<GPU_Vector<double>> coefficients, references, weights;
+    ~Total_Energy() {
+      if (offsets) {
+        int previous = device;
+        CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(device));
+        offsets.reset(); indices.reset(); coefficients.reset(); references.reset(); weights.reset();
+        CHECK(gpuSetDevice(previous));
+      }
+    }
   };
   NEP_Batch_Data<Total_Energy> total_energy;
 

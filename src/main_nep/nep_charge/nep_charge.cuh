@@ -68,8 +68,11 @@ public:
   struct NEP_Charge_Data {
     struct KpointCache {
       const Dataset* dataset;
+      size_t count = 0;
       std::vector<int> offsets;
       std::vector<float> kx, ky, kz, G;
+      std::unique_ptr<GPU_Vector<int>> gpu_offsets;
+      std::unique_ptr<GPU_Vector<float>> gpu_kx, gpu_ky, gpu_kz, gpu_G;
     };
     GPU_Vector<float> descriptors;       // descriptors
     GPU_Vector<float> charge_derivative; // derivative of charge with respect to descriptor
@@ -98,16 +101,22 @@ public:
     bool angular_edges_used = false;
     bool radial_gather_used = false;
     ~NEP_Charge_Data() {
-      if (radial_W || angular_H) {
+      if (radial_W || angular_H || !kpoint_cache.empty()) {
         int previous = scratch_device;
         CHECK(gpuGetDevice(&previous));
         CHECK(gpuSetDevice(scratch_device));
         radial_W.reset();
         angular_H.reset();
+        kpoint_cache.clear();
         CHECK(gpuSetDevice(previous));
       }
     }
     GPU_Vector<int> kpoint_offset;
+    const int* active_kpoint_offset = nullptr;
+    const float* active_kx = nullptr;
+    const float* active_ky = nullptr;
+    const float* active_kz = nullptr;
+    const float* active_G = nullptr;
     const Dataset* kpoint_dataset = nullptr;
     std::vector<KpointCache> kpoint_cache;
     size_t kpoint_cache_bytes = 0;
@@ -170,7 +179,9 @@ private:
   std::vector<double> fitness_bec;
   bool device_loss = false;
   std::unique_ptr<GPU_Vector<double>> gpu_energy_loss, gpu_force_loss, gpu_virial_loss, gpu_charge_loss, gpu_bec_loss, gpu_energy_shift;
+  std::unique_ptr<GPU_Vector<double>> gpu_ediff_loss;
   bool device_loss_attempted = false;
+  bool ediff_cache_attempted = false, ediff_cache_ready = false;
   NEP_Neighbor neighbor[16];
   struct NeighborCacheEntry {
     int device;

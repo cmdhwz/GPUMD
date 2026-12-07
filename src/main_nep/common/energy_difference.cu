@@ -457,6 +457,76 @@ static __global__ void gpu_sum_total_energy(const int* g_Na, const int* g_Na_sum
   }
 }
 
+size_t EnergyDifference::device_cache_bytes(int batch) const
+{
+  size_t groups = 0, terms = 0;
+  for (const auto& c : combinations_train) if (c.batch == batch) {
+    ++groups; terms += c.local.size();
+  }
+  return (groups + 1 + terms) * sizeof(int) + (terms + 2 * groups) * sizeof(double);
+}
+
+bool EnergyDifference::prepare_device_cache(Dataset& dataset)
+{
+  auto& total = total_energy.get(dataset);
+  if (total.cache_ready) return true;
+  std::vector<int> offsets(1, 0), indices;
+  std::vector<double> coefficients, references, weights;
+  for (const auto& c : combinations_train) if (c.batch == dataset.batch_index) {
+    indices.insert(indices.end(), c.local.begin(), c.local.end());
+    coefficients.insert(coefficients.end(), c.coefficient.begin(), c.coefficient.end());
+    offsets.push_back(int(indices.size())); references.push_back(c.ref_total_eV); weights.push_back(c.weight);
+  }
+  total.groups = int(references.size());
+  total.device = dataset.device_id;
+  if (!total.groups) { total.cache_ready = true; return true; }
+  std::unique_ptr<GPU_Vector<int>> o(new GPU_Vector<int>), i(new GPU_Vector<int>);
+  std::unique_ptr<GPU_Vector<double>> c(new GPU_Vector<double>), r(new GPU_Vector<double>), w(new GPU_Vector<double>);
+  if (!o->try_allocate(offsets.size()) || !i->try_allocate(indices.size()) ||
+      !c->try_allocate(coefficients.size()) || !r->try_allocate(references.size()) ||
+      !w->try_allocate(weights.size())) return false;
+  o->copy_from_host(offsets.data()); i->copy_from_host(indices.data());
+  c->copy_from_host(coefficients.data()); r->copy_from_host(references.data()); w->copy_from_host(weights.data());
+  total.offsets = std::move(o); total.indices = std::move(i); total.coefficients = std::move(c);
+  total.references = std::move(r); total.weights = std::move(w); total.cache_ready = true;
+  return true;
+}
+
+void EnergyDifference::clear_device_cache(Dataset& dataset)
+{
+  auto& total = total_energy.get(dataset);
+  total.offsets.reset(); total.indices.reset(); total.coefficients.reset();
+  total.references.reset(); total.weights.reset(); total.cache_ready = false;
+}
+
+static __global__ void gpu_ediff_rmse(int groups, const int* offsets, const int* indices,
+  const double* coefficients, const double* references, const double* weights,
+  const double* energies, double* result)
+{
+  double sum = 0.0;
+  for (int g = 0; g < groups; ++g) {
+    double diff = -references[g];
+    for (int i = offsets[g]; i < offsets[g + 1]; ++i) diff += coefficients[i] * energies[indices[i]];
+    sum += weights[g] * diff * diff;
+  }
+  *result = groups ? sqrt(sum / groups) : 0.0;
+}
+
+void EnergyDifference::get_rmse_train_device(Dataset& dataset, double* result)
+{
+  auto& total = total_energy.get(dataset);
+  if (total.groups) {
+    gpu_sum_total_energy<<<dataset.Nc, 256, sizeof(double) * 256>>>(
+      dataset.Na.data(), dataset.Na_sum.data(), dataset.energy.data(), total.gpu.data());
+    GPU_CHECK_KERNEL
+  }
+  gpu_ediff_rmse<<<1, 1>>>(total.groups, total.groups ? total.offsets->data() : nullptr,
+    total.groups ? total.indices->data() : nullptr, total.groups ? total.coefficients->data() : nullptr,
+    total.groups ? total.references->data() : nullptr, total.groups ? total.weights->data() : nullptr,
+    total.gpu.data(), result);
+  GPU_CHECK_KERNEL
+}
+
 /*----------------------------------------------------------------------------80
 Weighted RMSE of the energy combinations whose structures all lie in batch_id of the data set.
 The caller must have evaluated the dataset for the parameters of interest. The RMSE is 0 without

@@ -2014,14 +2014,33 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
   NEP_Charge_Data& data = nep_data[device_id];
 
   // Training datasets and their boxes are immutable after construction.
-  if (data.kpoint_dataset == &dataset) {
+  if (!legacy_all && data.kpoint_dataset == &dataset) {
     return;
   }
+  data.kpoint_dataset = nullptr;
+  data.active_kpoint_offset = nullptr;
+  data.active_kx = data.active_ky = data.active_kz = data.active_G = nullptr;
 
   for (const auto& cached : data.kpoint_cache) {
-    if (cached.dataset != &dataset) continue;
-    const size_t count = cached.kx.size();
+    if (legacy_all || cached.dataset != &dataset || (!cached.gpu_offsets && cached.offsets.empty())) continue;
+    const size_t count = cached.count;
     const size_t capacity = count ? count : 1;
+    if (cached.gpu_offsets) {
+      data.kpoint_dataset = &dataset;
+      if (capacity > data.S_real.size()) {
+        size_t free_bytes = 0, total_bytes = 0;
+        CHECK(gpuMemGetInfo(&free_bytes, &total_bytes));
+        const size_t scratch = fallback_neighbor_bytes(device_id);
+        if (scratch > free_bytes || capacity > (free_bytes - scratch) / (2 * sizeof(float)))
+          evict_optional(device_id);
+        data.S_real.resize(capacity); data.S_imag.resize(capacity);
+      }
+      data.active_kpoint_offset = cached.gpu_offsets->data();
+      data.active_kx = cached.gpu_kx->data(); data.active_ky = cached.gpu_ky->data();
+      data.active_kz = cached.gpu_kz->data(); data.active_G = cached.gpu_G->data();
+      data.kpoint_dataset = &dataset;
+      return;
+    }
     ensure_kpoint_capacity(capacity, device_id);
     data.kpoint_offset.copy_from_host(cached.offsets.data(), cached.offsets.size());
     if (count) {
@@ -2030,9 +2049,15 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
       data.kz.copy_from_host(cached.kz.data(), count);
       data.G.copy_from_host(cached.G.data(), count);
     }
+    data.active_kpoint_offset = data.kpoint_offset.data();
+    data.active_kx = data.kx.data(); data.active_ky = data.ky.data();
+    data.active_kz = data.kz.data(); data.active_G = data.G.data();
     data.kpoint_dataset = &dataset;
     return;
   }
+  data.kpoint_cache.erase(std::remove_if(data.kpoint_cache.begin(), data.kpoint_cache.end(),
+    [](const NEP_Charge_Data::KpointCache& cached) { return !cached.gpu_offsets && cached.offsets.empty(); }),
+    data.kpoint_cache.end());
 
   const int grid_size = (dataset.Nc - 1) / 64 + 1;
   find_k_and_G<<<grid_size, 64>>>(
@@ -2069,27 +2094,50 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
     data.G.data());
   GPU_CHECK_KERNEL
   data.kpoint_dataset = &dataset;
+  data.active_kpoint_offset = data.kpoint_offset.data();
+  data.active_kx = data.kx.data(); data.active_ky = data.ky.data();
+  data.active_kz = data.kz.data(); data.active_G = data.G.data();
   const size_t cache_bytes = (static_cast<size_t>(dataset.Nc) + 1) * sizeof(int) +
     static_cast<size_t>(total_num_kpoints) * 4 * sizeof(float);
   const size_t cache_limit = size_t(512) * 1024 * 1024;
-  if (cache_training_data && dataset.batch_index >= 0 &&
-      cache_bytes <= cache_limit - data.kpoint_cache_bytes) {
+  if (cache_training_data && dataset.batch_index >= 0 && !legacy_all) {
     NEP_Charge_Data::KpointCache cached;
     cached.dataset = &dataset;
-    cached.offsets.resize(dataset.Nc + 1);
-    cached.kx.resize(total_num_kpoints);
-    cached.ky.resize(total_num_kpoints);
-    cached.kz.resize(total_num_kpoints);
-    cached.G.resize(total_num_kpoints);
-    data.kpoint_offset.copy_to_host(cached.offsets.data(), cached.offsets.size());
-    if (total_num_kpoints) {
-      data.kx.copy_to_host(cached.kx.data(), total_num_kpoints);
-      data.ky.copy_to_host(cached.ky.data(), total_num_kpoints);
-      data.kz.copy_to_host(cached.kz.data(), total_num_kpoints);
-      data.G.copy_to_host(cached.G.data(), total_num_kpoints);
+    cached.count = size_t(total_num_kpoints);
+    if (cache_bytes <= cache_limit - data.kpoint_cache_bytes) {
+      cached.offsets.resize(dataset.Nc + 1);
+      cached.kx.resize(total_num_kpoints); cached.ky.resize(total_num_kpoints);
+      cached.kz.resize(total_num_kpoints); cached.G.resize(total_num_kpoints);
+      data.kpoint_offset.copy_to_host(cached.offsets.data(), cached.offsets.size());
+      if (total_num_kpoints) {
+        data.kx.copy_to_host(cached.kx.data(), total_num_kpoints);
+        data.ky.copy_to_host(cached.ky.data(), total_num_kpoints);
+        data.kz.copy_to_host(cached.kz.data(), total_num_kpoints);
+        data.G.copy_to_host(cached.G.data(), total_num_kpoints);
+      }
+      data.kpoint_cache_bytes += cache_bytes;
     }
-    data.kpoint_cache.push_back(std::move(cached));
-    data.kpoint_cache_bytes += cache_bytes;
+    if (cache_fits(cache_bytes + 4 * sizeof(float), device_id)) {
+      const size_t count = total_num_kpoints ? total_num_kpoints : 1;
+      std::unique_ptr<GPU_Vector<int>> offsets(new GPU_Vector<int>);
+      std::unique_ptr<GPU_Vector<float>> x(new GPU_Vector<float>), y(new GPU_Vector<float>),
+        z(new GPU_Vector<float>), g(new GPU_Vector<float>);
+      if (offsets->try_allocate(dataset.Nc + 1) && x->try_allocate(count) && y->try_allocate(count) &&
+          z->try_allocate(count) && g->try_allocate(count)) {
+        CHECK(gpuMemcpy(offsets->data(), data.kpoint_offset.data(), (dataset.Nc + 1) * sizeof(int), gpuMemcpyDeviceToDevice));
+        if (total_num_kpoints) {
+          const size_t bytes = size_t(total_num_kpoints) * sizeof(float);
+          CHECK(gpuMemcpy(x->data(), data.kx.data(), bytes, gpuMemcpyDeviceToDevice));
+          CHECK(gpuMemcpy(y->data(), data.ky.data(), bytes, gpuMemcpyDeviceToDevice));
+          CHECK(gpuMemcpy(z->data(), data.kz.data(), bytes, gpuMemcpyDeviceToDevice));
+          CHECK(gpuMemcpy(g->data(), data.G.data(), bytes, gpuMemcpyDeviceToDevice));
+        }
+        cached.gpu_offsets = std::move(offsets); cached.gpu_kx = std::move(x); cached.gpu_ky = std::move(y);
+        cached.gpu_kz = std::move(z); cached.gpu_G = std::move(g);
+        data.scratch_device = device_id;
+      }
+    }
+    if (cached.gpu_offsets || !cached.offsets.empty()) data.kpoint_cache.push_back(std::move(cached));
   }
 }
 
@@ -2373,8 +2421,8 @@ void NEP_Charge::compute_charge_long_range(
   auto& charge_dataset = charge_data.get(data);
   size_t timer = QnepProfile::instance().begin("ewald_sf");
   find_charge_reciprocal_totals<<<(data.Nc + 127) / 128, 128>>>(
-    data.Nc, charge_para.alpha_factor, data.pbc.data(), storage.kpoint_offset.data(),
-    storage.kx.data(), storage.ky.data(), storage.kz.data(), storage.G.data(),
+    data.Nc, charge_para.alpha_factor, data.pbc.data(), storage.active_kpoint_offset,
+    storage.active_kx, storage.active_ky, storage.active_kz, storage.active_G,
     storage.S_real.data(), storage.S_imag.data(), storage.reciprocal_energy.data(),
     storage.reciprocal_virial.data());
   GPU_CHECK_KERNEL
@@ -2393,11 +2441,11 @@ void NEP_Charge::compute_charge_long_range(
     data.r.data(),
     data.r.data() + data.N,
     data.r.data() + data.N * 2,
-    storage.kpoint_offset.data(),
-    storage.kx.data(),
-    storage.ky.data(),
-    storage.kz.data(),
-    storage.G.data(),
+    storage.active_kpoint_offset,
+    storage.active_kx,
+    storage.active_ky,
+    storage.active_kz,
+    storage.active_G,
     storage.S_real.data(),
     storage.S_imag.data(),
     storage.reciprocal_energy.data(),
@@ -2927,6 +2975,12 @@ size_t NEP_Charge::fallback_neighbor_bytes(int device_id) const
 
 void NEP_Charge::evict_optional(int device_id)
 {
+  auto& data = nep_data[device_id];
+  for (auto& cached : data.kpoint_cache) {
+    if (cached.dataset == data.kpoint_dataset) continue;
+    cached.gpu_offsets.reset(); cached.gpu_kx.reset(); cached.gpu_ky.reset();
+    cached.gpu_kz.reset(); cached.gpu_G.reset();
+  }
   nep_data[device_id].radial_W.reset();
   nep_data[device_id].angular_H.reset();
   nep_data[device_id].radial_W_failed_size = 0;
@@ -3082,8 +3136,8 @@ void NEP_Charge::find_force(
 
     // Long range: reciprocal-space Ewald for PPP and direct erf summation for FFF.
     { QnepProfileScope profile("ewald_sf"); compute_nep_structure_factor(
-      data, charge_dataset.charge_shifted.data(), storage.kpoint_offset.data(),
-      storage.kx.data(), storage.ky.data(), storage.kz.data(),
+      data, charge_dataset.charge_shifted.data(), storage.active_kpoint_offset,
+      storage.active_kx, storage.active_ky, storage.active_kz,
       storage.S_real.data(), storage.S_imag.data()); }
 
     compute_charge_long_range(data, storage);
@@ -3233,27 +3287,45 @@ NEP_Charge::~NEP_Charge()
     int previous = 0;
     CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(0));
     gpu_energy_loss.reset(); gpu_force_loss.reset(); gpu_virial_loss.reset();
-    gpu_charge_loss.reset(); gpu_bec_loss.reset(); gpu_energy_shift.reset();
+    gpu_charge_loss.reset(); gpu_bec_loss.reset(); gpu_energy_shift.reset(); gpu_ediff_loss.reset();
     CHECK(gpuSetDevice(previous));
   }
 }
 
 bool NEP_Charge::configure_device_loss(bool requested)
 {
-  device_loss = requested && supports_device_population() && !legacy_all && !compare_requested &&
-    !model_parameters->has_ediff_combinations;
+  device_loss = requested && supports_device_population() && !legacy_all && !compare_requested;
+  if (device_loss && model_parameters->has_ediff_combinations) {
+    CHECK(gpuSetDevice(0));
+    if (!ediff_cache_attempted) {
+      ediff_cache_attempted = true;
+      ediff_cache_ready = true;
+      for (int batch = 0; batch < training->num_batches; ++batch) {
+        auto& data = training->train_set[batch][0];
+        if (!cache_fits(energy_difference.device_cache_bytes(batch), 0) ||
+            !energy_difference.prepare_device_cache(data)) { ediff_cache_ready = false; break; }
+      }
+      if (!ediff_cache_ready)
+        for (int batch = 0; batch < training->num_batches; ++batch)
+          energy_difference.clear_device_cache(training->train_set[batch][0]);
+    }
+    device_loss = ediff_cache_ready;
+  }
   if (device_loss && !device_loss_attempted) {
     device_loss_attempted = true;
     CHECK(gpuSetDevice(0));
     const size_t count = size_t(model_parameters->population_size) * (model_parameters->num_types + 1);
-    const size_t bytes = (count * 8 + model_parameters->population_size) * sizeof(double);
+    const size_t bytes = (count * 8 + size_t(model_parameters->population_size) * 2) * sizeof(double);
     if (cache_fits(bytes, 0)) {
       std::unique_ptr<GPU_Vector<double>> e(new GPU_Vector<double>), f(new GPU_Vector<double>),
-        v(new GPU_Vector<double>), q(new GPU_Vector<double>), z(new GPU_Vector<double>), shift(new GPU_Vector<double>);
+        v(new GPU_Vector<double>), q(new GPU_Vector<double>), z(new GPU_Vector<double>), shift(new GPU_Vector<double>),
+        ediff(new GPU_Vector<double>);
       if (e->try_allocate(count) && f->try_allocate(count) && v->try_allocate(count) &&
-          q->try_allocate(count) && z->try_allocate(count) && shift->try_allocate(model_parameters->population_size)) {
+          q->try_allocate(count) && z->try_allocate(count) && shift->try_allocate(model_parameters->population_size) &&
+          ediff->try_allocate(model_parameters->population_size)) {
         gpu_energy_loss = std::move(e); gpu_force_loss = std::move(f); gpu_virial_loss = std::move(v);
         gpu_charge_loss = std::move(q); gpu_bec_loss = std::move(z); gpu_energy_shift = std::move(shift);
+        gpu_ediff_loss = std::move(ediff);
       }
     }
   }
@@ -3261,8 +3333,8 @@ bool NEP_Charge::configure_device_loss(bool requested)
   return device_loss;
 }
 
-static __global__ void add_device_charge_loss(int count, double le, double lf, double lv, double lq, double lz,
-  const double* energy, const double* force, const double* virial, const double* charge, const double* bec,
+static __global__ void add_device_charge_loss(int count, int population, double le, double lf, double lv, double lq, double lz, double ld,
+  const double* energy, const double* force, const double* virial, const double* charge, const double* bec, const double* ediff,
   double* total)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3273,6 +3345,7 @@ static __global__ void add_device_charge_loss(int count, double le, double lf, d
     const double z = lz != 0.0 ? lz * bec[i] : 0.0;
     total[i] = total[i] + e + f + v;
     total[i] = total[i] + q + z;
+    if (ld != 0.0) total[i] += ld * ediff[i % population];
   }
 }
 
@@ -3280,9 +3353,10 @@ void NEP_Charge::accumulate_device_fitness(double* total)
 {
   const auto& p = *model_parameters;
   const int count = p.population_size * (p.num_types + 1);
-  add_device_charge_loss<<<(count + 255) / 256, 256>>>(count, p.lambda_e, p.lambda_f, p.lambda_v,
-    p.lambda_q, p.has_bec ? p.lambda_z : 0.0, gpu_energy_loss->data(), gpu_force_loss->data(),
-    gpu_virial_loss->data(), gpu_charge_loss->data(), gpu_bec_loss->data(), total);
+  add_device_charge_loss<<<(count + 255) / 256, 256>>>(count, p.population_size, p.lambda_e, p.lambda_f, p.lambda_v,
+    p.lambda_q, p.has_bec ? p.lambda_z : 0.0, p.has_ediff_combinations ? p.lambda_d : 0.0,
+    gpu_energy_loss->data(), gpu_force_loss->data(), gpu_virial_loss->data(), gpu_charge_loss->data(),
+    gpu_bec_loss->data(), gpu_ediff_loss->data(), total);
   GPU_CHECK_KERNEL
 }
 
@@ -3465,6 +3539,8 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
           charge_data.get(data).get_rmse_charge(para, data, device, gpu_charge_loss->data() + candidate, stride);
         if (para.has_bec && para.lambda_z != 0.0f)
           charge_data.get(data).get_rmse_bec(para, data, device, gpu_bec_loss->data() + candidate, stride);
+        if (para.has_ediff_combinations)
+          energy_difference.get_rmse_train_device(data, gpu_ediff_loss->data() + candidate);
         continue;
       }
       energy_loss.evaluate(para, data, energy_difference, batch, first + device, device);
