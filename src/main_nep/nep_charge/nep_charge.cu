@@ -3527,6 +3527,7 @@ void NEP_Charge::evict_optional(int device_id)
     candidate_slots.clear();
     batch_S_real.reset(); batch_S_imag.reset(); batch_reciprocal_energy.reset(); batch_reciprocal_virial.reset();
     batch_k_capacity = batch_nc_capacity = batch_failed_k = batch_failed_nc = 0;
+    batch_lr_width = batch_failed_width = 0;
     candidate_attempted_width = 0;
     candidate_attempted_W_size = 0;
   }
@@ -3856,29 +3857,36 @@ bool NEP_Charge::CandidateSlot::allocate(const NEP_Charge_Data& storage)
     energy.try_allocate(storage.D_real.size()) && radial_W->try_allocate(storage.radial_W->size());
 }
 
-bool NEP_Charge::prepare_batch_long_range(size_t k_count, size_t nc_count)
+bool NEP_Charge::prepare_batch_long_range(size_t k_count, size_t nc_count, int width)
 {
-  if (batch_S_real && batch_k_capacity >= k_count && batch_nc_capacity >= nc_count) return true;
-  if (batch_failed_k && k_count >= batch_failed_k && nc_count >= batch_failed_nc) return false;
-  const size_t k = std::max(k_count, batch_k_capacity), nc = std::max(nc_count, batch_nc_capacity);
-  if (k > size_t(-1) / (8 * sizeof(float)) || nc > size_t(-1) / (4 * (6 * sizeof(float) + sizeof(double)))) return false;
-  const size_t kb = k * 8 * sizeof(float), nb = nc * 4 * (6 * sizeof(float) + sizeof(double));
+  if (batch_S_real && batch_lr_width >= width && batch_k_capacity >= k_count && batch_nc_capacity >= nc_count) return true;
+  if (batch_failed_k && width >= batch_failed_width && k_count >= batch_failed_k && nc_count >= batch_failed_nc) return false;
+  size_t k = std::max(k_count, batch_k_capacity), nc = std::max(nc_count, batch_nc_capacity);
+  const int count = width;
+  if (k <= size_t(-1) / (size_t(count) * 2 * sizeof(float)) &&
+      nc <= size_t(-1) / (size_t(count) * (6 * sizeof(float) + sizeof(double)))) {
+    const size_t kb = k * count * 2 * sizeof(float), nb = nc * count * (6 * sizeof(float) + sizeof(double));
+    if (kb > size_t(-1) - nb || !cache_fits(kb + nb, 0)) { k = k_count; nc = nc_count; }
+  } else { k = k_count; nc = nc_count; }
+  if (k > size_t(-1) / (size_t(count) * 2 * sizeof(float)) || nc > size_t(-1) / (size_t(count) * (6 * sizeof(float) + sizeof(double)))) return false;
+  const size_t kb = k * count * 2 * sizeof(float), nb = nc * count * (6 * sizeof(float) + sizeof(double));
   if (kb > size_t(-1) - nb || !cache_fits(kb + nb, 0)) {
-    batch_failed_k = k_count; batch_failed_nc = nc_count;
+    batch_failed_k = k_count; batch_failed_nc = nc_count; batch_failed_width = width;
     return false;
   }
   std::unique_ptr<GPU_Vector<float>> sr(new GPU_Vector<float>), si(new GPU_Vector<float>),
     virial(new GPU_Vector<float>);
   std::unique_ptr<GPU_Vector<double>> energy(new GPU_Vector<double>);
-  if (!sr->try_allocate(4 * k) || !si->try_allocate(4 * k) ||
-      !energy->try_allocate(4 * nc) || !virial->try_allocate(24 * nc)) {
-    batch_failed_k = k_count; batch_failed_nc = nc_count;
+  if (!sr->try_allocate(size_t(count) * k) || !si->try_allocate(size_t(count) * k) ||
+      !energy->try_allocate(size_t(count) * nc) || !virial->try_allocate(size_t(count) * 6 * nc)) {
+    batch_failed_k = k_count; batch_failed_nc = nc_count; batch_failed_width = width;
     return false;
   }
   batch_S_real = std::move(sr); batch_S_imag = std::move(si);
   batch_reciprocal_energy = std::move(energy); batch_reciprocal_virial = std::move(virial);
   batch_k_capacity = k; batch_nc_capacity = nc;
-  batch_failed_k = batch_failed_nc = 0;
+  batch_lr_width = count;
+  batch_failed_k = batch_failed_nc = 0; batch_failed_width = 0;
   return true;
 }
 
@@ -4124,6 +4132,11 @@ void NEP_Charge::compare_fitness(int batch, const float* population, const float
   auto saved_charge = fitness_charge;
   auto saved_bec = fitness_bec;
   const int used_width = candidate_batch_used;
+  printf("qNEP compare path: first_width=%d radial_fnp_cache=%s desc_angular_batch=%d "
+    "ewald_lr_batch=%d angular_batch=%d angular_H_reuse=%s angular_edge_cache=%s\n",
+    candidate_first_width, candidate_radial_cache ? "yes" : "no",
+    candidate_desc_batch ? candidate_first_width : 1, candidate_lr_batch ? candidate_first_width : 1,
+    candidate_angular_width, candidate_h_reuse ? "yes" : "no", candidate_angular_edges ? "yes" : "no");
   const bool saved_device_loss = device_loss;
   device_loss = false;
   legacy_all = true;
@@ -4211,7 +4224,7 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
   if (requested < 2) return 0;
   const int width = prepare_candidate_slots(requested);
   if (width < 2) return 0;
-  const bool long_range_batch = prepare_batch_long_range(storage.S_real.size(), size_t(data.Nc));
+  const bool long_range_batch = prepare_batch_long_range(storage.S_real.size(), size_t(data.Nc), width);
   candidate_slots_active = true;
   auto& ann = annmb[0];
   QnepBatchPointers views = {};
@@ -4393,12 +4406,22 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
     }
   }
   const int first = para.population_size - remaining;
+  if (first == 0) {
+    candidate_first_width = width;
+    candidate_desc_batch = angular_batch;
+    candidate_lr_batch = long_range_batch;
+    candidate_angular_width = angular_done ? angular_width : 1;
+    candidate_h_reuse = angular_done;
+    candidate_radial_cache = bool(entry->radial_fnp_over_d);
+    candidate_angular_edges = angular_done && bool(entry->angular_edges);
+  }
   for (int p = 0; p < width; ++p) {
     auto& slot = *candidate_slots[p];
     slot.swap_with(storage, data, charge);
     storage.active_parameters = population + size_t(p) * para.number_of_variables;
     bind_parameters(storage.active_parameters, ann);
     if (!angular_done) compute_forces(ann, data, neighbors, storage, true);
+    if (first + p == 0 && !angular_done) candidate_angular_edges = storage.angular_edges_used;
     if (zbl.enabled) { QnepProfileScope profile("zbl"); apply_zbl(data, neighbors); }
     if (first + p == 0 && compare_selected) {
       compare_candidate_width = width;
@@ -4427,6 +4450,9 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
   cache_training_data = true;
   candidate_batch_used = 1;
   candidate_batch_bytes = 0;
+  candidate_first_width = candidate_angular_width = 1;
+  candidate_desc_batch = candidate_lr_batch = candidate_h_reuse = false;
+  candidate_radial_cache = candidate_angular_edges = false;
   for (int first = 0; first < para.population_size;) {
     if (devices == 1 && device_population) {
       const int done = evaluate_candidate_batch(batch,
@@ -4436,6 +4462,15 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
     int count = std::min(devices, para.population_size - first);
     find_force(para, population + first * para.number_of_variables,
       training->train_set[batch], false, count, device_population);
+    if (first == 0 && !legacy_all) {
+      const auto& storage = nep_data[0];
+      candidate_angular_edges = storage.angular_edges_used;
+      for (const auto& cached : neighbor_cache[0])
+        if (cached->dataset == &training->train_set[batch][0]) {
+          candidate_radial_cache = storage.radial_W_used && bool(cached->radial_fnp_over_d);
+          break;
+        }
+    }
     if (first == 0 && compare_selected) {
       CHECK(gpuSetDevice(0));
       if (!legacy_all) compare_candidate_width = 1;
@@ -4463,8 +4498,12 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
     first += devices;
   }
   if (QnepProfile::instance().is_active())
-    printf("qNEP batch path: batch_candidates=%d workspace=%.2f MiB\n",
-      candidate_batch_used, double(candidate_batch_bytes) / 1048576.0);
+    printf("qNEP batch path: batch_candidates=%d first_width=%d workspace=%.2f MiB "
+      "radial_fnp_cache=%s desc_angular_batch=%d ewald_lr_batch=%d angular_batch=%d "
+      "angular_H_reuse=%s angular_edge_cache=%s\n", candidate_batch_used, candidate_first_width,
+      double(candidate_batch_bytes) / 1048576.0, candidate_radial_cache ? "yes" : "no",
+      candidate_desc_batch ? candidate_first_width : 1, candidate_lr_batch ? candidate_first_width : 1,
+      candidate_angular_width, candidate_h_reuse ? "yes" : "no", candidate_angular_edges ? "yes" : "no");
   cache_training_data = false;
 }
 

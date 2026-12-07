@@ -197,13 +197,17 @@ private:
   std::unique_ptr<GPU_Vector<double>> batch_reciprocal_energy;
   size_t batch_k_capacity = 0, batch_nc_capacity = 0;
   size_t batch_failed_k = 0, batch_failed_nc = 0;
+  int batch_lr_width = 0, batch_failed_width = 0;
   bool candidate_slots_active = false;
   int candidate_attempted_width = 0;
   size_t candidate_attempted_W_size = 0;
   int candidate_batch_used = 1;
+  int candidate_first_width = 1, candidate_angular_width = 1;
+  bool candidate_desc_batch = false, candidate_lr_batch = false, candidate_h_reuse = false;
+  bool candidate_radial_cache = false, candidate_angular_edges = false;
   size_t candidate_batch_bytes = 0;
   int prepare_candidate_slots(int requested);
-  bool prepare_batch_long_range(size_t k_count, size_t nc_count);
+  bool prepare_batch_long_range(size_t k_count, size_t nc_count, int width);
   int evaluate_candidate_batch(int batch, const float* population, int remaining);
   NEP_Neighbor neighbor[16];
   struct NeighborCacheEntry {
