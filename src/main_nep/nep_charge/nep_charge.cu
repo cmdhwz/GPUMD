@@ -1020,7 +1020,7 @@ static __global__ void prepare_angular_H(int N, NEP_Charge::ParaMB p, const floa
       h[22] += weight * (C4B_134[6] * (s[1] * s[13] - s[2] * s[14]));
       h[23] += weight * (C4B_134[6] * (s[1] * s[14] + s[2] * s[13]));
     }
-    for (int a = 0; a < num_abc; ++a) H[(size_t(n) * num_abc + a) * N + atom] = h[a];
+    for (int a = 0; a < num_abc; ++a) H[(size_t(atom) * (p.n_max_angular + 1) + n) * num_abc + a] = h[a];
   }
 }
 
@@ -1038,7 +1038,7 @@ static __global__ void find_force_angular_H(
   for (int n = 0; n <= p.n_max_angular; ++n)
     for (int a = 0; a < A; ++a)
       cached_H[(n * A + a) * blockDim.x + threadIdx.x] =
-        H[(size_t(n) * A + a) * size_t(N) + atom];
+        H[(size_t(atom) * (p.n_max_angular + 1) + n) * A + a];
   float center[3] = {0.0f}, vrl[6] = {0.0f};
   const int t1 = type[atom];
   for (int j = 0; j < NN[atom]; ++j) {
@@ -1078,6 +1078,77 @@ static __global__ void find_force_angular_H(
   atomicAdd(&fx[atom], center[0]); atomicAdd(&fy[atom], center[1]); atomicAdd(&fz[atom], center[2]);
   for (int k = 0; k < 6; ++k) virial[size_t(k) * N + atom] += vrl[k];
 }
+
+#ifndef USE_HIP
+template <int L>
+static __device__ __forceinline__ void qnep_contract_order(
+  int nmax, int A, const float* H, const float* gn, const float* gnp,
+  float inv, const float* unit, float* f)
+{
+  constexpr int base = L * L - 1;
+  float u[2 * L + 1] = {0.0f}, v[2 * L + 1] = {0.0f};
+  for (int n = 0; n <= nmax; ++n)
+    for (int a = 0; a < 2 * L + 1; ++a) {
+      const float h = H[n * A + base + a];
+      u[a] += h * gn[n];
+      v[a] += h * gnp[n];
+    }
+  qnep_accumulate_uv<L>(inv, u, v, unit, f);
+}
+
+template <int L>
+static __global__ void find_force_angular_H_warp(
+  int N, const int* NN_sum, const int* NN, const int* NL,
+  NEP_Charge::ParaMB p, NEP_Charge::ANN ann, const int* type,
+  const float* x, const float* y, const float* z, const float* H,
+  float* fx, float* fy, float* fz, float* virial)
+{
+  constexpr int A = (L + 1) * (L + 1) - 1;
+  extern __shared__ float shared_H[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+  const int atom = blockIdx.x * 4 + warp;
+  if (atom >= N) return;
+  const int slots = (p.n_max_angular + 1) * A;
+  float* cache = shared_H + warp * slots;
+  for (int i = lane; i < slots; i += 32) cache[i] = H[size_t(atom) * slots + i];
+  __syncwarp();
+  float sums[9] = {0.0f};
+  const int t1 = type[atom];
+  for (int j = lane; j < NN[atom]; j += 32) {
+    const int edge = NN_sum[atom] + j, other = NL[edge], t2 = type[other];
+    const float r[3] = {x[edge], y[edge], z[edge]};
+    const float d = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    const float inv = 1.0f / d, rcinv = 1.0f / p.rc_angular;
+    float fc, fcp, fn[MAX_NUM_N], fnp[MAX_NUM_N];
+    find_fc_and_fcp(p.rc_angular, rcinv, d, fc, fcp);
+    find_fn_and_fnp(p.basis_size_angular, rcinv, d, fc, fcp, fn, fnp);
+    float gn[MAX_NUM_N] = {0.0f}, gnp[MAX_NUM_N] = {0.0f};
+    for (int n = 0; n <= p.n_max_angular; ++n)
+      for (int k = 0; k <= p.basis_size_angular; ++k) {
+        const int c = get_c_index(t1 * p.num_types + t2, n, k,
+          p.n_max_angular, p.basis_size_angular, p.num_c_radial);
+        gn[n] += fn[k] * ann.c[c];
+        gnp[n] += fnp[k] * ann.c[c];
+      }
+    const float unit[3] = {r[0] * inv, r[1] * inv, r[2] * inv};
+    float f[3] = {0.0f};
+    qnep_contract_order<1>(p.n_max_angular, A, cache, gn, gnp, inv, unit, f);
+    if (L >= 2) qnep_contract_order<2>(p.n_max_angular, A, cache, gn, gnp, inv, unit, f);
+    if (L >= 3) qnep_contract_order<3>(p.n_max_angular, A, cache, gn, gnp, inv, unit, f);
+    if (L >= 4) qnep_contract_order<4>(p.n_max_angular, A, cache, gn, gnp, inv, unit, f);
+    sums[0] += f[0]; sums[1] += f[1]; sums[2] += f[2];
+    atomicAdd(&fx[other], -f[0]); atomicAdd(&fy[other], -f[1]); atomicAdd(&fz[other], -f[2]);
+    sums[3] -= r[0] * f[0]; sums[4] -= r[1] * f[1]; sums[5] -= r[2] * f[2];
+    sums[6] -= r[0] * f[1]; sums[7] -= r[1] * f[2]; sums[8] -= r[2] * f[0];
+  }
+  for (int offset = 16; offset > 0; offset /= 2)
+    for (int k = 0; k < 9; ++k) sums[k] += __shfl_down_sync(0xffffffff, sums[k], offset);
+  if (lane == 0) {
+    atomicAdd(&fx[atom], sums[0]); atomicAdd(&fy[atom], sums[1]); atomicAdd(&fz[atom], sums[2]);
+    for (int k = 0; k < 6; ++k) virial[size_t(k) * N + atom] += sums[k + 3];
+  }
+}
+#endif
 
 template <bool use_H>
 static __global__ void find_force_angular(
@@ -1160,7 +1231,7 @@ static __global__ void find_force_angular(
         }
         if (use_H) {
           for (int a = 0; a < num_abc; ++a) {
-            const float h = g_H[(size_t(n) * num_abc + a) * N + n1];
+            const float h = g_H[(size_t(n1) * (paramb.n_max_angular + 1) + n) * num_abc + a];
             u[a] += h * gn12;
             v[a] += h * gnp12;
           }
@@ -2356,6 +2427,9 @@ void NEP_Charge::compute_forces(
   const float* radial_fnp = nullptr;
   float* angular_H = nullptr;
   bool force_decided = false;
+  const char* angular_setting = std::getenv("GPUMD_QNEP_ANGULAR_FORCE");
+  const bool angular_legacy = angular_setting && std::strcmp(angular_setting, "legacy") == 0;
+  const bool angular_warp_requested = !angular_setting || std::strcmp(angular_setting, "h") != 0;
 #ifndef USE_CJ
   if (cache_training_data && !legacy_all && !legacy_sr && data.batch_index >= 0 &&
       neighbor_cache[data.device_id].size() + uncached_neighbors[data.device_id].size() >=
@@ -2371,7 +2445,7 @@ void NEP_Charge::compute_forces(
       const size_t capacity_atoms = storage.max_training_atoms;
       const size_t angular_width = size_t(paramb.n_max_angular + 1) *
         size_t((paramb.L_max + 1) * (paramb.L_max + 1) - 1);
-      if (angular_width && capacity_atoms <= size_t(-1) / angular_width) {
+      if (!angular_legacy && angular_width && capacity_atoms <= size_t(-1) / angular_width) {
         const size_t needed = size_t(data.N) * angular_width;
         for (size_t atoms : {capacity_atoms, size_t(data.N)}) {
           const size_t count = atoms * angular_width;
@@ -2448,15 +2522,25 @@ void NEP_Charge::compute_forces(
   radial_warp = qnep_use_radial_warp(data.N, data.total_NN_radial, paramb.num_types,
     paramb.basis_size_radial, radial_W && radial_fnp);
 #endif
+  bool angular_warp = false;
+  const size_t angular_per_atom = size_t(paramb.n_max_angular + 1) *
+    ((paramb.L_max + 1) * (paramb.L_max + 1) - 1) * sizeof(float);
+#ifndef USE_HIP
+  angular_warp = angular_H && angular_warp_requested && paramb.L_max >= 2 &&
+    paramb.L_max <= 4 && 4 * angular_per_atom <= 48 * 1024;
+#endif
+  const size_t angular_shared = angular_H && paramb.L_max >= 2 && paramb.L_max <= 4 ?
+    angular_per_atom * (angular_warp ? 4 : (angular_per_atom * 64 <= 48 * 1024 ? 64 : 32)) : 0;
   auto& reported_force = reported_force_path[data.device_id];
   if (force_decided && QnepProfile::instance().is_active() &&
       std::find(reported_force.begin(), reported_force.end(), &data) == reported_force.end()) {
     reported_force.push_back(&data);
-    printf("qNEP force path: device %d batch %d radial_W=%s %.2f MiB radial_fnp=%s radial_warp=%s angular_H=%s %.2f MiB\n",
+    printf("qNEP force path: device %d batch %d radial_W=%s %.2f MiB radial_fnp=%s radial_warp=%s angular_H=%s %.2f MiB angular_mode=%s shared_bytes=%zu\n",
       data.device_id, data.batch_index, radial_W ? "yes" : "no",
       radial_W ? double(storage.radial_W->size()) * sizeof(float) / 1048576.0 : 0.0,
       radial_fnp ? "yes" : "no", radial_warp ? "yes" : "no", angular_H ? "yes" : "no",
-      angular_H ? double(storage.angular_H->size()) * sizeof(float) / 1048576.0 : 0.0);
+      angular_H ? double(storage.angular_H->size()) * sizeof(float) / 1048576.0 : 0.0,
+      angular_H ? (angular_warp ? "warp" : "h") : "legacy", angular_shared);
   }
   size_t timer = QnepProfile::instance().begin("force_radial");
   if (radial_W) {
@@ -2551,7 +2635,22 @@ void NEP_Charge::compute_forces(
       data.force.data() + data.N,
       data.force.data() + data.N * 2,
       data.virial.data());
-  } else if (angular_H) {
+  }
+#ifndef USE_HIP
+  else if (angular_warp) {
+#define QNEP_LAUNCH_ANGULAR_WARP(L) find_force_angular_H_warp<L><<<(data.N - 1) / 4 + 1, 128, angular_shared>>>( \
+      data.N, data.NN_angular_sum.data(), data.NN_angular.data(), neighbors.NL_angular.data(), \
+      paramb, ann, data.type.data(), neighbors.x12_angular.data(), neighbors.y12_angular.data(), \
+      neighbors.z12_angular.data(), angular_H, data.force.data(), data.force.data() + data.N, \
+      data.force.data() + data.N * 2, data.virial.data())
+    if (paramb.L_max == 2) { QNEP_LAUNCH_ANGULAR_WARP(2); }
+    else if (paramb.L_max == 3) { QNEP_LAUNCH_ANGULAR_WARP(3); }
+    else { QNEP_LAUNCH_ANGULAR_WARP(4); }
+#undef QNEP_LAUNCH_ANGULAR_WARP
+    GPU_CHECK_KERNEL
+  }
+#endif
+  else if (angular_H) {
     if (paramb.L_max >= 2 && paramb.L_max <= 4) {
       const int count = (paramb.L_max + 1) * (paramb.L_max + 1) - 1;
       const size_t per_thread = size_t(count) * (paramb.n_max_angular + 1) * sizeof(float);
@@ -3126,7 +3225,8 @@ bool NEP_Charge::profile_batch_ready(int batch) const
       size_t((paramb.L_max + 1) * (paramb.L_max + 1) - 1);
     const bool w_ready = !w || (storage.radial_W && storage.radial_W->size() >= w);
     if (!w_ready && (!storage.radial_W_failed_size || w < storage.radial_W_failed_size)) return false;
-    if (h && (!storage.angular_H || storage.angular_H->size() < h) &&
+    const char* angular_setting = std::getenv("GPUMD_QNEP_ANGULAR_FORCE");
+    if ((!angular_setting || std::strcmp(angular_setting, "legacy") != 0) && h && (!storage.angular_H || storage.angular_H->size() < h) &&
         (!storage.angular_H_failed_size || h < storage.angular_H_failed_size)) return false;
     if (w_ready && w && selected && !selected->radial_fnp_attempted) return false;
 #endif
