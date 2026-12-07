@@ -596,11 +596,39 @@ static __global__ void prepare_radial_W(int N, NEP_Charge::ParaMB p, NEP_Charge:
 struct QnepBatchPointers {
   const float* charge[4];
   const float* W[4];
+  const float* c[4];
+  float* sum_fxyz[4];
   float* D[4];
   float* force[4];
   float* virial[4];
   double* energy[4];
 };
+
+template <int B>
+static __global__ void angular_sums_from_moments_batched(
+  int N, NEP_Charge::ParaMB p, const int* type, const float* moments, QnepBatchPointers views)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  const int num_abc = (p.L_max + 1) * (p.L_max + 1) - 1, a = blockIdx.y;
+  const int type_base = type[atom] * p.num_types;
+  float sum[B][9] = {};
+  for (int t = 0; t < p.num_types; ++t)
+    for (int k = 0; k <= p.basis_size_angular; ++k) {
+      const size_t base = (size_t(t) * (p.basis_size_angular + 1) + k) * num_abc;
+      const float moment = moments[(base + a) * size_t(N) + atom];
+      for (int n = 0; n <= p.n_max_angular; ++n) {
+        const int c = get_c_index(type_base + t, n, k, p.n_max_angular,
+          p.basis_size_angular, p.num_c_radial);
+        #pragma unroll
+        for (int q = 0; q < B; ++q) sum[q][n] += views.c[q][c] * moment;
+      }
+    }
+  for (int n = 0; n <= p.n_max_angular; ++n)
+    #pragma unroll
+    for (int q = 0; q < B; ++q)
+      views.sum_fxyz[q][(size_t(n) * num_abc + a) * size_t(N) + atom] = sum[q][n];
+}
 
 template <int B>
 static __global__ void find_force_charge_real_space_batched(
@@ -2267,7 +2295,7 @@ void NEP_Charge::prepare_kpoints(Dataset& dataset, int device_id)
 
 void NEP_Charge::compute_descriptors(
   const ANN& ann, const Dataset& data, const NEP_Neighbor& neighbors,
-  NEP_Charge_Data& storage)
+  NEP_Charge_Data& storage, bool angular_sums_ready)
 {
   const int block_size = 32;
   const int grid_size = (data.N - 1) / block_size + 1;
@@ -2382,9 +2410,11 @@ void NEP_Charge::compute_descriptors(
   timer = QnepProfile::instance().begin("desc_angular");
   if (angular_moments) {
     const int num_abc = (paramb.L_max + 1) * (paramb.L_max + 1) - 1;
-    angular_sums_from_moments<<<dim3((data.N - 1) / 128 + 1, num_abc), 128>>>(
-      data.N, paramb, ann, data.type.data(), angular_moments, storage.sum_fxyz.data());
-    GPU_CHECK_KERNEL
+    if (!angular_sums_ready) {
+      angular_sums_from_moments<<<dim3((data.N - 1) / 128 + 1, num_abc), 128>>>(
+        data.N, paramb, ann, data.type.data(), angular_moments, storage.sum_fxyz.data());
+      GPU_CHECK_KERNEL
+    }
 #define QNEP_LAUNCH_DESC_SUMS(L) descriptors_from_angular_sums<L><<<(data.N - 1) / 128 + 1, 128>>>( \
       data.N, paramb, storage.sum_fxyz.data(), storage.descriptors.data())
     if (paramb.L_max == 2) { QNEP_LAUNCH_DESC_SUMS(2); }
@@ -3758,16 +3788,32 @@ int NEP_Charge::evaluate_candidate_batch(int batch, const float* population, int
   if (width < 2) return 0;
   candidate_slots_active = true;
   auto& ann = annmb[0];
+  QnepBatchPointers views = {};
+  const bool angular_batch = entry->moment_angular && paramb.n_max_angular <= 8;
+  if (angular_batch) {
+    for (int p = 0; p < width; ++p) {
+      bind_parameters(population + size_t(p) * para.number_of_variables, ann);
+      views.c[p] = ann.c;
+      views.sum_fxyz[p] = candidate_slots[p]->sum_fxyz.data();
+    }
+    QnepProfileScope profile("desc_angular");
+    const int num_abc = (paramb.L_max + 1) * (paramb.L_max + 1) - 1;
+    const dim3 grid((data.N - 1) / 128 + 1, num_abc);
+    if (width == 4)
+      angular_sums_from_moments_batched<4><<<grid, 128>>>(data.N, paramb, data.type.data(), entry->moment_angular->data(), views);
+    else
+      angular_sums_from_moments_batched<2><<<grid, 128>>>(data.N, paramb, data.type.data(), entry->moment_angular->data(), views);
+    GPU_CHECK_KERNEL
+  }
   for (int p = 0; p < width; ++p) {
     auto& slot = *candidate_slots[p];
     slot.swap_with(storage, data, charge);
     storage.active_parameters = population + size_t(p) * para.number_of_variables;
     bind_parameters(storage.active_parameters, ann);
-    compute_descriptors(ann, data, neighbors, storage);
+    compute_descriptors(ann, data, neighbors, storage, angular_batch);
     compute_candidate_front(ann, data, charge, neighbors, storage, para.q_scaler_gpu[0].data(), false);
     slot.swap_with(storage, data, charge);
   }
-  QnepBatchPointers views = {};
   for (int p = 0; p < width; ++p) {
     auto& slot = *candidate_slots[p];
     views.charge[p] = slot.charge_shifted.data(); views.W[p] = slot.radial_W->data();

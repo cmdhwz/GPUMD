@@ -309,7 +309,7 @@ private:
   void ensure_kpoint_capacity(size_t capacity, int device_id);
   void compute_descriptors(
     const ANN& ann, const Dataset& data, const NEP_Neighbor& neighbors,
-    NEP_Charge_Data& storage);
+    NEP_Charge_Data& storage, bool angular_sums_ready = false);
   void evaluate_ann(
     const ANN& ann, Dataset& data,
     NEP_Charge_Data& storage, const float* q_scaler);
