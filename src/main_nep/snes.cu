@@ -400,7 +400,7 @@ void SNES::compare_update(const std::vector<int>& reference_index, int generatio
 {
   std::vector<int> actual(reference_index.size());
   gpu_index.copy_to_host(actual.data(), actual.size());
-  printf("qNEP GPU ranking compare: generation=%d\n", generation);
+  printf("qNEP actual ranking compare: generation=%d\n", generation);
   for (int group = 0; group < int(actual.size()) / population_size; ++group) {
     const int start = group * population_size;
     int changed = 0;

@@ -118,6 +118,7 @@ public:
     const float* active_kz = nullptr;
     const float* active_G = nullptr;
     const Dataset* kpoint_dataset = nullptr;
+    bool kpoint_legacy = false;
     std::vector<KpointCache> kpoint_cache;
     size_t kpoint_cache_bytes = 0;
   };
@@ -138,15 +139,14 @@ public:
   void accumulate_fitness(double* fitness_total) override;
   bool configure_device_loss(bool requested) override;
   void accumulate_device_fitness(double* fitness_total) override;
-  void set_generation(int generation) override;
+  void set_generation(int generation, int batch) override;
   bool comparison_selected() const override { return compare_selected; }
-  void compare_device_fitness(int batch, const float* population, const double* gpu_total,
+  void compare_fitness(int batch, const float* population, const float* gpu_population, const double* gpu_total,
     const double* base, std::vector<int>& reference_index) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
   void apply_prediction_energy_bias(int batch, int candidate, float* parameters) override;
   bool profile_batch_ready(int batch) const override;
-  void compare_population(int batch, const float* population, const float* gpu_population, const double* base) override;
   void predict(float* parameters) override;
   Parameters& get_parameters() override { return *model_parameters; }
 
@@ -184,8 +184,7 @@ private:
   bool device_loss = false;
   std::unique_ptr<GPU_Vector<double>> gpu_energy_loss, gpu_force_loss, gpu_virial_loss, gpu_charge_loss, gpu_bec_loss, gpu_energy_shift;
   std::unique_ptr<GPU_Vector<double>> gpu_ediff_loss;
-  bool device_loss_attempted = false;
-  bool ediff_cache_attempted = false, ediff_cache_ready = false;
+  bool device_setup_finished = false;
   struct CandidateSlot {
     GPU_Vector<float> Fp, charge_derivative, sum_fxyz, D_real, charge, charge_shifted, force, virial;
     GPU_Vector<double> energy;
@@ -253,9 +252,12 @@ private:
   bool compare_requested = false;
   bool compare_selected = false;
   int compare_generation = 0;
-  std::vector<unsigned> compared_paths;
-  bool population_compared = false;
-  bool population_was_ready = false;
+  bool compare_done = false;
+  bool compare_ready = false;
+  int compare_candidate_width = 1;
+  std::vector<double> compare_energy;
+  std::vector<float> compare_force, compare_virial, compare_charge, compare_raw_charge, compare_bec;
+  void capture_comparison(Dataset& data, bool reference);
 
   ParaMB paramb;
   ANN annmb[16];
