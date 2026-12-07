@@ -128,7 +128,7 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
   bool warm_sampled = false;
   for (int n = 0; n < maximum_generation; ++n) {
     const bool sample = profile_enabled &&
-      (n == 0 || (!warm_sampled && fitness_function->select_batch(n) == cold_batch));
+      (n == 0 || (!warm_sampled && fitness_function->select_batch(n) == cold_batch && potential.profile_batch_ready(cold_batch)));
     if (sample) {
       QnepProfile::instance().begin_generation();
       if (n > 0) warm_sampled = true;
@@ -170,8 +170,10 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
 
     if (output_mean_ema && (n + 1) % para.output_interval == 0) {
       std::vector<float> copy(number_of_variables);
+      CHECK(gpuSetDevice(0));
       gpu_mu.copy_to_host(copy.data());
       fitness_function->report_alternative(para, n, copy.data(), "nep_mean.txt");
+      CHECK(gpuSetDevice(0));
       gpu_ema_mu.copy_to_host(copy.data());
       fitness_function->report_alternative(para, n, copy.data(), "nep_ema.txt");
     }
@@ -193,6 +195,8 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
       output_mu_and_sigma(para, restart_file.c_str());
     }
   }
+  if (profile_enabled && maximum_generation > 0 && !warm_sampled)
+    printf("qNEP profile: no ready warm batch before training ended\n");
 }
 
 static __global__ void gpu_create_population(

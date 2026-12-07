@@ -37,6 +37,7 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include "utilities/nep_utilities.cuh"
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 
 static __global__ void find_descriptors_radial(
   const int N,
@@ -84,6 +85,126 @@ static __global__ void find_descriptors_radial(
     for (int n = 0; n <= paramb.n_max_radial; ++n) {
       g_descriptors[n1 + n * N] = q[n];
     }
+  }
+}
+
+static __global__ void prepare_radial_moments(
+  int N, const int* NN_sum, const int* NN, const int* NL,
+  NEP_Charge::ParaMB p, const int* type, const float* x, const float* y,
+  const float* z, float* moments)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  for (int t = 0; t < p.num_types; ++t) {
+    double sum[MAX_NUM_N] = {0.0};
+    for (int j = 0; j < NN[atom]; ++j) {
+      const int edge = NN_sum[atom] + j;
+      if (type[NL[edge]] != t) continue;
+      const float d = sqrt(x[edge] * x[edge] + y[edge] * y[edge] + z[edge] * z[edge]);
+      const float inv = 1.0f / p.rc_radial;
+      float fc, fn[MAX_NUM_N];
+      find_fc(p.rc_radial, inv, d, fc);
+      find_fn(p.basis_size_radial, inv, d, fc, fn);
+      for (int k = 0; k <= p.basis_size_radial; ++k) sum[k] += double(fn[k]);
+    }
+    for (int k = 0; k <= p.basis_size_radial; ++k)
+      moments[(size_t(t) * (p.basis_size_radial + 1) + k) * size_t(N) + atom] = float(sum[k]);
+  }
+}
+
+static __global__ void descriptors_from_radial_moments(
+  int N, NEP_Charge::ParaMB p, NEP_Charge::ANN ann, const int* type,
+  const float* moments, float* descriptors)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  float sum[13] = {0.0f};
+  const int type_base = type[atom] * p.num_types;
+  for (int t = 0; t < p.num_types; ++t)
+    for (int k = 0; k <= p.basis_size_radial; ++k) {
+      const float moment = moments[(size_t(t) * (p.basis_size_radial + 1) + k) * size_t(N) + atom];
+      #pragma unroll
+      for (int n = 0; n < 13; ++n) if (n <= p.n_max_radial) {
+        const int c = get_c_index(type_base + t, n, k,
+          p.n_max_radial, p.basis_size_radial);
+        sum[n] += ann.c[c] * moment;
+      }
+    }
+  #pragma unroll
+  for (int n = 0; n < 13; ++n)
+    if (n <= p.n_max_radial) descriptors[size_t(n) * N + atom] = sum[n];
+}
+
+static __global__ void prepare_angular_moments(
+  int N, const int* NN_sum, const int* NN, const int* NL,
+  NEP_Charge::ParaMB p, const int* type, const float* x, const float* y,
+  const float* z, float* moments)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  const int k = blockIdx.y % (p.basis_size_angular + 1);
+  const int t = blockIdx.y / (p.basis_size_angular + 1);
+  const int num_abc = (p.L_max + 1) * (p.L_max + 1) - 1;
+  double sum[NUM_OF_ABC] = {0.0};
+  for (int j = 0; j < NN[atom]; ++j) {
+    const int edge = NN_sum[atom] + j;
+    if (type[NL[edge]] != t) continue;
+    const float rx = x[edge], ry = y[edge], rz = z[edge];
+    const float d = sqrt(rx * rx + ry * ry + rz * rz), inv = 1.0f / p.rc_angular;
+    float fc, fn[MAX_NUM_N], ylm[NUM_OF_ABC] = {0.0f};
+    find_fc(p.rc_angular, inv, d, fc);
+    find_fn(p.basis_size_angular, inv, d, fc, fn);
+    accumulate_s(p.L_max, d, rx, ry, rz, fn[k], ylm);
+    for (int a = 0; a < num_abc; ++a) sum[a] += double(ylm[a]);
+  }
+  for (int a = 0; a < num_abc; ++a)
+    moments[((size_t(blockIdx.y) * num_abc + a) * size_t(N)) + atom] = float(sum[a]);
+}
+
+static __global__ void angular_sums_from_moments(
+  int N, NEP_Charge::ParaMB p, NEP_Charge::ANN ann, const int* type,
+  const float* moments, float* sum_fxyz)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  const int num_abc = (p.L_max + 1) * (p.L_max + 1) - 1;
+  const int a = blockIdx.y;
+  float sum[9] = {0.0f};
+  const int type_base = type[atom] * p.num_types;
+  for (int t = 0; t < p.num_types; ++t)
+    for (int k = 0; k <= p.basis_size_angular; ++k) {
+      const int cbase = type_base + t;
+      const size_t base = (size_t(t) * (p.basis_size_angular + 1) + k) * num_abc;
+      const float moment = moments[(base + a) * size_t(N) + atom];
+      #pragma unroll
+      for (int n = 0; n < 9; ++n) if (n <= p.n_max_angular) {
+        const int c = get_c_index(cbase, n, k, p.n_max_angular,
+          p.basis_size_angular, p.num_c_radial);
+        sum[n] += ann.c[c] * moment;
+      }
+    }
+  #pragma unroll
+  for (int n = 0; n < 9; ++n)
+    if (n <= p.n_max_angular) sum_fxyz[(size_t(n) * num_abc + a) * size_t(N) + atom] = sum[n];
+}
+
+template <int L>
+static __global__ void descriptors_from_angular_sums(
+  int N, NEP_Charge::ParaMB p, const float* sum_fxyz, float* descriptors)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  const int degree = L ? L : p.L_max;
+  const int num_abc = (degree + 1) * (degree + 1) - 1;
+  for (int n = 0; n <= p.n_max_angular; ++n) {
+    float s[L ? (L + 1) * (L + 1) - 1 : NUM_OF_ABC] = {0.0f};
+    for (int a = 0; a < num_abc; ++a)
+      s[a] = sum_fxyz[(size_t(n) * num_abc + a) * size_t(N) + atom];
+    float q[14] = {0.0f};
+    find_q(degree, p.has_q_222, p.has_q_1111, p.has_q_112, (L == 0 || L >= 3) && p.has_q_123,
+      (L == 0 || L >= 3) && p.has_q_233, (L == 0 || L >= 4) && p.has_q_134, 1, 0, s, q);
+    for (int l = 0; l < p.num_L; ++l)
+      descriptors[(size_t(p.n_max_radial + 1) + l * (p.n_max_angular + 1) + n) * N + atom] = q[l];
   }
 }
 
@@ -430,6 +551,91 @@ static __global__ void apply_ann(
   }
 }
 
+static __global__ void prepare_radial_fnp(int edges, NEP_Charge::ParaMB p,
+  const float* x, const float* y, const float* z, float* cache)
+{
+  const int edge = blockIdx.x * blockDim.x + threadIdx.x;
+  if (edge >= edges) return;
+  const float d = sqrt(x[edge] * x[edge] + y[edge] * y[edge] + z[edge] * z[edge]);
+  const float inv = 1.0f / p.rc_radial;
+  float fc, fcp, fn[MAX_NUM_N], fnp[MAX_NUM_N];
+  find_fc_and_fcp(p.rc_radial, inv, d, fc, fcp);
+  find_fn_and_fnp(p.basis_size_radial, inv, d, fc, fcp, fn, fnp);
+  for (int k = 0; k <= p.basis_size_radial; ++k)
+    cache[size_t(k) * edges + edge] = fnp[k] / d;
+}
+
+static __global__ void prepare_radial_W(int N, NEP_Charge::ParaMB p, NEP_Charge::ANN ann,
+  const int* type, const float* Fp, const float* charge_derivative, const float* D, float* W)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  float weight[13];
+  const float d = D[atom];
+  const int type_base = type[atom] * p.num_types;
+  #pragma unroll
+  for (int n = 0; n < 13; ++n) if (n <= p.n_max_radial) {
+    const size_t i = size_t(n) * N + atom;
+    weight[n] = Fp[i] + charge_derivative[i] * d;
+  }
+  for (int t = 0; t < p.num_types; ++t)
+    for (int k = 0; k <= p.basis_size_radial; ++k) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int n = 0; n < 13; ++n) if (n <= p.n_max_radial) {
+        const int c = get_c_index(type_base + t, n, k,
+          p.n_max_radial, p.basis_size_radial);
+        sum += weight[n] * ann.c[c];
+      }
+      W[(size_t(t) * (p.basis_size_radial + 1) + k) * N + atom] = sum;
+    }
+}
+
+#ifndef USE_HIP
+static bool qnep_use_radial_warp(int N, int edges, int types, int basis, bool cached)
+{
+  return cached && size_t(edges) >= 16 * size_t(N) &&
+    size_t(4) * types * (basis + 1) * sizeof(float) <= 48 * 1024;
+}
+
+static __global__ void find_force_radial_cached_warp(
+  int N, const int* NN_sum, const int* NN, const int* NL, NEP_Charge::ParaMB p,
+  const int* type, const float* x, const float* y, const float* z,
+  const float* W, const float* fnp, int edges,
+  float* fx, float* fy, float* fz, float* virial)
+{
+  extern __shared__ float shared_W[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+  const int atom = blockIdx.x * (blockDim.x / 32) + warp;
+  if (atom >= N) return;
+  const int slots = p.num_types * (p.basis_size_radial + 1);
+  float* cache = shared_W + warp * slots;
+  for (int i = lane; i < slots; i += 32) cache[i] = W[size_t(i) * N + atom];
+  __syncwarp();
+  float sums[9] = {0.0f};
+  for (int j = lane; j < NN[atom]; j += 32) {
+    const int edge = NN_sum[atom] + j, other = NL[edge], t = type[other];
+    const float r[3] = {x[edge], y[edge], z[edge]};
+    float coeff = 0.0f;
+    for (int k = 0; k <= p.basis_size_radial; ++k)
+      coeff += fnp[size_t(k) * edges + edge] * cache[t * (p.basis_size_radial + 1) + k];
+    const float f[3] = {coeff * r[0], coeff * r[1], coeff * r[2]};
+    sums[0] += f[0]; sums[1] += f[1]; sums[2] += f[2];
+    atomicAdd(&fx[other], -f[0]); atomicAdd(&fy[other], -f[1]); atomicAdd(&fz[other], -f[2]);
+    sums[3] -= r[0] * f[0]; sums[4] -= r[1] * f[1]; sums[5] -= r[2] * f[2];
+    sums[6] -= r[0] * f[1]; sums[7] -= r[1] * f[2]; sums[8] -= r[2] * f[0];
+  }
+  for (int offset = 16; offset > 0; offset /= 2) {
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) sums[k] += __shfl_down_sync(0xffffffff, sums[k], offset);
+  }
+  if (lane == 0) {
+    atomicAdd(&fx[atom], sums[0]); atomicAdd(&fy[atom], sums[1]); atomicAdd(&fz[atom], sums[2]);
+    for (int k = 0; k < 6; ++k) virial[size_t(k) * N + atom] += sums[k + 3];
+  }
+}
+#endif
+
 static __global__ void find_force_radial(
   const int N,
   const int* g_NN_sum,
@@ -444,6 +650,9 @@ static __global__ void find_force_radial(
   const float* g_Fp,
   const float* g_charge_derivative,
   const float* g_D_real,
+  const float* g_W,
+  const float* g_fnp_over_d,
+  const int total_edges,
   float* g_fx,
   float* g_fy,
   float* g_fz,
@@ -465,18 +674,27 @@ static __global__ void find_force_radial(
       int n2 = g_NL[index];
       int t2 = g_type[n2];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
-      float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
-      float d12inv = 1.0f / d12;
+      float d12inv = 0.0f;
       float fc12, fcp12;
       float rc = paramb.rc_radial;
       float rcinv = 1.0f / rc;
-      find_fc_and_fcp(rc, rcinv, d12, fc12, fcp12);
       float fn12[MAX_NUM_N];
       float fnp12[MAX_NUM_N];
       float f12[3] = {0.0f};
 
-      find_fn_and_fnp(paramb.basis_size_radial, rcinv, d12, fc12, fcp12, fn12, fnp12);
-      for (int n = 0; n <= paramb.n_max_radial; ++n) {
+      if (!g_fnp_over_d) {
+        float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
+        d12inv = 1.0f / d12;
+        find_fc_and_fcp(rc, rcinv, d12, fc12, fcp12);
+        find_fn_and_fnp(paramb.basis_size_radial, rcinv, d12, fc12, fcp12, fn12, fnp12);
+      }
+      if (g_W) {
+        float coeff = 0.0f;
+        for (int k = 0; k <= paramb.basis_size_radial; ++k)
+          coeff += (g_fnp_over_d ? g_fnp_over_d[size_t(k) * total_edges + index] : fnp12[k] * d12inv) *
+            g_W[(size_t(t2) * (paramb.basis_size_radial + 1) + k) * N + n1];
+        for (int d = 0; d < 3; ++d) f12[d] = coeff * r12[d];
+      } else for (int n = 0; n <= paramb.n_max_radial; ++n) {
         float gnp12 = 0.0f;
         for (int k = 0; k <= paramb.basis_size_radial; ++k) {
           int c_index = get_c_index(
@@ -516,6 +734,352 @@ static __global__ void find_force_radial(
   }
 }
 
+
+
+template <int L>
+static __device__ __forceinline__ void qnep_accumulate_uv(
+  const float d12inv, const float* u, const float* v, const float* r12, float* f12)
+{
+  const float dx[3] = {
+    (1.0f - r12[0] * r12[0]) * d12inv, -r12[0] * r12[1] * d12inv, -r12[0] * r12[2] * d12inv};
+  const float dy[3] = {
+    -r12[0] * r12[1] * d12inv, (1.0f - r12[1] * r12[1]) * d12inv, -r12[1] * r12[2] * d12inv};
+  const float dz[3] = {
+    -r12[0] * r12[2] * d12inv, -r12[1] * r12[2] * d12inv, (1.0f - r12[2] * r12[2]) * d12inv};
+
+  float z_pow[L + 1] = {1.0f};
+  for (int n = 1; n <= L; ++n) {
+    z_pow[n] = r12[2] * z_pow[n - 1];
+  }
+
+  float real_part = 1.0f;
+  float imag_part = 0.0f;
+  #pragma unroll
+  for (int n1 = 0; n1 <= L; ++n1) {
+    int n2_start = (L + n1) % 2 == 0 ? 0 : 1;
+    float z_factor = 0.0f;
+    float dz_factor = 0.0f;
+    #pragma unroll
+    for (int n2 = n2_start; n2 <= L - n1; n2 += 2) {
+      if (L == 1) {
+        z_factor += Z_COEFFICIENT_1[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_1[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 2) {
+        z_factor += Z_COEFFICIENT_2[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_2[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 3) {
+        z_factor += Z_COEFFICIENT_3[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_3[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 4) {
+        z_factor += Z_COEFFICIENT_4[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_4[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 5) {
+        z_factor += Z_COEFFICIENT_5[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_5[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 6) {
+        z_factor += Z_COEFFICIENT_6[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_6[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 7) {
+        z_factor += Z_COEFFICIENT_7[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_7[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+      if (L == 8) {
+        z_factor += Z_COEFFICIENT_8[n1][n2] * z_pow[n2];
+        if (n2 > 0) {
+          dz_factor += Z_COEFFICIENT_8[n1][n2] * n2 * z_pow[n2 - 1];
+        }
+      }
+    }
+    if (n1 == 0) {
+      for (int d = 0; d < 3; ++d) {
+        f12[d] += v[0] * z_factor * r12[d] + u[0] * dz_factor * dz[d];
+      }
+    } else {
+      float real_part_n1 = n1 * real_part;
+      float imag_part_n1 = n1 * imag_part;
+      for (int d = 0; d < 3; ++d) {
+        float real_part_dx = dx[d];
+        float imag_part_dy = dy[d];
+        complex_product(real_part_n1, imag_part_n1, real_part_dx, imag_part_dy);
+        f12[d] += (u[2 * n1 - 1] * real_part_dx + u[2 * n1 - 0] * imag_part_dy) * z_factor;
+      }
+      complex_product(r12[0], r12[1], real_part, imag_part);
+      const float xy_u = u[2 * n1 - 1] * real_part + u[2 * n1 - 0] * imag_part;
+      const float xy_v = v[2 * n1 - 1] * real_part + v[2 * n1 - 0] * imag_part;
+      for (int d = 0; d < 3; ++d) {
+        f12[d] += xy_v * z_factor * r12[d] + xy_u * dz_factor * dz[d];
+      }
+    }
+  }
+}
+
+
+template <int L>
+static __global__ void prepare_angular_H(int N, NEP_Charge::ParaMB p, const float* Fp,
+  const float* charge_derivative, const float* D, const float* sums, float* H)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  const int degree = L ? L : p.L_max;
+  const int num_abc = (degree + 1) * (degree + 1) - 1;
+  const float d = D[atom];
+  for (int n = 0; n <= p.n_max_angular; ++n) {
+    float s[L ? (L + 1) * (L + 1) - 1 : NUM_OF_ABC], h[L ? (L + 1) * (L + 1) - 1 : NUM_OF_ABC] = {0.0f};
+    for (int a = 0; a < num_abc; ++a) s[a] = sums[(size_t(n) * num_abc + a) * N + atom];
+    for (int l = 1; l <= degree; ++l) {
+      const int base = l * l - 1;
+      const size_t i = (size_t(p.n_max_radial + 1) + (l - 1) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      for (int a = 0; a < 2 * l + 1; ++a)
+        h[base + a] = (a ? 4.0f : 2.0f) * C3B[base + a] * s[base + a] * weight;
+    }
+    int L_index = degree;
+    if (p.has_q_222) {
+      const size_t i = (size_t(p.n_max_radial + 1) + (L_index++) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      h[3] += weight * (C4B[0] * 3.0f * s[3] * s[3] + C4B[1] * (s[4] * s[4] + s[5] * s[5]) +
+                 C4B[2] * (s[6] * s[6] + s[7] * s[7]));
+      h[4] += weight * (C4B[1] * s[3] * s[4] * 2.0f - C4B[3] * s[6] * s[4] * 2.0f + C4B[4] * s[5] * s[7]);
+      h[5] += weight * (C4B[1] * s[3] * s[5] * 2.0f + C4B[3] * s[6] * s[5] * 2.0f + C4B[4] * s[4] * s[7]);
+      h[6] += weight * (C4B[2] * s[3] * s[6] * 2.0f + C4B[3] * (s[5] * s[5] - s[4] * s[4]));
+      h[7] += weight * (C4B[2] * s[3] * s[7] * 2.0f + C4B[4] * s[4] * s[5]);
+    }
+    if (p.has_q_1111) {
+      const size_t i = (size_t(p.n_max_radial + 1) + (L_index++) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      const float s1_sq_plus_s2_sq = s[1] * s[1] + s[2] * s[2];
+      h[0] += weight * (C5B[0] * 4.0f * s[0] * s[0] * s[0] + C5B[1] * s1_sq_plus_s2_sq * 2.0f * s[0]);
+      h[1] += weight * (C5B[1] * s[0] * s[0] * s[1] * 2.0f + C5B[2] * s1_sq_plus_s2_sq * s[1] * 4.0f);
+      h[2] += weight * (C5B[1] * s[0] * s[0] * s[2] * 2.0f + C5B[2] * s1_sq_plus_s2_sq * s[2] * 4.0f);
+    }
+    if (p.has_q_112) {
+      const size_t i = (size_t(p.n_max_radial + 1) + (L_index++) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      h[3] += weight * (C4B2[0] * s[0] * s[0] + C4B2[2] * (s[1] * s[1] + s[2] * s[2]));
+      h[4] += weight * (C4B2[1] * s[0] * s[1]);
+      h[5] += weight * (C4B2[1] * s[0] * s[2]);
+      h[6] += weight * (C4B2[3] * (s[1] * s[1] - s[2] * s[2]));
+      h[7] += weight * (C4B2[4] * s[1] * s[2]);
+      h[0] += weight * (C4B2[0] * 2.0f * s[0] * s[3] + C4B2[1] * (s[1] * s[4] + s[2] * s[5]));
+      h[1] += weight * (C4B2[1] * s[0] * s[4] + C4B2[2] * s[1] * s[3] * 2.0f + C4B2[3] * s[1] * s[6] * 2.0f + C4B2[4] * s[2] * s[7]);
+      h[2] += weight * (C4B2[1] * s[0] * s[5] + C4B2[2] * s[2] * s[3] * 2.0f - C4B2[3] * s[2] * s[6] * 2.0f + C4B2[4] * s[1] * s[7]);
+    }
+    if ((L == 0 || L >= 3) && p.has_q_123) {
+      const size_t i = (size_t(p.n_max_radial + 1) + (L_index++) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      h[0] += weight * (C4B_123[5] * s[11] * s[6] + C4B_123[5] * s[12] * s[7] + C4B_123[4] * s[10] * s[5] + C4B_123[1] * s[3] * s[8] + C4B_123[4] * s[4] * s[9]);
+      h[1] += weight * (-C4B_123[0] * s[10] * s[7] + C4B_123[6] * s[11] * s[4] + C4B_123[6] * s[12] * s[5] + C4B_123[3] * s[13] * s[6]
+         + C4B_123[3] * s[14] * s[7]
+         - C4B_123[2] * s[4] * s[8]
+         + C4B_123[1] * s[3] * s[9]
+         - C4B_123[0] * s[6] * s[9]);
+      h[2] += weight * (+C4B_123[6] * s[12] * s[4]
+         -C4B_123[6] * s[11] * s[5]
+         +C4B_123[3] * s[14] * s[6]
+         -C4B_123[3] * s[13] * s[7]
+         +C4B_123[1] * s[10] * s[3]
+         +C4B_123[0] * s[10] * s[6]
+         -C4B_123[2] * s[5] * s[8]
+         -C4B_123[0] * s[7] * s[9]);
+      h[3] += weight * (C4B_123[1] * (s[10] * s[2] + s[0] * s[8] + s[1] * s[9]));
+      h[4] += weight * (C4B_123[6] * s[12] * s[2] + C4B_123[4] * s[0] * s[9] + C4B_123[6] * s[1] * s[11] - C4B_123[2] * s[1] * s[8]);
+      h[5] += weight * (- C4B_123[6] * s[11] * s[2] + C4B_123[4] * s[10] * s[0] - C4B_123[2] * s[2] * s[8] + C4B_123[6] * s[1] * s[12]);
+      h[6] += weight * (+ C4B_123[5] * s[0] * s[11] + C4B_123[3] * s[14] * s[2] + C4B_123[0] * s[10] * s[2] + C4B_123[3] * s[1] * s[13] - C4B_123[0] * s[1] * s[9]);
+      h[7] += weight * (+ C4B_123[5] * s[0] * s[12] - C4B_123[3] * s[13] * s[2] - C4B_123[0] * s[10] * s[1] - C4B_123[0] * s[2] * s[9] + C4B_123[3] * s[1] * s[14]);
+      h[8] += weight * (C4B_123[1] * s[0] * s[3] - C4B_123[2] * (s[2] * s[5] + s[1] * s[4]));
+      h[9] += weight * (C4B_123[4] * s[0] * s[4] + C4B_123[1] * s[1] * s[3] - C4B_123[0] * (s[2] * s[7] + s[1] * s[6]));
+      h[10] += weight * (C4B_123[4] * s[0] * s[5] + C4B_123[1] * s[2] * s[3] + C4B_123[0] * (s[2] * s[6] - s[1] * s[7]));
+      h[11] += weight * (-C4B_123[6] * s[2] * s[5] + C4B_123[5] * s[0] * s[6] + C4B_123[6] * s[1] * s[4]);
+      h[12] += weight * (C4B_123[6] * (s[2] * s[4] + s[1] * s[5]) + C4B_123[5] * s[0] * s[7]);
+      h[13] += weight * (C4B_123[3] * ( - s[2] * s[7] + s[1] * s[6] ));
+      h[14] += weight * (C4B_123[3] * ( s[2] * s[6] + s[1] * s[7] ));
+    }
+    if ((L == 0 || L >= 3) && p.has_q_233) {
+      const size_t i = (size_t(p.n_max_radial + 1) + (L_index++) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      h[3] += weight * (C4B_233[0] * (s[8] * s[8])
+                 + C4B_233[1] * (s[10]*s[10] + s[9]*s[9])
+                 + C4B_233[4] * (-s[13]*s[13] - s[14]*s[14]));
+      h[4] += weight * (C4B_233[3] * (s[8] * s[9])
+           + C4B_233[8] * (s[11] * s[9] + s[10] * s[12])
+           + C4B_233[9] * (s[12] * s[14] + s[13] * s[11]));
+      h[5] += weight * (C4B_233[3] * (s[10] * s[8])
+           + C4B_233[8] * (s[12] * s[9] - s[10] * s[11])
+           + C4B_233[9] * (s[11] * s[14] - s[13] * s[12]));
+      h[6] += weight * (C4B_233[2] * (-s[10]*s[10] + s[9]*s[9])
+           + C4B_233[5] * (-s[13] * s[9] - s[10] * s[14])
+           + C4B_233[7] * (-s[11] * s[8]));
+      h[7] += weight * (C4B_233[5] * (-s[14] * s[9] + s[10] * s[13])
+           + C4B_233[6] * (s[10] * s[9])
+           + C4B_233[7] * (-s[12] * s[8]));
+      h[8] += weight * (2.0f * C4B_233[0] * s[3] * s[8]
+           + C4B_233[3] * (s[4] * s[9] + s[5] * s[10])
+           + C4B_233[7] * (-s[6] * s[11] - s[7] * s[12]));
+      h[9] += weight * (2.0f * C4B_233[1] * s[3] * s[9]
+           + 2.0f * C4B_233[2] * s[6] * s[9]
+           + C4B_233[3] * (s[4] * s[8])
+           + C4B_233[5] * (-s[7] * s[14] - s[6] * s[13])
+           + C4B_233[6] * (s[7] * s[10])
+           + C4B_233[8] * (s[4] * s[11] + s[5] * s[12]));
+      h[10] += weight * (2.0f * C4B_233[1] * s[3] * s[10]
+           - 2.0f * C4B_233[2] * s[6] * s[10]
+           + C4B_233[3] * (s[5] * s[8])
+           + C4B_233[5] * (-s[6] * s[14] + s[7] * s[13])
+           + C4B_233[6] * (s[7] * s[9])
+           + C4B_233[8] * (s[4] * s[12] - s[5] * s[11]));
+      h[11] += weight * (C4B_233[7] * (-s[6] * s[8])
+           + C4B_233[8] * (s[4] * s[9] - s[5] * s[10])
+           + C4B_233[9] * (s[5] * s[14] + s[4] * s[13]));
+      h[12] += weight * (C4B_233[7] * (-s[7] * s[8])
+           + C4B_233[8] * (s[5] * s[9] + s[4] * s[10])
+           + C4B_233[9] * (s[4] * s[14] - s[5] * s[13]));
+      h[13] += weight * (-2.0f * C4B_233[4] * s[3] * s[13]
+           + C4B_233[5] * (s[7] * s[10] - s[6] * s[9])
+           + C4B_233[9] * (s[4] * s[11] - s[5] * s[12]));
+      h[14] += weight * (-2.0f * C4B_233[4] * s[3] * s[14]
+           + C4B_233[5] * (- s[6] * s[10] - s[7] * s[9])
+           + C4B_233[9] * (s[4] * s[12] + s[5] * s[11]));
+    }
+    if ((L == 0 || L >= 4) && p.has_q_134) {
+      const size_t i = (size_t(p.n_max_radial + 1) + (L_index++) * (p.n_max_angular + 1) + n) * N + atom;
+      const float weight = Fp[i] + charge_derivative[i] * d;
+      h[0] += weight * (C4B_134[1] * s[15] * s[8] +
+                 C4B_134[5] * (s[10] * s[17] + s[16] * s[9]) +
+                 C4B_134[7] * (s[11] * s[18] + s[12] * s[19]) +
+                 C4B_134[8] * (s[13] * s[20] + s[14] * s[21]));
+      h[1] += weight * (-C4B_134[0] * s[15] * s[9] +
+           C4B_134[2] * (-s[13] * s[18] - s[14] * s[19]) +
+           C4B_134[3] * (s[10] * s[19] + s[18] * s[9]) +
+           C4B_134[4] * s[16] * s[8] +
+           C4B_134[5] * (-s[11] * s[16] - s[12] * s[17]) +
+           C4B_134[6] * (s[13] * s[22] + s[14] * s[23]) +
+           C4B_134[9] * (s[11] * s[20] + s[12] * s[21]));
+      h[2] += weight * (-C4B_134[0] * s[10] * s[15] +
+           C4B_134[2] * (-s[14] * s[18] + s[13] * s[19]) +
+           C4B_134[3] * (-s[10] * s[18] + s[19] * s[9]) +
+           C4B_134[4] * s[17] * s[8] +
+           C4B_134[5] * (-s[12] * s[16] + s[11] * s[17]) +
+           C4B_134[6] * (-s[14] * s[22] + s[13] * s[23]) +
+           C4B_134[9] * (-s[12] * s[20] + s[11] * s[21]));
+      h[8] += weight * (C4B_134[1] * s[0] * s[15] +
+           C4B_134[4] * (s[1] * s[16] + s[2] * s[17]));
+      h[9] += weight * (-C4B_134[0] * s[1] * s[15] +
+           C4B_134[3] * (s[1] * s[18] + s[2] * s[19]) +
+           C4B_134[5] * s[0] * s[16]);
+      h[10] += weight * (-C4B_134[0] * s[15] * s[2] +
+           C4B_134[3] * (-s[18] * s[2] + s[1] * s[19]) +
+           C4B_134[5] * s[0] * s[17]);
+      h[11] += weight * (C4B_134[5] * (-s[1] * s[16] + s[2] * s[17]) +
+           C4B_134[7] * s[0] * s[18] +
+           C4B_134[9] * (s[1] * s[20] + s[2] * s[21]));
+      h[12] += weight * (C4B_134[5] * (-s[1] * s[17] - s[2] * s[16]) +
+           C4B_134[7] * s[0] * s[19] +
+           C4B_134[9] * (s[1] * s[21] - s[2] * s[20]));
+      h[13] += weight * (C4B_134[2] * (-s[1] * s[18] + s[2] * s[19]) +
+           C4B_134[6] * (s[1] * s[22] + s[2] * s[23]) +
+           C4B_134[8] * s[0] * s[20]);
+      h[14] += weight * (C4B_134[2] * (-s[1] * s[19] - s[2] * s[18]) +
+           C4B_134[6] * (s[1] * s[23] - s[2] * s[22]) +
+           C4B_134[8] * s[0] * s[21]);
+      h[15] += weight * (C4B_134[0] * (-s[10] * s[2] - s[1] * s[9]) +
+           C4B_134[1] * s[0] * s[8]);
+      h[16] += weight * (C4B_134[4] * s[1] * s[8] +
+           C4B_134[5] * (s[0] * s[9] - s[1] * s[11] - s[2] * s[12]));
+      h[17] += weight * (C4B_134[4] * s[2] * s[8] +
+           C4B_134[5] * (s[0] * s[10] - s[1] * s[12] + s[2] * s[11]));
+      h[18] += weight * (C4B_134[2] * (-s[1] * s[13] - s[2] * s[14]) +
+           C4B_134[3] * (-s[10] * s[2] + s[1] * s[9]) +
+           C4B_134[7] * s[0] * s[11]);
+      h[19] += weight * (C4B_134[2] * (-s[1] * s[14] + s[2] * s[13]) +
+           C4B_134[3] * (s[1] * s[10] + s[2] * s[9]) +
+           C4B_134[7] * s[0] * s[12]);
+      h[20] += weight * (C4B_134[8] * s[0] * s[13] +
+           C4B_134[9] * (s[1] * s[11] - s[2] * s[12]));
+      h[21] += weight * (C4B_134[8] * s[0] * s[14] +
+           C4B_134[9] * (s[1] * s[12] + s[2] * s[11]));
+      h[22] += weight * (C4B_134[6] * (s[1] * s[13] - s[2] * s[14]));
+      h[23] += weight * (C4B_134[6] * (s[1] * s[14] + s[2] * s[13]));
+    }
+    for (int a = 0; a < num_abc; ++a) H[(size_t(n) * num_abc + a) * N + atom] = h[a];
+  }
+}
+
+template <int L>
+static __global__ void find_force_angular_H(
+  int N, const int* NN_sum, const int* NN, const int* NL,
+  NEP_Charge::ParaMB p, NEP_Charge::ANN ann, const int* type,
+  const float* x, const float* y, const float* z, const float* H,
+  float* fx, float* fy, float* fz, float* virial)
+{
+  constexpr int A = (L + 1) * (L + 1) - 1;
+  extern __shared__ float cached_H[];
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  for (int n = 0; n <= p.n_max_angular; ++n)
+    for (int a = 0; a < A; ++a)
+      cached_H[(n * A + a) * blockDim.x + threadIdx.x] =
+        H[(size_t(n) * A + a) * size_t(N) + atom];
+  float center[3] = {0.0f}, vrl[6] = {0.0f};
+  const int t1 = type[atom];
+  for (int j = 0; j < NN[atom]; ++j) {
+    const int edge = NN_sum[atom] + j, other = NL[edge], t2 = type[other];
+    const float r[3] = {x[edge], y[edge], z[edge]};
+    const float d = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    const float inv = 1.0f / d, rcinv = 1.0f / p.rc_angular;
+    float fc, fcp, fn[MAX_NUM_N], fnp[MAX_NUM_N];
+    find_fc_and_fcp(p.rc_angular, rcinv, d, fc, fcp);
+    find_fn_and_fnp(p.basis_size_angular, rcinv, d, fc, fcp, fn, fnp);
+    float u[A] = {0.0f}, v[A] = {0.0f}, f[3] = {0.0f};
+    for (int n = 0; n <= p.n_max_angular; ++n) {
+      float gn = 0.0f, gnp = 0.0f;
+      for (int k = 0; k <= p.basis_size_angular; ++k) {
+        const int c = get_c_index(t1 * p.num_types + t2, n, k,
+          p.n_max_angular, p.basis_size_angular, p.num_c_radial);
+        gn += fn[k] * ann.c[c];
+        gnp += fnp[k] * ann.c[c];
+      }
+      #pragma unroll
+      for (int a = 0; a < A; ++a) {
+        const float h = cached_H[(n * A + a) * blockDim.x + threadIdx.x];
+        u[a] += h * gn;
+        v[a] += h * gnp;
+      }
+    }
+    const float unit[3] = {r[0] * inv, r[1] * inv, r[2] * inv};
+    qnep_accumulate_uv<1>(inv, u, v, unit, f);
+    if (L >= 2) qnep_accumulate_uv<2>(inv, u + 3, v + 3, unit, f);
+    if (L >= 3) qnep_accumulate_uv<3>(inv, u + 8, v + 8, unit, f);
+    if (L >= 4) qnep_accumulate_uv<4>(inv, u + 15, v + 15, unit, f);
+    for (int k = 0; k < 3; ++k) center[k] += f[k];
+    atomicAdd(&fx[other], -f[0]); atomicAdd(&fy[other], -f[1]); atomicAdd(&fz[other], -f[2]);
+    vrl[0] -= r[0] * f[0]; vrl[1] -= r[1] * f[1]; vrl[2] -= r[2] * f[2];
+    vrl[3] -= r[0] * f[1]; vrl[4] -= r[1] * f[2]; vrl[5] -= r[2] * f[0];
+  }
+  atomicAdd(&fx[atom], center[0]); atomicAdd(&fy[atom], center[1]); atomicAdd(&fz[atom], center[2]);
+  for (int k = 0; k < 6; ++k) virial[size_t(k) * N + atom] += vrl[k];
+}
+
+template <bool use_H>
 static __global__ void find_force_angular(
   const int N,
   const int* g_NN_sum,
@@ -531,6 +1095,7 @@ static __global__ void find_force_angular(
   const float* g_charge_derivative,
   const float* g_D_real,
   const float* g_sum_fxyz,
+  const float* g_H,
   float* g_fx,
   float* g_fy,
   float* g_fz,
@@ -548,13 +1113,13 @@ static __global__ void find_force_angular(
 
     float Fp[MAX_DIM_ANGULAR] = {0.0f};
     float sum_fxyz[NUM_OF_ABC * MAX_NUM_N];
-    for (int d = 0; d < paramb.dim_angular; ++d) {
+    if (!use_H) for (int d = 0; d < paramb.dim_angular; ++d) {
       float tmp = g_Fp[(paramb.n_max_radial + 1 + d) * N + n1] 
         + g_charge_derivative[(paramb.n_max_radial + 1 + d) * N + n1] * g_D_real[n1];
       Fp[d] = tmp;
     }
     int num_abc = (paramb.L_max + 1) * (paramb.L_max + 1) - 1;
-    for (int n = 0; n <= paramb.n_max_angular; ++n) {
+    if (!use_H) for (int n = 0; n <= paramb.n_max_angular; ++n) {
       for (int abc = 0; abc < num_abc; ++abc) {
         sum_fxyz[n * NUM_OF_ABC + abc] =
           g_sum_fxyz[(n * num_abc + abc) * N + n1];
@@ -578,6 +1143,7 @@ static __global__ void find_force_angular(
       float fn12[MAX_NUM_N];
       float fnp12[MAX_NUM_N];
       find_fn_and_fnp(paramb.basis_size_angular, rcinv, d12, fc12, fcp12, fn12, fnp12);
+      float u[NUM_OF_ABC] = {0.0f}, v[NUM_OF_ABC] = {0.0f};
       for (int n = 0; n <= paramb.n_max_angular; ++n) {
         float gn12 = 0.0f;
         float gnp12 = 0.0f;
@@ -592,8 +1158,28 @@ static __global__ void find_force_angular(
           gn12 += fn12[k] * annmb.c[c_index];
           gnp12 += fnp12[k] * annmb.c[c_index];
         }
-        accumulate_f12(paramb.L_max, paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134, 
-          paramb.num_L, n, paramb.n_max_angular + 1, d12, r12, gn12, gnp12, Fp, sum_fxyz, f12);
+        if (use_H) {
+          for (int a = 0; a < num_abc; ++a) {
+            const float h = g_H[(size_t(n) * num_abc + a) * N + n1];
+            u[a] += h * gn12;
+            v[a] += h * gnp12;
+          }
+        } else {
+          accumulate_f12(paramb.L_max, paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134,
+            paramb.num_L, n, paramb.n_max_angular + 1, d12, r12, gn12, gnp12, Fp, sum_fxyz, f12);
+        }
+      }
+      if (use_H) {
+        const float inv = 1.0f / d12;
+        const float unit[3] = {r12[0] * inv, r12[1] * inv, r12[2] * inv};
+        if (paramb.L_max >= 1) qnep_accumulate_uv<1>(inv, u, v, unit, f12);
+        if (paramb.L_max >= 2) qnep_accumulate_uv<2>(inv, u + 3, v + 3, unit, f12);
+        if (paramb.L_max >= 3) qnep_accumulate_uv<3>(inv, u + 8, v + 8, unit, f12);
+        if (paramb.L_max >= 4) qnep_accumulate_uv<4>(inv, u + 15, v + 15, unit, f12);
+        if (paramb.L_max >= 5) qnep_accumulate_uv<5>(inv, u + 24, v + 24, unit, f12);
+        if (paramb.L_max >= 6) qnep_accumulate_uv<6>(inv, u + 35, v + 35, unit, f12);
+        if (paramb.L_max >= 7) qnep_accumulate_uv<7>(inv, u + 48, v + 48, unit, f12);
+        if (paramb.L_max >= 8) qnep_accumulate_uv<8>(inv, u + 63, v + 63, unit, f12);
       }
 
       center_force[0] += f12[0];
@@ -1062,6 +1648,81 @@ static __global__ void find_force_charge_real_space(
   }
 }
 
+#ifndef USE_HIP
+static __global__ void find_force_charge_real_space_cooperative(
+  int N, int Nc, bool all_single, const int* Na_sum, const int* num_cell, const int* pbc,
+  float alpha, float two_alpha_over_sqrt_pi,
+  const int* NN_sum, const int* NN, const int* NL, const float* charge,
+  const float* x, const float* y, const float* z, const float* cached_erfc,
+  const float* cached_f2, float* fx, float* fy, float* fz, float* virial,
+  double* pe, float* D)
+{
+  const int lane = threadIdx.x & 31;
+  const int n1 = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (n1 >= N) return;
+  const float q1 = charge[n1];
+  int lo = 0, hi = Nc;
+  while (!all_single && lo + 1 < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (Na_sum[mid] <= n1) lo = mid; else hi = mid;
+  }
+  const bool fast = all_single || !pbc[lo] || (num_cell[3 * lo] == 1 &&
+    num_cell[3 * lo + 1] == 1 && num_cell[3 * lo + 2] == 1);
+  const int count = NN[n1], start = NN_sum[n1];
+  float dsum = 0.0f, cx = 0.0f, cy = 0.0f, cz = 0.0f;
+  float vxx = 0.0f, vyy = 0.0f, vzz = 0.0f, vxy = 0.0f, vyz = 0.0f, vzx = 0.0f;
+  double esum = 0.0;
+  for (int j = lane; j < count; j += 32) {
+    const int index = start + j;
+    const int n2 = NL[index];
+    const float q2 = charge[n2], qq = q1 * q2;
+    const float rx = x[index], ry = y[index], rz = z[index];
+    float er, f2;
+    if (cached_erfc) {
+      er = cached_erfc[index];
+      f2 = cached_f2[index] * qq;
+    } else {
+      const float d = sqrt(rx * rx + ry * ry + rz * rz);
+      const float inv = 1.0f / d;
+      er = erfc(alpha * d) * inv;
+      f2 = er + two_alpha_over_sqrt_pi * exp(-alpha * alpha * d * d);
+      f2 *= -0.5f * K_C_SP * qq * inv * inv;
+    }
+    dsum += q2 * er;
+    esum += double(qq) * er;
+    const float xf = rx * f2, yf = ry * f2, zf = rz * f2;
+    const float factor = fast ? 2.0f : 1.0f;
+    cx += factor * xf; cy += factor * yf; cz += factor * zf;
+    if (!fast) {
+      atomicAdd(&fx[n2], -xf); atomicAdd(&fy[n2], -yf); atomicAdd(&fz[n2], -zf);
+    }
+    vxx -= rx * xf; vyy -= ry * yf; vzz -= rz * zf;
+    vxy -= rx * yf; vyz -= ry * zf; vzx -= rz * xf;
+  }
+  for (int offset = 16; offset; offset /= 2) {
+    dsum += __shfl_down_sync(0xffffffff, dsum, offset);
+    esum += __shfl_down_sync(0xffffffff, esum, offset);
+    cx += __shfl_down_sync(0xffffffff, cx, offset);
+    cy += __shfl_down_sync(0xffffffff, cy, offset);
+    cz += __shfl_down_sync(0xffffffff, cz, offset);
+    vxx += __shfl_down_sync(0xffffffff, vxx, offset);
+    vyy += __shfl_down_sync(0xffffffff, vyy, offset);
+    vzz += __shfl_down_sync(0xffffffff, vzz, offset);
+    vxy += __shfl_down_sync(0xffffffff, vxy, offset);
+    vyz += __shfl_down_sync(0xffffffff, vyz, offset);
+    vzx += __shfl_down_sync(0xffffffff, vzx, offset);
+  }
+  if (lane == 0) {
+    if (fast) { fx[n1] += cx; fy[n1] += cy; fz[n1] += cz; }
+    else { atomicAdd(&fx[n1], cx); atomicAdd(&fy[n1], cy); atomicAdd(&fz[n1], cz); }
+    D[n1] += K_C_SP * (dsum - q1 * two_alpha_over_sqrt_pi);
+    pe[n1] += K_C_SP * (0.5 * esum - two_alpha_over_sqrt_pi * 0.5 * q1 * q1);
+    virial[n1] += vxx; virial[n1 + N] += vyy; virial[n1 + N * 2] += vzz;
+    virial[n1 + N * 3] += vxy; virial[n1 + N * 4] += vyz; virial[n1 + N * 5] += vzx;
+  }
+}
+#endif
+
 static __device__ void cross_product(const float a[3], const float b[3], float c[3])
 {
   c[0] =  a[1] * b [2] - a[2] * b [1];
@@ -1163,7 +1824,7 @@ void NEP_Charge::ensure_kpoint_capacity(size_t capacity, int device_id)
   CHECK(gpuMemGetInfo(&free_bytes, &total_bytes));
   const size_t scratch = fallback_neighbor_bytes(device_id);
   if (scratch > free_bytes || capacity > (free_bytes - scratch) / (6 * sizeof(float))) {
-    neighbor_cache[device_id].clear();
+    evict_optional(device_id);
   }
   data.kx.resize(capacity);
   data.ky.resize(capacity);
@@ -1264,8 +1925,85 @@ void NEP_Charge::compute_descriptors(
   const int block_size = 32;
   const int grid_size = (data.N - 1) / block_size + 1;
 
+  const float* radial_moments = nullptr;
+  const float* angular_moments = nullptr;
+#ifndef USE_CJ
+  if (cache_training_data && !legacy_all && !legacy_sr && data.batch_index >= 0 &&
+      neighbor_cache[data.device_id].size() + uncached_neighbors[data.device_id].size() >=
+        training->train_set.size()) {
+    bool high_priority_ready = true;
+    for (const auto& cached : neighbor_cache[data.device_id])
+      high_priority_ready = high_priority_ready && (paramb.charge_mode != 1 ||
+        cached->coefficients_attempted || cached->dataset->total_NN_radial == 0);
+    if (high_priority_ready) {
+      for (auto& cached : neighbor_cache[data.device_id]) {
+        if (cached->dataset != &data || cached->neighbor.get() != &neighbors) continue;
+        if (!cached->moment_radial_attempted) {
+          QnepProfileScope build("cache_build");
+          cached->moment_radial_attempted = true;
+          size_t count = size_t(data.N);
+          const size_t width = size_t(paramb.num_types) * size_t(paramb.basis_size_radial + 1);
+          if (width && count <= size_t(-1) / width &&
+              (count *= width) <= size_t(-1) / sizeof(float) &&
+              cache_fits(count * sizeof(float), data.device_id)) {
+            std::unique_ptr<GPU_Vector<float>> moment(new GPU_Vector<float>);
+            if (moment->try_allocate(count)) {
+              prepare_radial_moments<<<(data.N - 1) / 128 + 1, 128>>>(
+                data.N, data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(),
+                paramb, data.type.data(), neighbors.x12_radial.data(), neighbors.y12_radial.data(),
+                neighbors.z12_radial.data(), moment->data());
+              GPU_CHECK_KERNEL
+              cached->moment_radial = std::move(moment);
+            }
+          }
+        }
+        if (cached->moment_radial) radial_moments = cached->moment_radial->data();
+        bool radial_ready = true;
+        for (const auto& other : neighbor_cache[data.device_id])
+          radial_ready = radial_ready && other->moment_radial_attempted;
+        if (radial_ready && !cached->moment_angular_attempted) {
+          QnepProfileScope build("cache_build");
+          cached->moment_angular_attempted = true;
+          size_t count = size_t(data.N);
+          const size_t width = size_t(paramb.num_types) * size_t(paramb.basis_size_angular + 1) *
+            size_t((paramb.L_max + 1) * (paramb.L_max + 1) - 1);
+          if (width && count <= size_t(-1) / width &&
+              (count *= width) <= size_t(-1) / sizeof(float) &&
+              cache_fits(count * sizeof(float), data.device_id)) {
+            std::unique_ptr<GPU_Vector<float>> moment(new GPU_Vector<float>);
+            if (moment->try_allocate(count)) {
+              const dim3 blocks((data.N - 1) / 128 + 1,
+                paramb.num_types * (paramb.basis_size_angular + 1));
+              prepare_angular_moments<<<blocks, 128>>>(
+                data.N, data.NN_angular_sum.data(), data.NN_angular.data(), neighbors.NL_angular.data(),
+                paramb, data.type.data(), neighbors.x12_angular.data(), neighbors.y12_angular.data(),
+                neighbors.z12_angular.data(), moment->data());
+              GPU_CHECK_KERNEL
+              cached->moment_angular = std::move(moment);
+            }
+          }
+        }
+        if (cached->moment_angular) angular_moments = cached->moment_angular->data();
+        if (cached->moment_angular_attempted && !cached->moments_reported &&
+            QnepProfile::instance().is_enabled()) {
+          cached->moments_reported = true;
+          printf("qNEP moments: device %d batch %d radial=%s %.2f MiB angular=%s %.2f MiB\n",
+            data.device_id, data.batch_index, radial_moments ? "yes" : "no",
+            cached->moment_radial ? double(cached->moment_radial->size()) * sizeof(float) / 1048576.0 : 0.0,
+            angular_moments ? "yes" : "no",
+            cached->moment_angular ? double(cached->moment_angular->size()) * sizeof(float) / 1048576.0 : 0.0);
+        }
+        break;
+      }
+    }
+  }
+#endif
   size_t timer = QnepProfile::instance().begin("desc_radial");
-  if (compiled_kernel_) {
+  if (radial_moments) {
+    descriptors_from_radial_moments<<<(data.N - 1) / 128 + 1, 128>>>(
+      data.N, paramb, ann, data.type.data(), radial_moments, storage.descriptors.data());
+    GPU_CHECK_KERNEL
+  } else if (compiled_kernel_) {
     compiled_kernel_->common.launch_descriptor_radial(
       data.N,
       data.NN_radial_sum.data(),
@@ -1295,7 +2033,20 @@ void NEP_Charge::compute_descriptors(
 
   QnepProfile::instance().end(timer);
   timer = QnepProfile::instance().begin("desc_angular");
-  if (compiled_kernel_) {
+  if (angular_moments) {
+    const int num_abc = (paramb.L_max + 1) * (paramb.L_max + 1) - 1;
+    angular_sums_from_moments<<<dim3((data.N - 1) / 128 + 1, num_abc), 128>>>(
+      data.N, paramb, ann, data.type.data(), angular_moments, storage.sum_fxyz.data());
+    GPU_CHECK_KERNEL
+#define QNEP_LAUNCH_DESC_SUMS(L) descriptors_from_angular_sums<L><<<(data.N - 1) / 128 + 1, 128>>>( \
+      data.N, paramb, storage.sum_fxyz.data(), storage.descriptors.data())
+    if (paramb.L_max == 2) { QNEP_LAUNCH_DESC_SUMS(2); }
+    else if (paramb.L_max == 3) { QNEP_LAUNCH_DESC_SUMS(3); }
+    else if (paramb.L_max == 4) { QNEP_LAUNCH_DESC_SUMS(4); }
+    else { QNEP_LAUNCH_DESC_SUMS(0); }
+#undef QNEP_LAUNCH_DESC_SUMS
+    GPU_CHECK_KERNEL
+  } else if (compiled_kernel_) {
     compiled_kernel_->common.launch_descriptor_angular(
       data.N,
       data.NN_angular_sum.data(),
@@ -1499,6 +2250,7 @@ void NEP_Charge::compute_charge_real_space(
   for (auto& entry : neighbor_cache[data.device_id]) {
     if (entry->dataset != &data || entry->neighbor.get() != &neighbors) continue;
     if (!entry->coefficients_attempted && data.total_NN_radial > 0) {
+      QnepProfileScope build("cache_build");
       entry->coefficients_attempted = true;
       const size_t needed = static_cast<size_t>(data.total_NN_radial) * 2 * sizeof(float);
       if (cache_fits(needed, data.device_id)) {
@@ -1521,6 +2273,56 @@ void NEP_Charge::compute_charge_real_space(
     break;
   }
 
+  auto& reported = reported_real_path[data.device_id];
+  if (QnepProfile::instance().is_active() &&
+      std::find(reported.begin(), reported.end(), &data) == reported.end()) {
+    reported.push_back(&data);
+    std::vector<int> nn(data.N);
+    std::vector<unsigned char> single(data.N);
+    data.NN_radial.copy_to_host(nn.data(), data.N);
+    for (int i = 0; i < data.Nc; ++i) {
+      const auto& structure = data.structures[i];
+      const bool safe = !structure.pbc || (structure.num_cell[0] == 1 &&
+        structure.num_cell[1] == 1 && structure.num_cell[2] == 1);
+      std::fill(single.begin() + data.Na_sum_cpu[i],
+        single.begin() + data.Na_sum_cpu[i] + data.Na_cpu[i], safe);
+    }
+    bool cooperative = false;
+#ifndef USE_HIP
+    cooperative = !legacy_all;
+#endif
+    size_t atomic_edges = 0;
+    int max_nn = 0, single_structures = 0;
+    for (int i = 0; i < data.N; ++i) {
+      if (cooperative ? !single[i] : !data.single_cell_neighbors)
+        atomic_edges += static_cast<size_t>(nn[i]);
+      max_nn = std::max(max_nn, nn[i]);
+    }
+    for (int i = 0; i < data.Nc; ++i)
+      if (single[data.Na_sum_cpu[i]]) ++single_structures;
+    printf("qNEP real path: device %d batch %d variant=%s coefficient_cache=%s %.2f MiB, "
+      "single=%d multi=%d edges=%d mean=%.2f max=%d atomic_edge_fraction=%.6f\n",
+      data.device_id, data.batch_index, cooperative ? "cooperative" : "legacy", erfc_r ? "yes" : "no",
+      erfc_r ? double(data.total_NN_radial) * 2 * sizeof(float) / 1048576.0 : 0.0,
+      single_structures, data.Nc - single_structures, data.total_NN_radial,
+      data.N ? double(data.total_NN_radial) / data.N : 0.0, max_nn,
+      data.total_NN_radial ? double(atomic_edges) / data.total_NN_radial : 0.0);
+  }
+
+  QnepProfileScope profile("ewald_real");
+#ifndef USE_HIP
+  if (!legacy_all) {
+    find_force_charge_real_space_cooperative<<<(data.N - 1) / 4 + 1, 128>>>(
+      data.N, data.Nc, data.single_cell_neighbors, data.Na_sum.data(), data.num_cell.data(), data.pbc.data(),
+      charge_para.alpha, charge_para.two_alpha_over_sqrt_pi,
+      data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(),
+      charge_dataset.charge_shifted.data(), neighbors.x12_radial.data(), neighbors.y12_radial.data(),
+      neighbors.z12_radial.data(), erfc_r, f2_coeff, data.force.data(), data.force.data() + data.N,
+      data.force.data() + data.N * 2, data.virial.data(), data.energy.data(), storage.D_real.data());
+    GPU_CHECK_KERNEL
+    return;
+  }
+#endif
   find_force_charge_real_space<<<grid_size, block_size>>>(
     data.N,
     data.single_cell_neighbors,
@@ -1550,8 +2352,131 @@ void NEP_Charge::compute_forces(
 {
   const int block_size = 32;
   const int grid_size = (data.N - 1) / block_size + 1;
+  const float* radial_W = nullptr;
+  const float* radial_fnp = nullptr;
+  float* angular_H = nullptr;
+  bool force_decided = false;
+#ifndef USE_CJ
+  if (cache_training_data && !legacy_all && !legacy_sr && data.batch_index >= 0 &&
+      neighbor_cache[data.device_id].size() + uncached_neighbors[data.device_id].size() >=
+        training->train_set.size()) {
+    bool moments_ready = true;
+    for (const auto& cached : neighbor_cache[data.device_id])
+      moments_ready = moments_ready && cached->moment_angular_attempted;
+    if (moments_ready) {
+      force_decided = true;
+      if (!storage.max_training_atoms)
+        for (const auto& batch : training->train_set)
+          storage.max_training_atoms = std::max(storage.max_training_atoms, size_t(batch[data.device_id].N));
+      const size_t capacity_atoms = storage.max_training_atoms;
+      const size_t angular_width = size_t(paramb.n_max_angular + 1) *
+        size_t((paramb.L_max + 1) * (paramb.L_max + 1) - 1);
+      if (angular_width && capacity_atoms <= size_t(-1) / angular_width) {
+        const size_t needed = size_t(data.N) * angular_width;
+        for (size_t atoms : {capacity_atoms, size_t(data.N)}) {
+          const size_t count = atoms * angular_width;
+          if (storage.angular_H && storage.angular_H->size() >= needed) break;
+          if (storage.angular_H_failed_size && count >= storage.angular_H_failed_size) continue;
+          if (count <= size_t(-1) / sizeof(float) && cache_fits(count * sizeof(float), data.device_id)) {
+            std::unique_ptr<GPU_Vector<float>> buffer(new GPU_Vector<float>);
+            if (buffer->try_allocate(count)) {
+              storage.angular_H = std::move(buffer);
+              storage.scratch_device = data.device_id;
+              break;
+            }
+          }
+          storage.angular_H_failed_size = count;
+        }
+        if (storage.angular_H && storage.angular_H->size() >= needed)
+          angular_H = storage.angular_H->data();
+      }
+      const size_t width = size_t(paramb.num_types) * size_t(paramb.basis_size_radial + 1);
+      if (width && capacity_atoms <= size_t(-1) / width) {
+        const size_t needed = size_t(data.N) * width;
+        for (size_t atoms : {capacity_atoms, size_t(data.N)}) {
+          const size_t count = atoms * width;
+          if (storage.radial_W && storage.radial_W->size() >= needed) break;
+          if (storage.radial_W_failed_size && count >= storage.radial_W_failed_size) continue;
+          if (count <= size_t(-1) / sizeof(float) && cache_fits(count * sizeof(float), data.device_id)) {
+            std::unique_ptr<GPU_Vector<float>> buffer(new GPU_Vector<float>);
+            if (buffer->try_allocate(count)) {
+              storage.radial_W = std::move(buffer);
+              storage.scratch_device = data.device_id;
+              break;
+            }
+          }
+          storage.radial_W_failed_size = count;
+        }
+        if (storage.radial_W && storage.radial_W->size() >= needed) {
+          radial_W = storage.radial_W->data();
+          for (auto& cached : neighbor_cache[data.device_id]) {
+            if (cached->dataset != &data || cached->neighbor.get() != &neighbors) continue;
+            if (!cached->radial_fnp_attempted) {
+              QnepProfileScope build("cache_build");
+              cached->radial_fnp_attempted = true;
+              const size_t edges = size_t(data.total_NN_radial);
+              const size_t basis = size_t(paramb.basis_size_radial + 1);
+              if (edges && basis && edges <= size_t(-1) / basis &&
+                  edges * basis <= size_t(-1) / sizeof(float) &&
+                  cache_fits(edges * basis * sizeof(float), data.device_id)) {
+                std::unique_ptr<GPU_Vector<float>> buffer(new GPU_Vector<float>);
+                if (buffer->try_allocate(edges * basis)) {
+                  prepare_radial_fnp<<<(data.total_NN_radial - 1) / 128 + 1, 128>>>(
+                    data.total_NN_radial, paramb, neighbors.x12_radial.data(),
+                    neighbors.y12_radial.data(), neighbors.z12_radial.data(), buffer->data());
+                  GPU_CHECK_KERNEL
+                  cached->radial_fnp_over_d = std::move(buffer);
+                }
+              }
+              if (QnepProfile::instance().is_enabled())
+                printf("qNEP radial edge cache: device %d batch %d used=%s %.2f MiB\n",
+                  data.device_id, data.batch_index, cached->radial_fnp_over_d ? "yes" : "no",
+                  cached->radial_fnp_over_d ? double(cached->radial_fnp_over_d->size()) * sizeof(float) / 1048576.0 : 0.0);
+            }
+            if (cached->radial_fnp_over_d) radial_fnp = cached->radial_fnp_over_d->data();
+            break;
+          }
+        }
+      }
+    }
+  }
+#endif
+  storage.radial_W_used = radial_W != nullptr;
+  storage.angular_H_used = angular_H != nullptr;
+  bool radial_warp = false;
+#ifndef USE_HIP
+  radial_warp = qnep_use_radial_warp(data.N, data.total_NN_radial, paramb.num_types,
+    paramb.basis_size_radial, radial_W && radial_fnp);
+#endif
+  auto& reported_force = reported_force_path[data.device_id];
+  if (force_decided && QnepProfile::instance().is_active() &&
+      std::find(reported_force.begin(), reported_force.end(), &data) == reported_force.end()) {
+    reported_force.push_back(&data);
+    printf("qNEP force path: device %d batch %d radial_W=%s %.2f MiB radial_fnp=%s radial_warp=%s angular_H=%s %.2f MiB\n",
+      data.device_id, data.batch_index, radial_W ? "yes" : "no",
+      radial_W ? double(storage.radial_W->size()) * sizeof(float) / 1048576.0 : 0.0,
+      radial_fnp ? "yes" : "no", radial_warp ? "yes" : "no", angular_H ? "yes" : "no",
+      angular_H ? double(storage.angular_H->size()) * sizeof(float) / 1048576.0 : 0.0);
+  }
   size_t timer = QnepProfile::instance().begin("force_radial");
-  if (compiled_kernel_) {
+  if (radial_W) {
+    prepare_radial_W<<<(data.N - 1) / 128 + 1, 128>>>(data.N, paramb, ann,
+      data.type.data(), storage.Fp.data(), storage.charge_derivative.data(),
+      storage.D_real.data(), storage.radial_W->data());
+    GPU_CHECK_KERNEL
+  }
+  #ifndef USE_HIP
+  const size_t radial_shared = size_t(4) * paramb.num_types * (paramb.basis_size_radial + 1) * sizeof(float);
+  if (radial_warp) {
+    find_force_radial_cached_warp<<<(data.N - 1) / 4 + 1, 128, radial_shared>>>(
+      data.N, data.NN_radial_sum.data(), data.NN_radial.data(), neighbors.NL_radial.data(),
+      paramb, data.type.data(), neighbors.x12_radial.data(), neighbors.y12_radial.data(),
+      neighbors.z12_radial.data(), radial_W, radial_fnp, data.total_NN_radial,
+      data.force.data(), data.force.data() + data.N, data.force.data() + 2 * data.N, data.virial.data());
+    GPU_CHECK_KERNEL
+  } else
+  #endif
+  if (compiled_kernel_ && !radial_W) {
     compiled_kernel_->launch_force_charge_radial(
       data.N,
       data.NN_radial_sum.data(),
@@ -1584,6 +2509,9 @@ void NEP_Charge::compute_forces(
       storage.Fp.data(),
       storage.charge_derivative.data(),
       storage.D_real.data(),
+      radial_W,
+      radial_fnp,
+      data.total_NN_radial,
       data.force.data(),
       data.force.data() + data.N,
       data.force.data() + data.N * 2,
@@ -1593,7 +2521,18 @@ void NEP_Charge::compute_forces(
 
   QnepProfile::instance().end(timer);
   timer = QnepProfile::instance().begin("force_angular");
-  if (compiled_kernel_) {
+  if (angular_H) {
+#define QNEP_LAUNCH_PREPARE_H(L) prepare_angular_H<L><<<(data.N - 1) / 128 + 1, 128>>>(data.N, paramb, \
+      storage.Fp.data(), storage.charge_derivative.data(), storage.D_real.data(), \
+      storage.sum_fxyz.data(), angular_H)
+    if (paramb.L_max == 2) { QNEP_LAUNCH_PREPARE_H(2); }
+    else if (paramb.L_max == 3) { QNEP_LAUNCH_PREPARE_H(3); }
+    else if (paramb.L_max == 4) { QNEP_LAUNCH_PREPARE_H(4); }
+    else { QNEP_LAUNCH_PREPARE_H(0); }
+#undef QNEP_LAUNCH_PREPARE_H
+    GPU_CHECK_KERNEL
+  }
+  if (compiled_kernel_ && !angular_H) {
     compiled_kernel_->launch_force_charge_angular(
       data.N,
       data.NN_angular_sum.data(),
@@ -1612,8 +2551,31 @@ void NEP_Charge::compute_forces(
       data.force.data() + data.N,
       data.force.data() + data.N * 2,
       data.virial.data());
+  } else if (angular_H) {
+    if (paramb.L_max >= 2 && paramb.L_max <= 4) {
+      const int count = (paramb.L_max + 1) * (paramb.L_max + 1) - 1;
+      const size_t per_thread = size_t(count) * (paramb.n_max_angular + 1) * sizeof(float);
+      const int threads = per_thread * 64 <= 48 * 1024 ? 64 : 32;
+      const size_t shared_bytes = per_thread * threads;
+#define QNEP_LAUNCH_ANGULAR_H(L) \
+      find_force_angular_H<L><<<(data.N - 1) / threads + 1, threads, shared_bytes>>>( \
+        data.N, data.NN_angular_sum.data(), data.NN_angular.data(), neighbors.NL_angular.data(), \
+        paramb, ann, data.type.data(), neighbors.x12_angular.data(), neighbors.y12_angular.data(), \
+        neighbors.z12_angular.data(), angular_H, data.force.data(), data.force.data() + data.N, \
+        data.force.data() + data.N * 2, data.virial.data())
+      if (paramb.L_max == 2) { QNEP_LAUNCH_ANGULAR_H(2); }
+      else if (paramb.L_max == 3) { QNEP_LAUNCH_ANGULAR_H(3); }
+      else { QNEP_LAUNCH_ANGULAR_H(4); }
+#undef QNEP_LAUNCH_ANGULAR_H
+    } else find_force_angular<true><<<grid_size, block_size>>>(
+      data.N, data.NN_angular_sum.data(), data.NN_angular.data(), neighbors.NL_angular.data(),
+      paramb, ann, data.type.data(), neighbors.x12_angular.data(), neighbors.y12_angular.data(),
+      neighbors.z12_angular.data(), storage.Fp.data(), storage.charge_derivative.data(),
+      storage.D_real.data(), storage.sum_fxyz.data(), angular_H, data.force.data(),
+      data.force.data() + data.N, data.force.data() + data.N * 2, data.virial.data());
+    GPU_CHECK_KERNEL
   } else {
-    find_force_angular<<<grid_size, block_size>>>(
+    find_force_angular<false><<<grid_size, block_size>>>(
       data.N,
       data.NN_angular_sum.data(),
       data.NN_angular.data(),
@@ -1628,6 +2590,7 @@ void NEP_Charge::compute_forces(
       storage.charge_derivative.data(),
       storage.D_real.data(),
       storage.sum_fxyz.data(),
+      nullptr,
       data.force.data(),
       data.force.data() + data.N,
       data.force.data() + data.N * 2,
@@ -1649,6 +2612,15 @@ size_t NEP_Charge::fallback_neighbor_bytes(int device_id) const
     max_angular = std::max(max_angular, static_cast<size_t>(training->test_set[device_id].total_NN_angular));
   }
   return neighbor[device_id].additional_bytes(*model_parameters, max_radial, max_angular);
+}
+
+void NEP_Charge::evict_optional(int device_id)
+{
+  nep_data[device_id].radial_W.reset();
+  nep_data[device_id].angular_H.reset();
+  nep_data[device_id].radial_W_failed_size = 0;
+  nep_data[device_id].angular_H_failed_size = 0;
+  neighbor_cache[device_id].clear();
 }
 
 bool NEP_Charge::cache_fits(size_t needed, int device_id) const
@@ -1689,13 +2661,14 @@ NEP_Neighbor& NEP_Charge::select_neighbor(NEP_Charge_Parameters& para, Dataset& 
       if (selected_neighbor == &neighbor[device_id]) uncached_neighbors[device_id].push_back(&data);
     }
   }
-  if (selected_neighbor == &neighbor[device_id] && !neighbor_cache[device_id].empty()) {
+  if (selected_neighbor == &neighbor[device_id] &&
+      (!neighbor_cache[device_id].empty() || nep_data[device_id].radial_W || nep_data[device_id].angular_H)) {
     const size_t needed = selected_neighbor->additional_bytes(
       para, static_cast<size_t>(data.total_NN_radial), static_cast<size_t>(data.total_NN_angular));
     if (needed) {
       size_t free_bytes = 0, total_bytes = 0;
       CHECK(gpuMemGetInfo(&free_bytes, &total_bytes));
-      if (needed > free_bytes) neighbor_cache[device_id].clear();
+      if (needed > free_bytes) evict_optional(device_id);
     }
   }
   return *selected_neighbor;
@@ -1806,7 +2779,6 @@ void NEP_Charge::find_force(
 
     // mode 1 has real space
     if (paramb.charge_mode == 1) {
-      QnepProfileScope profile("ewald_real");
       compute_charge_real_space(data, neighbors, storage);
     }
 
@@ -1885,6 +2857,14 @@ void NEP_Charge::write_restart(
 NEP_Charge::NEP_Charge(const ParameterInput& input)
   : model_parameters(new NEP_Charge_Parameters)
 {
+  const char* legacy = std::getenv("GPUMD_QNEP_LEGACY");
+  const char* legacy_short = std::getenv("GPUMD_QNEP_LEGACY_SR");
+  const char* compare = std::getenv("GPUMD_QNEP_COMPARE");
+  legacy_all = legacy && std::strcmp(legacy, "1") == 0;
+  legacy_sr = legacy_short && std::strcmp(legacy_short, "1") == 0;
+  compare_requested = compare && std::strcmp(compare, "1") == 0;
+  if (compare_requested && (legacy_all || legacy_sr))
+    printf("qNEP fixed candidate compare disabled by legacy environment switch\n");
   auto& para = *model_parameters;
   para.charge_mode = input.charge_mode;
   para.flip_charge = input.flip_charge;
@@ -1946,15 +2926,156 @@ void NEP_Charge::evaluate_device(int batch, const float* population)
   evaluate_population(batch, population, true);
 }
 
+template <typename T>
+static std::vector<T> qnep_compare_snapshot(GPU_Vector<T>& data, size_t count)
+{
+  std::vector<T> values(count);
+  data.copy_to_host(values.data(), count);
+  return values;
+}
+
+template <typename T>
+static void qnep_compare_report(const char* name, const std::vector<T>& reference,
+  GPU_Vector<T>& data)
+{
+  const auto values = qnep_compare_snapshot(data, reference.size());
+  double abs_max = 0.0, rel_max = 0.0;
+  size_t nonfinite = 0;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!std::isfinite(double(values[i])) || !std::isfinite(double(reference[i]))) {
+      ++nonfinite;
+      continue;
+    }
+    const double delta = std::abs(values[i] - reference[i]);
+    const double scale = std::max(std::abs(values[i]), std::abs(reference[i]));
+    abs_max = std::max(abs_max, delta);
+    rel_max = std::max(rel_max, delta / std::max(scale, 1.0e-30));
+  }
+  printf("  %-20s max_abs=%.9g max_rel=%.9g nonfinite=%zu\n", name, abs_max, rel_max, nonfinite);
+}
+
+static void qnep_compare_rmse(const char* name, const std::vector<double>& a,
+  const std::vector<double>& b)
+{
+  double maximum = 0.0;
+  size_t nonfinite = 0;
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) ++nonfinite;
+    else maximum = std::max(maximum, std::abs(a[i] - b[i]));
+  }
+  printf("  %-20s max_abs=%.9g nonfinite=%zu\n", name, maximum, nonfinite);
+}
+
 void NEP_Charge::evaluate_population(int batch, const float* population, bool device_population)
 {
   NEP_Charge_Parameters& para = *model_parameters;
   int devices = training->device_count;
+  if (compare_requested && !legacy_all && !legacy_sr && !population_compared)
+    population_was_ready = profile_batch_ready(batch);
   cache_training_data = true;
   for (int first = 0; first < para.population_size; first += devices) {
     int count = std::min(devices, para.population_size - first);
     find_force(para, population + first * para.number_of_variables,
       training->train_set[batch], false, count, device_population);
+    if (compare_requested && !legacy_all && !legacy_sr) {
+      Dataset& data = training->train_set[batch][0];
+      NeighborCacheEntry* entry = nullptr;
+      for (auto& cached : neighbor_cache[0])
+        if (cached->dataset == &data) entry = cached.get();
+      const bool rejected = std::find(uncached_neighbors[0].begin(), uncached_neighbors[0].end(),
+        &data) != uncached_neighbors[0].end();
+      bool cooperative = false;
+      bool radial_warp = false;
+#ifndef USE_HIP
+      cooperative = paramb.charge_mode == 1;
+      radial_warp = qnep_use_radial_warp(data.N, data.total_NN_radial, paramb.num_types,
+        paramb.basis_size_radial, nep_data[0].radial_W_used && entry && bool(entry->radial_fnp_over_d));
+#endif
+#ifdef USE_CJ
+      const bool admitted = entry || rejected;
+#else
+      const bool admitted = rejected || (entry && entry->moment_angular_attempted);
+#endif
+      bool single = false, multi = false;
+      for (const auto& structure : data.structures) {
+        const bool safe = !structure.pbc || (structure.num_cell[0] == 1 &&
+          structure.num_cell[1] == 1 && structure.num_cell[2] == 1);
+        single = single || safe; multi = multi || !safe;
+      }
+      const unsigned paths = (cooperative ? 1u : 0u) |
+        (entry && entry->moment_radial ? 2u : 0u) |
+        (entry && entry->moment_angular ? 4u : 0u) |
+        (nep_data[0].radial_W_used ? 8u : 0u) |
+        (nep_data[0].radial_W_used && entry && entry->radial_fnp_over_d ? 16u : 0u) |
+        (nep_data[0].angular_H_used ? 32u : 0u) |
+        (entry && entry->erfc_r ? 64u : 0u) |
+        (paramb.charge_mode == 1 && single ? 128u : 0u) |
+        (paramb.charge_mode == 1 && multi ? 256u : 0u) |
+        (radial_warp ? 512u : 0u);
+      const bool ready = admitted && std::find(compared_paths.begin(), compared_paths.end(), paths) == compared_paths.end();
+      if (ready) {
+        compared_paths.push_back(paths);
+        const bool profile_active = QnepProfile::instance().is_active();
+        QnepProfile::instance().pause();
+        CHECK(gpuSetDevice(0));
+        auto& storage = nep_data[0];
+        auto& charge = charge_data.get(data);
+        const size_t N = size_t(data.N), dim = size_t(annmb[0].dim);
+        const size_t abc = size_t((paramb.L_max + 1) * (paramb.L_max + 1) - 1);
+        auto descriptors = qnep_compare_snapshot(storage.descriptors, N * dim);
+        auto sums = qnep_compare_snapshot(storage.sum_fxyz, N * abc * size_t(paramb.n_max_angular + 1));
+        auto fp = qnep_compare_snapshot(storage.Fp, N * dim);
+        auto dq = qnep_compare_snapshot(storage.charge_derivative, N * dim);
+        auto D = qnep_compare_snapshot(storage.D_real, N);
+        auto energies = qnep_compare_snapshot(data.energy, N);
+        auto forces = qnep_compare_snapshot(data.force, N * 3);
+        auto virials = qnep_compare_snapshot(data.virial, N * 6);
+        auto charges = qnep_compare_snapshot(charge.charge_shifted, N);
+        auto raw_charges = qnep_compare_snapshot(charge.charge, N);
+        std::vector<float> bec;
+        if (para.has_bec) bec = qnep_compare_snapshot(charge.bec, N * 9);
+        double energy_shift = 0.0;
+        auto rmse_energy = data.get_rmse_energy(para, energy_shift, true, true, 0);
+        auto rmse_force = data.get_rmse_force(para, true, 0);
+        auto rmse_virial = data.get_rmse_virial(para, true, 0);
+        auto rmse_charge = charge.get_rmse_charge(para, data, 0);
+        auto rmse_bec = charge.get_rmse_bec(para, data, 0);
+        const double ediff = para.has_ediff_combinations ? energy_difference.get_rmse_train(data, batch, 0) : 0.0;
+        printf("qNEP fixed candidate compare (GPU 0): batch=%d radial_moment=%d angular_moment=%d real_cooperative=%d radial_W=%d radial_fnp=%d radial_warp=%d angular_H=%d coefficients=%d single=%d multi=%d\n",
+          batch, entry && bool(entry->moment_radial), entry && bool(entry->moment_angular),
+          cooperative,
+          storage.radial_W_used, storage.radial_W_used && entry && bool(entry->radial_fnp_over_d), radial_warp, storage.angular_H_used,
+          entry && bool(entry->erfc_r), single, multi);
+        legacy_all = true;
+        const float* candidate = population + first * para.number_of_variables;
+        find_force(para, candidate, training->train_set[batch], false, 1, device_population);
+        qnep_compare_report("descriptors", descriptors, storage.descriptors);
+        qnep_compare_report("sum_fxyz", sums, storage.sum_fxyz);
+        qnep_compare_report("Fp", fp, storage.Fp);
+        qnep_compare_report("charge_derivative", dq, storage.charge_derivative);
+        qnep_compare_report("D_after_mean", D, storage.D_real);
+        qnep_compare_report("energy", energies, data.energy);
+        qnep_compare_report("force", forces, data.force);
+        qnep_compare_report("virial", virials, data.virial);
+        qnep_compare_report("charge_shifted", charges, charge.charge_shifted);
+        qnep_compare_report("charge_raw", raw_charges, charge.charge);
+        if (para.has_bec) qnep_compare_report("BEC", bec, charge.bec);
+        double legacy_shift = 0.0;
+        qnep_compare_rmse("weighted RMSE energy", rmse_energy,
+          data.get_rmse_energy(para, legacy_shift, true, true, 0));
+        printf("  %-20s abs=%.9g\n", "energy_shift", std::abs(energy_shift - legacy_shift));
+        qnep_compare_rmse("weighted RMSE force", rmse_force, data.get_rmse_force(para, true, 0));
+        qnep_compare_rmse("weighted RMSE virial", rmse_virial, data.get_rmse_virial(para, true, 0));
+        qnep_compare_rmse("RMSE charge", rmse_charge, charge.get_rmse_charge(para, data, 0));
+        qnep_compare_rmse("RMSE BEC", rmse_bec, charge.get_rmse_bec(para, data, 0));
+        if (para.has_ediff_combinations)
+          printf("  %-20s abs=%.9g\n", "RMSE energy diff",
+            std::abs(ediff - energy_difference.get_rmse_train(data, batch, 0)));
+        legacy_all = false;
+        find_force(para, candidate, training->train_set[batch], false, 1, device_population);
+        if (profile_active) QnepProfile::instance().resume();
+      }
+    }
     for (int device = 0; device < count; ++device) {
       Dataset& data = training->train_set[batch][device];
       if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(device));
@@ -1972,6 +3093,95 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
     }
   }
   cache_training_data = false;
+}
+
+bool NEP_Charge::profile_batch_ready(int batch) const
+{
+  if (legacy_all || legacy_sr) return true;
+  const int devices = std::min(training->device_count, model_parameters->population_size);
+  for (int device = 0; device < devices; ++device) {
+    const Dataset* data = &training->train_set[batch][device];
+    const auto& entries = neighbor_cache[device];
+    const auto& rejected = uncached_neighbors[device];
+#ifndef USE_CJ
+    if (entries.size() + rejected.size() < training->train_set.size()) return false;
+#endif
+    const NeighborCacheEntry* selected = nullptr;
+    for (const auto& entry : entries) {
+#ifndef USE_CJ
+      if (paramb.charge_mode == 1 && entry->dataset->total_NN_radial && !entry->coefficients_attempted) return false;
+      if (!entry->moment_angular_attempted) return false;
+#endif
+      if (entry->dataset == data) selected = entry.get();
+    }
+    if (!selected && std::find(rejected.begin(), rejected.end(), data) == rejected.end()) return false;
+#ifdef USE_CJ
+    if (selected && paramb.charge_mode == 1 && data->total_NN_radial &&
+        !selected->coefficients_attempted) return false;
+#endif
+#ifndef USE_CJ
+    const auto& storage = nep_data[device];
+    const size_t w = size_t(data->N) * size_t(paramb.num_types) * size_t(paramb.basis_size_radial + 1);
+    const size_t h = size_t(data->N) * size_t(paramb.n_max_angular + 1) *
+      size_t((paramb.L_max + 1) * (paramb.L_max + 1) - 1);
+    const bool w_ready = !w || (storage.radial_W && storage.radial_W->size() >= w);
+    if (!w_ready && (!storage.radial_W_failed_size || w < storage.radial_W_failed_size)) return false;
+    if (h && (!storage.angular_H || storage.angular_H->size() < h) &&
+        (!storage.angular_H_failed_size || h < storage.angular_H_failed_size)) return false;
+    if (w_ready && w && selected && !selected->radial_fnp_attempted) return false;
+#endif
+  }
+  return true;
+}
+
+void NEP_Charge::compare_population(int batch, const float* population,
+  const float* gpu_population, const double* base)
+{
+  if (!compare_requested || legacy_all || legacy_sr || population_compared || !population_was_ready) return;
+  population_compared = true;
+  const bool profile_active = QnepProfile::instance().is_active();
+  QnepProfile::instance().pause();
+  const int size = model_parameters->population_size;
+  const int groups = model_parameters->num_types + 1;
+  std::vector<double> optimized(base, base + size * groups), reference = optimized;
+  accumulate_fitness(optimized.data());
+  auto saved_energy = energy_loss;
+  auto saved_charge = fitness_charge;
+  auto saved_bec = fitness_bec;
+  legacy_all = true;
+  const bool device_population = supports_device_population();
+  evaluate_population(batch, device_population ? gpu_population : population, device_population);
+  legacy_all = false;
+  accumulate_fitness(reference.data());
+  energy_loss = std::move(saved_energy);
+  fitness_charge = std::move(saved_charge);
+  fitness_bec = std::move(saved_bec);
+  // Later reporting and prediction perform their own forward passes.
+  printf("qNEP steady population compare: batch=%d candidates=%d\n", batch, size);
+  qnep_compare_rmse("total fitness", optimized, reference);
+  for (int group = 0; group < groups; ++group) {
+    std::vector<int> a(size), b(size);
+    int nonfinite = 0;
+    for (int i = 0; i < size; ++i) {
+      a[i] = b[i] = i;
+      if (!std::isfinite(optimized[group * size + i]) || !std::isfinite(reference[group * size + i])) ++nonfinite;
+    }
+    if (nonfinite) {
+      printf("  group=%d ranking skipped nonfinite=%d\n", group, nonfinite);
+      continue;
+    }
+    std::stable_sort(a.begin(), a.end(), [&](int x, int y) {
+      return optimized[group * size + x] < optimized[group * size + y];
+    });
+    std::stable_sort(b.begin(), b.end(), [&](int x, int y) {
+      return reference[group * size + x] < reference[group * size + y];
+    });
+    int changed = 0;
+    for (int i = 0; i < size; ++i) changed += a[i] != b[i];
+    printf("  group=%d ranking_changed=%d best_optimized=%d best_legacy=%d\n", group, changed, a[0], b[0]);
+  }
+  CHECK(gpuSetDevice(0));
+  if (profile_active) QnepProfile::instance().resume();
 }
 
 void NEP_Charge::accumulate_fitness(double* fitness_total)
@@ -2034,6 +3244,15 @@ void NEP_Charge::report_error(const TrainingReport& report)
     write_nep_energy_predictions("test", structures);
     write_nep_charge_predictions("test", structures, charge_data, para.has_bec);
   }
+}
+
+void NEP_Charge::apply_prediction_energy_bias(int batch, int, float* parameters)
+{
+  NEP_Charge_Parameters& para = *model_parameters;
+  find_force(para, parameters, training->train_set[batch], false, 1);
+  double shift = 0.0;
+  training->train_set[batch][0].get_rmse_energy(para, shift, true, true, 0);
+  parameters[para.number_of_variables_ann - 1] += shift;
 }
 
 void NEP_Charge::predict(float* parameters)

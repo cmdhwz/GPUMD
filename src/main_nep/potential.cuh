@@ -56,6 +56,11 @@ public:
   virtual void print_training_header() = 0;
   virtual void report_error(const TrainingReport& report) = 0;
   virtual void apply_training_energy_bias(int candidate, float* parameters) const {}
+  virtual void apply_prediction_energy_bias(int batch, int candidate, float* parameters) {
+    apply_training_energy_bias(candidate, parameters);
+  }
+  virtual bool profile_batch_ready(int batch) const { return true; }
+  virtual void compare_population(int batch, const float* population, const float* gpu_population, const double* base) {}
   virtual void predict(float* parameters) = 0;
 };
 

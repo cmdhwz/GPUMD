@@ -86,6 +86,24 @@ public:
     GPU_Vector<double> reciprocal_energy;
     GPU_Vector<float> reciprocal_virial;
     GPU_Vector<float> D_real;
+    std::unique_ptr<GPU_Vector<float>> radial_W;
+    std::unique_ptr<GPU_Vector<float>> angular_H;
+    size_t radial_W_failed_size = 0;
+    size_t angular_H_failed_size = 0;
+    size_t max_training_atoms = 0;
+    int scratch_device = 0;
+    bool radial_W_used = false;
+    bool angular_H_used = false;
+    ~NEP_Charge_Data() {
+      if (radial_W || angular_H) {
+        int previous = scratch_device;
+        CHECK(gpuGetDevice(&previous));
+        CHECK(gpuSetDevice(scratch_device));
+        radial_W.reset();
+        angular_H.reset();
+        CHECK(gpuSetDevice(previous));
+      }
+    }
     GPU_Vector<int> kpoint_offset;
     const Dataset* kpoint_dataset = nullptr;
     std::vector<KpointCache> kpoint_cache;
@@ -107,9 +125,9 @@ public:
   void accumulate_fitness(double* fitness_total) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
-  void apply_training_energy_bias(int candidate, float* parameters) const override {
-    energy_loss.apply_training_energy_bias(candidate, model_parameters->number_of_variables_ann - 1, parameters);
-  }
+  void apply_prediction_energy_bias(int batch, int candidate, float* parameters) override;
+  bool profile_batch_ready(int batch) const override;
+  void compare_population(int batch, const float* population, const float* gpu_population, const double* base) override;
   void predict(float* parameters) override;
   Parameters& get_parameters() override { return *model_parameters; }
 
@@ -127,6 +145,7 @@ private:
   NEP_Neighbor& select_neighbor(NEP_Charge_Parameters& para, Dataset& data, int device_id);
   size_t fallback_neighbor_bytes(int device_id) const;
   bool cache_fits(size_t needed, int device_id) const;
+  void evict_optional(int device_id);
   void apply_zbl(Dataset& data, const NEP_Neighbor& neighbors);
   void evaluate_population(int batch, const float* population, bool device_population);
   void initialize(NEP_Charge_Parameters& para, int N, int Nc, int deviceCount);
@@ -149,9 +168,16 @@ private:
     const Dataset* dataset;
     std::unique_ptr<NEP_Neighbor> neighbor;
     std::unique_ptr<GPU_Vector<float>> erfc_r, f2_coeff;
+    std::unique_ptr<GPU_Vector<float>> moment_radial;
+    std::unique_ptr<GPU_Vector<float>> moment_angular;
+    std::unique_ptr<GPU_Vector<float>> radial_fnp_over_d;
     std::unique_ptr<GPU_Vector<float>> zbl_force, zbl_virial;
     std::unique_ptr<GPU_Vector<double>> zbl_energy;
     bool coefficients_attempted = false;
+    bool moment_radial_attempted = false;
+    bool moment_angular_attempted = false;
+    bool moments_reported = false;
+    bool radial_fnp_attempted = false;
     bool zbl_attempted = false;
     ~NeighborCacheEntry() {
       int previous = device;
@@ -159,6 +185,9 @@ private:
       CHECK(gpuSetDevice(device));
       erfc_r.reset();
       f2_coeff.reset();
+      moment_radial.reset();
+      moment_angular.reset();
+      radial_fnp_over_d.reset();
       zbl_force.reset();
       zbl_virial.reset();
       zbl_energy.reset();
@@ -168,7 +197,16 @@ private:
   };
   std::vector<std::unique_ptr<NeighborCacheEntry>> neighbor_cache[16];
   std::vector<const Dataset*> uncached_neighbors[16];
+  std::vector<const Dataset*> reported_real_path[16];
+  std::vector<const Dataset*> reported_force_path[16];
   bool cache_training_data = false;
+  bool legacy_all = false;
+  bool legacy_sr = false;
+  bool compare_requested = false;
+  std::vector<unsigned> compared_paths;
+  bool population_compared = false;
+  bool population_was_ready = false;
+
   ParaMB paramb;
   ANN annmb[16];
   NEP_Charge_Data nep_data[16];

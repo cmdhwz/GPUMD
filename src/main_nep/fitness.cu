@@ -76,7 +76,9 @@ void Fitness::compute(
   }
   if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
   { QnepProfileScope profile("loss_reduce");
-    regularize(para, gpu_population, gpu_type_of_variable, fitness_total);
+    regularize(para, gpu_population, gpu_type_of_variable, fitness_total); }
+  potential.compare_population(select_batch(generation), population, gpu_population, fitness_total);
+  { QnepProfileScope profile("loss_reduce");
     potential.accumulate_fitness(fitness_total); }
 }
 
@@ -193,7 +195,7 @@ void Fitness::report_error(
       predict(elite);
     } else {
       std::vector<float> prediction_parameters(elite, elite + para.number_of_variables);
-      potential.apply_training_energy_bias(best_index, prediction_parameters.data());
+      potential.apply_prediction_energy_bias(select_batch(generation), best_index, prediction_parameters.data());
       predict(prediction_parameters.data());
     }
   }
