@@ -2888,7 +2888,7 @@ void NEP_Charge::compute_forces(
   const float* angular_edges = nullptr;
 #if !defined(USE_HIP) && !defined(USE_CJ)
   const char* edge_setting = std::getenv("GPUMD_QNEP_ANGULAR_EDGE_CACHE");
-  if (angular_warp && (!edge_setting || std::strcmp(edge_setting, "0") != 0)) {
+  if (angular_warp && (edge_setting && std::strcmp(edge_setting, "1") == 0)) {
     for (auto& cached : neighbor_cache[data.device_id]) {
       if (cached->dataset != &data || cached->neighbor.get() != &neighbors) continue;
       if (!cached->angular_edges_attempted) {
@@ -3958,7 +3958,7 @@ bool NEP_Charge::profile_batch_ready(int batch) const
     const bool use_warp = (!angular_setting || (std::strcmp(angular_setting, "legacy") != 0 &&
       std::strcmp(angular_setting, "h") != 0)) && storage.angular_H && storage.angular_H->size() >= h &&
       paramb.L_max >= 2 && paramb.L_max <= 4 && paramb.n_max_angular <= 8 && shared <= 48 * 1024;
-    if (use_warp && (!edge_setting || std::strcmp(edge_setting, "0") != 0) && selected &&
+    if (use_warp && (edge_setting && std::strcmp(edge_setting, "1") == 0) && selected &&
         !selected->angular_edges_attempted) return false;
 #endif
 #endif
