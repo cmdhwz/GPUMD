@@ -106,9 +106,49 @@ def check_pressure_schedule(exe, root, frames):
     assert xyz(baseline[0] / "restart.xyz")[0][0] != xyz(changed[0] / "restart.xyz")[0][0]
 
 
+def check_mixed_stages(exe, root, frames):
+    # Pressure -> fixed cell -> pressure, with one thermostat schedule perturbed at a time.
+    results = []
+    for variant in ("shared", "equivalent", "change_npt", "change_nvt"):
+        work = root / variant
+        work.mkdir()
+        shutil.copyfile(QNEP_MODELS / "qnep_mode2_water.txt", work / "nep.txt")
+        for b, frame in enumerate(frames):
+            case = work / f"case_{b}"
+            case.mkdir()
+            (case / "model.xyz").write_text(frame)
+        lines = ["nvt_batch 2 .", "potential nep.txt", "kspace pppm 0.5",
+                 "velocity 300 seed 41", "time_step 0.1"]
+        for s, method in enumerate(("npt_scr", "nvt_lan", "npt_scr")):
+            controls = "" if s == 1 else " 0 0 0 0 0 0 100 100 100 100 100 100 50"
+            lines.append(f"ensemble {method} 300 350 100{controls}")
+            if s != 1:
+                lines.append(f"npt_pressure case_0 {s} {s + 1}")
+            if variant != "shared":
+                changed = (variant == "change_npt" and s == 0 or variant == "change_nvt" and s == 1)
+                lines.append(f"batch_temperature case_0 300 {900 if changed else 350}")
+            lines.extend(("dump_xyz 1 trajectory.xyz velocity force precision double", "run 4"))
+        (work / "run.in").write_text("\n".join(lines) + "\n")
+        subprocess.run([str(exe)], cwd=work, check=True, timeout=180)
+        paths = [work / f"case_{b}" / "trajectory.xyz" for b in range(len(frames))]
+        for path in paths:
+            cells = [cell for cell, _ in xyz(path)]
+            assert len(cells) == 12 and all(cell == cells[3] for cell in cells[4:8])
+            assert cells[8] != cells[7]
+        if results:
+            compare_xyz(results[1], paths[1], 12)
+            if variant == "equivalent":
+                compare_xyz(results[0], paths[0], 12)
+            else:
+                assert xyz(results[0])[-1][1] != xyz(paths[0])[-1][1]
+        else:
+            results = paths
+
+
 def check(exe, root):
     frames = [with_velocities(qnep_frames()[i]) for i in (0, 2)]
     check_pressure_schedule(exe, root, frames)
+    check_mixed_stages(exe, root, frames)
     for mode in (1, 2):
         multi = run(exe, root / f"ber_{mode}", frames, 2, mode, "npt_ber")
         for i, output in enumerate(multi):

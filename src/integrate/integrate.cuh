@@ -73,7 +73,8 @@ public:
     unsigned long long seed,
     const std::vector<int>& trajectory_ids,
     const std::vector<int>& lane_offsets,
-    const int* lane_offsets_gpu);
+    const int* lane_offsets_gpu,
+    const double* temperature_pairs = nullptr);
   bool has_ensemble() const;
   EnsembleType get_type() const;
   int get_fixed_group() const;

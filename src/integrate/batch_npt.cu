@@ -47,12 +47,14 @@ __device__ double chi_square(int df, gpurandState* rng)
 }
 
 __global__ void update_cells(int lanes, const int* offsets, const double* rows, Controls c,
-                             const NptPressureRange* pressures, double progress,
+                             const NptPressureRange* pressures, const double* temperatures, double progress,
                              gpurandState* rng, Box* cells, double* scales)
 {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b >= lanes) return;
   const double* row = rows + 8*b;
+  if (temperatures)
+    c.temperature = temperatures[2*b] + progress * (temperatures[2*b+1] - temperatures[2*b]);
   double* scale = scales + 10*b;
   Box& cell = cells[b];
   double velocity_scale = 1.0;
@@ -154,7 +156,7 @@ void Batch_NPT::apply(const Ensemble& ensemble, Atom& atom, Box& outer, int step
   std::copy_n(ensemble.target_pressure, c.components, c.target);
   std::copy_n(ensemble.pressure_coupling, c.components, c.coupling);
   update_cells<<<(outer.batch_count+63)/64,64>>>(outer.batch_count, outer.batch_lane_offsets_device,
-    thermo_rows_.data(), c, active_pressures_, static_cast<double>(step) / steps,
+    thermo_rows_.data(), c, active_pressures_, temperature_pairs_, static_cast<double>(step) / steps,
     rng_.data(), device_cells_.data(), scales_.data());
   GPU_CHECK_KERNEL
   // WPE requests, native reciprocal-space setup and XYZ output all consume the live host cells.

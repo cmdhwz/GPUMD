@@ -33,13 +33,17 @@ class RunInput;
 #include "velocity.cuh"
 #include <string>
 #include <vector>
+#include <utility>
+
+using BatchTemperatureSchedule = std::vector<std::map<int, std::pair<double, double>>>;
 
 class Run
 {
 public:
   Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false, const Atom* snapshot = nullptr, const Box* snapshot_box = nullptr);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
-      unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures);
+      unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
+      const BatchTemperatureSchedule& temperatures);
   void snapshot(Atom& output, Box& output_box);
 
 private:
@@ -74,6 +78,10 @@ private:
   std::vector<Group> group;
   bool nvt_batch_ = false; // shared structure-batch inputs and per-case outputs
   std::unique_ptr<Batch_NPT> npt_;
+  const BatchTemperatureSchedule* batch_temperatures_ = nullptr;
+  size_t batch_stage_ = 0;
+  GPU_Vector<double> temperature_pairs_gpu_;
+  bool previous_npt_stage_ = false;
   std::vector<Box> nvt_boxes_;
   std::vector<int> nvt_lane_offsets_;
   GPU_Vector<Box> nvt_boxes_gpu_;

@@ -25,6 +25,7 @@ public:
   Batch_NPT(std::vector<Box>& cells, GPU_Vector<Box>& device_cells, const std::vector<int>& ids,
             unsigned long long seed, const NptPressureSchedule& pressures);
   void begin_run(const Ensemble& ensemble);
+  void set_temperature_pairs(const double* pairs) { temperature_pairs_ = pairs; }
   void apply(const Ensemble& ensemble, Atom& atom, Box& outer, int step, int steps);
   const double* thermo(int lane) const { return thermo_rows_.data() + 8 * lane; }
 
@@ -38,5 +39,6 @@ private:
   size_t next_run_ = 0;
   GPU_Vector<NptPressureRange> device_pressures_;
   const NptPressureRange* active_pressures_ = nullptr;
+  const double* temperature_pairs_ = nullptr;
   Thermo reducer_;
 };

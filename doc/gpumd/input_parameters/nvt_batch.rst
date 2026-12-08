@@ -16,6 +16,9 @@ Use this command on the first effective line of ``run.in`` in either standard
   dump_restart 20000
   run 20000
 
+For mixed NVT/NPT stages and per-case ``batch_temperature`` ramps, see
+:ref:`kw_npt_batch`.
+
 The first argument is optional and sets the maximum number of physical
 trajectories per batch (1 through 65535; default 128). All trajectories use one
 potential file. The native backend supports ``nep4``, ``nep4_zbl``,

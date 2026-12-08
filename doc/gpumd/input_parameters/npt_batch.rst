@@ -70,6 +70,36 @@ write all starting components followed by all stopping components. The order
 is ``xx yy zz`` or ``xx yy zz yz xz xy``, respectively. The same per-case
 syntax applies to pressure-controlled :ref:`kw_pimd_batch` runs.
 
+Mixed ensembles and temperature ramps
+-------------------------------------
+
+Both ``npt_batch`` and ``nvt_batch`` accept a sequence of classical NPT and
+Langevin NVT segments in either order. Write the batch header once. Each
+``ensemble`` selects the integrator for the following ``run``. NVT holds each
+trajectory's current cell fixed. All segments keep its positions and velocities.
+
+Use ``batch_temperature <case> <start_K> <stop_K>`` after the ensemble to
+override that trajectory's target temperature for one run. Omitted cases
+follow the ensemble temperatures. The temperature ramp uses the same step/N
+fraction as the pressure ramp. For an input without velocities, a first-stage
+override also supplies its initialization temperature. Input velocities are retained.
+For example, in a batch containing a directory named ``case_A``::
+
+  npt_batch 4 .
+  potential nep.txt
+  time_step 1
+  ensemble npt_scr 300 300 100  10 10 10 0 0 0  50 50 50 50 50 50  1000
+  batch_temperature case_A 300 350
+  npt_pressure case_A 10 15
+  run 100000
+  ensemble nvt_lan 300 300 100
+  batch_temperature case_A 350 300
+  dump_thermo 500
+  run 50000
+
+If any stage changes the cell, the force backend is chosen for independently
+changing lattices for the entire sequence.
+
 Force backend
 -------------
 

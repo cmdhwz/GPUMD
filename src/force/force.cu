@@ -778,7 +778,7 @@ void Force::compute_wpe_batch(
 {
   const int total = type.size(), n = total / box.batch_count;
   if (box.batch_count == 1 && (!nvt_batch_boxes_.empty() || !wpe_queue_buffers_.lanes.empty())) {
-    Box lane_box = box.npt_batch ? box.batch_boxes_host[0] :
+    Box lane_box = box.batch_boxes_host ? box.batch_boxes_host[0] :
       (nvt_batch_boxes_.empty() ? box : nvt_batch_boxes_[0]);
     potentials[0]->compute(lane_box, type, position, pe, force, virial);
     return;

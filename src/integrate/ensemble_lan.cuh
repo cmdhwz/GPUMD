@@ -37,7 +37,8 @@ public:
     const std::vector<int>& trajectory_ids,
     const std::vector<int>& lane_offsets,
     const int* lane_offsets_gpu,
-    GPU_Vector<gpurandState>* states);
+    GPU_Vector<gpurandState>* states,
+    const double* temperature_pairs);
 
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
@@ -73,7 +74,7 @@ protected:
   GPU_Vector<gpurandState> curand_states_sink;
 
   void
-  integrate_nvt_lan_half(const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom);
+  integrate_nvt_lan_half(const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom, double phase);
 
   void integrate_heat_lan_half(
     const std::vector<Group>& group,
@@ -108,6 +109,7 @@ private:
   std::vector<int> batch_trajectory_ids_;
   std::vector<int> batch_lane_offsets_;
   const int* batch_lane_offsets_gpu_ = nullptr;
+  const double* batch_temperature_pairs_ = nullptr;
   int batch_max_atoms_ = 0;
   GPU_Vector<gpurandState>* batch_states_ = nullptr;
 };

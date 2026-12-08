@@ -155,8 +155,9 @@ static bool parse_initial_replicate(
 }
 
 Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
-         unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures)
-  : nvt_batch_(true), nvt_ids_(ids), nvt_seed_(seed)
+         unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
+         const BatchTemperatureSchedule& temperatures)
+  : nvt_batch_(true), batch_temperatures_(&temperatures), nvt_ids_(ids), nvt_seed_(seed)
 {
   const bool npt = !pressures.empty();
   nvt_lane_offsets_.resize(inputs.size() + 1, 0);
@@ -187,7 +188,11 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
     const int offset = nvt_lane_offsets_[b];
     const int nb = nvt_lane_offsets_[b + 1] - offset;
     if (frame.number_of_atoms != nb) PRINT_INPUT_ERROR("Inconsistent nvt_batch atom count.");
-    if (!has_velocity) velocity.initialize_batch_cpu(initial_temperature, frame, nvt_seed_, ids[b]);
+    if (!has_velocity) {
+      const auto entry = temperatures.front().find(ids[b]);
+      const double start = entry == temperatures.front().end() ? initial_temperature : entry->second.first;
+      velocity.initialize_batch_cpu(start, frame, nvt_seed_, ids[b]);
+    }
     if (b == 0) number_of_types = types;
     if (types != number_of_types) PRINT_INPUT_ERROR("Inconsistent nvt_batch potential types.");
     const double volume = cell.get_volume();
@@ -409,8 +414,29 @@ void Run::compute_force()
 
 void Run::perform_a_run(const int number_of_steps)
 {
-  if (npt_) integrate.set_batch_npt(*npt_);
-  else if (nvt_batch_) integrate.set_batch_rng(nvt_seed_, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data());
+  if (nvt_batch_) {
+    const auto& overrides = batch_temperatures_->at(batch_stage_++);
+    const double* targets = nullptr;
+    if (!overrides.empty()) {
+      std::vector<double> pairs(2 * nvt_ids_.size());
+      for (size_t b = 0; b < nvt_ids_.size(); ++b) {
+        const auto entry = overrides.find(nvt_ids_[b]);
+        pairs[2*b] = entry == overrides.end() ? integrate.get_temperature1() : entry->second.first;
+        pairs[2*b+1] = entry == overrides.end() ? integrate.get_temperature2() : entry->second.second;
+      }
+      if (temperature_pairs_gpu_.size() != pairs.size()) temperature_pairs_gpu_.resize(pairs.size());
+      temperature_pairs_gpu_.copy_from_host(pairs.data());
+      targets = temperature_pairs_gpu_.data();
+    }
+    if (box.npt_batch) {
+      npt_->set_temperature_pairs(targets);
+      integrate.set_batch_npt(*npt_);
+    } else {
+      // Keep Langevin draws distinct from the SCR generator in a mixed schedule.
+      const auto lan_seed = npt_ ? (nvt_seed_ ^ (1ULL << 63)) : nvt_seed_;
+      integrate.set_batch_rng(lan_seed, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data(), targets);
+    }
+  }
   integrate.initialize(time_step, atom, box, group);
   std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
   if (nvt_batch_) {
@@ -424,7 +450,12 @@ void Run::perform_a_run(const int number_of_steps)
   box.batch_pppm_total_only = box.npt_batch;
   box.batch_report_energy = box.native_force_batch && !nvt_batch_ && !box.hnemd_batch;
   // setup force for the first integrate step
+  // The preceding barostat changed the cell after its last force evaluation.
+  const bool active_npt = box.npt_batch;
+  box.npt_batch = active_npt || previous_npt_stage_;
   compute_force();
+  box.npt_batch = active_npt;
+  previous_npt_stage_ = active_npt;
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
   if (nvt_batch_) {
     for (int b = 0; b < box.batch_count; ++b)
@@ -514,7 +545,7 @@ void Run::perform_a_run(const int number_of_steps)
       if (output_fields) {
         for (int b = 0; b < box.batch_count; ++b)
           batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields,
-            npt_ ? npt_->thermo(b) : nullptr);
+            box.npt_batch ? npt_->thermo(b) : nullptr);
       }
     } else measure.end_of_step(
       number_of_steps,
@@ -570,6 +601,8 @@ void Run::parse_one_keyword(
   }
 
   const int num_param = tokens.size();
+  if (nvt_batch_ && tokens[0] == "ensemble")
+    box.npt_batch = tokens[1] == "npt_scr" || tokens[1] == "npt_ber";
   const int max_num_param = 32;
   if (num_param > max_num_param)
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");

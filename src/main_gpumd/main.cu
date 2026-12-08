@@ -228,8 +228,7 @@ static NptPressureRange parse_npt_pressure(const std::vector<std::string>& token
 static bool execute_structure_batch(const RunInput& input)
 {
   const auto* command = input.find_first("npt_batch");
-  const bool npt = command != nullptr;
-  if (!npt) command = input.find_first("nvt_batch");
+  if (!command) command = input.find_first("nvt_batch");
   if (!command) return false;
 #if defined(USE_NEPCG)
   PRINT_INPUT_ERROR("Structure batch is not supported by the NEPCG backend.");
@@ -255,8 +254,9 @@ static bool execute_structure_batch(const RunInput& input)
   const auto& source = command->tokens.back();
   const auto inputs = discover_batch_inputs(source);
   NptPressureSchedule pressures;
+  BatchTemperatureSchedule temperatures;
   std::map<std::string, int> case_ids;
-  if (npt && input.contains("npt_pressure")) {
+  if (input.contains("npt_pressure") || input.contains("batch_temperature")) {
     for (size_t i = 0; i < inputs.size(); ++i) {
       case_ids.emplace(batch_case_name(inputs[i].output_dir), static_cast<int>(i));
     }
@@ -310,7 +310,9 @@ static bool execute_structure_batch(const RunInput& input)
       if (t.size() != 2 || potentials != 1 || runs) PRINT_INPUT_ERROR("Structure batch requires one potential file before the first run.");
     } else if (t[0] == "ensemble") {
       ++ensembles;
-      if (npt) {
+      temperatures.emplace_back();
+      pressure_components = 0;
+      if (t.size() >= 2 && (t[1] == "npt_scr" || t[1] == "npt_ber")) {
         if ((t.size() != 8 && t.size() != 12 && t.size() != 18) ||
             (t[1] != "npt_ber" && t[1] != "npt_scr"))
           PRINT_INPUT_ERROR("npt_batch requires ensemble npt_ber or npt_scr with 1, 3 or 6 pressures.");
@@ -330,8 +332,19 @@ static bool execute_structure_batch(const RunInput& input)
         if (!is_valid_real(t[i], &value) || !std::isfinite(value) || value <= 0 || (i == 4 && value < 1))
           PRINT_INPUT_ERROR("Invalid batch ensemble parameters.");
       }
-    } else if (t[0] == "npt_pressure" && npt) {
-      if (ensembles != 1 || t.size() < 2)
+    } else if (t[0] == "batch_temperature") {
+      double start, stop;
+      if (ensembles != 1 || t.size() != 4 || !is_valid_real(t[2], &start) ||
+          !is_valid_real(t[3], &stop) || !std::isfinite(start) || !std::isfinite(stop) ||
+          start <= 0 || stop <= 0)
+        PRINT_INPUT_ERROR("Use batch_temperature <case> <positive start K> <positive stop K> after ensemble.");
+      const auto id = case_ids.find(t[1]);
+      if (id == case_ids.end()) PRINT_INPUT_ERROR(("Unknown batch_temperature case: " + t[1]).c_str());
+      if (!temperatures.back().emplace(id->second, std::make_pair(start, stop)).second)
+        PRINT_INPUT_ERROR(("Duplicate batch_temperature for " + t[1]).c_str());
+      continue;
+    } else if (t[0] == "npt_pressure") {
+      if (ensembles != 1 || !pressure_components || t.size() < 2)
         PRINT_INPUT_ERROR("Place npt_pressure <case> <start> <stop> after ensemble and before run.");
       const auto id = case_ids.find(t[1]);
       if (id == case_ids.end()) PRINT_INPUT_ERROR(("Unknown npt_pressure case: " + t[1]).c_str());
@@ -403,7 +416,7 @@ static bool execute_structure_batch(const RunInput& input)
       ids.push_back(static_cast<int>(i));
       selected.push_back(inputs[i]);
     }
-    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures);
+    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures, temperatures);
   }
   return true;
 }
