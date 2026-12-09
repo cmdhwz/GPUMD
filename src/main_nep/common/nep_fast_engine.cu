@@ -116,8 +116,9 @@ static size_t get_vram_reserve_bytes(size_t total_bytes)
     const long mb = std::atol(env);
     if (mb > 0) return size_t(mb) * 1024ULL * 1024ULL;
   }
-  const size_t min_res = 512ULL * 1024ULL * 1024ULL;
-  return std::max(min_res, total_bytes / 4);
+  const size_t min_res = 384ULL * 1024ULL * 1024ULL;
+  const size_t max_res = 2048ULL * 1024ULL * 1024ULL;
+  return std::min(max_res, std::max(min_res, total_bytes / 12));
 }
 
 // ============================================================================
@@ -2968,8 +2969,9 @@ bool NEP_Fast_Engine::allocate_workspace(int B)
   size_t bytes = floats * sizeof(float) + doubles * sizeof(double);
   size_t free_bytes = 0, total_bytes = 0;
   if (gpuMemGetInfo(&free_bytes, &total_bytes) != gpuSuccess) return false;
-  const size_t extra_reserve = (B > 4) ? (total_bytes / 3) : 0;
-  if (!cache_fits(bytes, extra_reserve, 0)) return false;
+  const size_t base_res = get_vram_reserve_bytes(total_bytes);
+  const size_t usable = (free_bytes > base_res) ? (free_bytes - base_res) : 0;
+  if (B > 16 ? (bytes > usable / 2) : (bytes > usable)) return false;
 
   bool ok =
     C_rad_packed_.try_allocate(T * T * K_R * N_R * B) &&
@@ -3417,7 +3419,7 @@ bool NEP_Fast_Engine::build_frozen_c_cache(
     (need_vir && J_vir_.size() < j_vir_floats ? j_vir_floats : 0) +
     (J_edge_rad_.size() < j_rad_floats ? j_rad_floats : 0) +
     (J_edge_ang_.size() < j_ang_floats ? j_ang_floats : 0);
-  if (need_floats > 0 && !ensure_vram_for(need_floats * sizeof(float), 64ULL * 1024ULL * 1024ULL, &cache)) {
+  if (need_floats > 0 && !cache_fits(need_floats * sizeof(float), 64ULL * 1024ULL * 1024ULL, 0)) {
     return false;
   }
   if (!Q_frozen_cm_.try_allocate(q_floats) ||
