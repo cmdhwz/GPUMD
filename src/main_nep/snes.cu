@@ -147,7 +147,7 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
   const bool compare_mode = (cmp_nep && std::strcmp(cmp_nep, "1") == 0) ||
                             (cmp_qnep && std::strcmp(cmp_qnep, "1") == 0);
   const int num_batches = fitness_function->get_num_batches();
-  int frozen_c_interval = (num_batches <= 1) ? 20 : (compare_mode ? 1 : 10);
+  int frozen_c_interval = (num_batches <= 1) ? 20 : (compare_mode ? 1 : 25);
   if (const char* env = std::getenv("GPUMD_NEP_FROZEN_C_INTERVAL")) {
     frozen_c_interval = std::atoi(env);
   }
