@@ -117,8 +117,8 @@ static size_t get_vram_reserve_bytes(size_t total_bytes)
     if (mb > 0) return size_t(mb) * 1024ULL * 1024ULL;
   }
   const size_t min_res = 384ULL * 1024ULL * 1024ULL;
-  const size_t max_res = 2048ULL * 1024ULL * 1024ULL;
-  return std::min(max_res, std::max(min_res, total_bytes / 12));
+  const size_t max_res = 4096ULL * 1024ULL * 1024ULL;
+  return std::min(max_res, std::max(min_res, total_bytes / 8));
 }
 
 // ============================================================================
@@ -1868,10 +1868,10 @@ static __global__ void frozen_c_force_kernel(
   const int* inv_type_order,
   const int* NN_rad_sum, const int* NN_rad, const int* NL_rad, const int* rad_sym,
   const float* x12_rad, const float* y12_rad, const float* z12_rad,
-  const int* NN_ang_sum, const int* NN_ang, const int* NL_ang, const int* ang_sym, const int* rev_edge_ang,
+  const int* NN_ang_sum, const int* NN_ang, const int* NL_ang, const int* ang_sym,
   const float* Fp,
   const float* J_own, const float* J_vir, const float* J_edge_rad, const float* J_edge_ang,
-  float* force, float* virial)
+  float* f_edge, float* force, float* virial)
 {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -1932,34 +1932,26 @@ static __global__ void frozen_c_force_kernel(
   for (int j = 0; j < a_count; ++j) {
     const int e = a_start + j;
     const int other = NL_ang[e];
-    if (fast_ang) {
-      const int re = rev_edge_ang[e];
-      if (re < 0) continue;
-      const int g_other = inv_type_order[other];
-      for (int m = 0; m < dim_ang; ++m) {
-        const float fp = Fp[(size_t(g_other) * p.dim + N_R + m) * B + cand];
-        const size_t je = (size_t(re) * dim_ang + m) * 3;
-        fx -= fp * __ldg(&J_edge_ang[je + 0]);
-        fy -= fp * __ldg(&J_edge_ang[je + 1]);
-        fz -= fp * __ldg(&J_edge_ang[je + 2]);
-      }
-    } else {
-      if (other == atom) continue;
-      float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-      for (int m = 0; m < dim_ang; ++m) {
-        const float fp = Fp[(size_t(g) * p.dim + N_R + m) * B + cand];
-        const size_t je = (size_t(e) * dim_ang + m) * 3;
-        ox = fmaf(fp, __ldg(&J_edge_ang[je + 0]), ox);
-        oy = fmaf(fp, __ldg(&J_edge_ang[je + 1]), oy);
-        oz = fmaf(fp, __ldg(&J_edge_ang[je + 2]), oz);
-      }
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    for (int m = 0; m < dim_ang; ++m) {
+      const float fp = Fp[(size_t(g) * p.dim + N_R + m) * B + cand];
+      const size_t je = (size_t(e) * dim_ang + m) * 3;
+      ox = fmaf(fp, __ldg(&J_edge_ang[je + 0]), ox);
+      oy = fmaf(fp, __ldg(&J_edge_ang[je + 1]), oy);
+      oz = fmaf(fp, __ldg(&J_edge_ang[je + 2]), oz);
+    }
+    if (f_edge && fast_ang) {
+      f_edge[(size_t(e) * 3 + 0) * B + cand] = ox;
+      f_edge[(size_t(e) * 3 + 1) * B + cand] = oy;
+      f_edge[(size_t(e) * 3 + 2) * B + cand] = oz;
+    } else if (other != atom) {
       atomicAdd(&force[(size_t(other) * 3 + 0) * B + cand], -ox);
       atomicAdd(&force[(size_t(other) * 3 + 1) * B + cand], -oy);
       atomicAdd(&force[(size_t(other) * 3 + 2) * B + cand], -oz);
     }
   }
 
-  if (fast_rad && fast_ang) {
+  if (fast_rad && (f_edge && fast_ang)) {
     force[(size_t(atom) * 3 + 0) * B + cand] += fx;
     force[(size_t(atom) * 3 + 1) * B + cand] += fy;
     force[(size_t(atom) * 3 + 2) * B + cand] += fz;
@@ -2901,14 +2893,14 @@ bool NEP_Fast_Engine::initialize(const NEP_Fast_Model_Spec& spec, int max_atoms,
     return false;
   }
 
-  size_t free_bytes = 0, total_bytes = 0;
-  CHECK(gpuMemGetInfo(&free_bytes, &total_bytes));
-  const int max_B = (total_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 64 : 32;
-
+  int max_B = 32;
   int req_B = spec_.population_size;
   if (const char* env = std::getenv("GPUMD_NEP_BATCH_WIDTH")) {
     const int v = std::atoi(env);
-    if (v > 0) req_B = std::min(req_B, v);
+    if (v > 0) {
+      req_B = std::min(req_B, v);
+      max_B = 64;
+    }
   }
   req_B = std::min(req_B, max_B);
 
@@ -2967,11 +2959,7 @@ bool NEP_Fast_Engine::allocate_workspace(int B)
     (spec_.is_charge ? (N * 3 * B + Nc * 6 * B) : 0);
   size_t doubles = N * B + Nc * B * (spec_.is_charge ? 3 : 2) + B;
   size_t bytes = floats * sizeof(float) + doubles * sizeof(double);
-  size_t free_bytes = 0, total_bytes = 0;
-  if (gpuMemGetInfo(&free_bytes, &total_bytes) != gpuSuccess) return false;
-  const size_t base_res = get_vram_reserve_bytes(total_bytes);
-  const size_t usable = (free_bytes > base_res) ? (free_bytes - base_res) : 0;
-  if (B > 16 ? (bytes > usable / 2) : (bytes > usable)) return false;
+  if (!cache_fits(bytes, 0, 0)) return false;
 
   bool ok =
     C_rad_packed_.try_allocate(T * T * K_R * N_R * B) &&
@@ -3229,18 +3217,13 @@ NEP_Fast_Engine::BatchCache* NEP_Fast_Engine::get_or_build_cache(Dataset& datase
   cache->inv_type_order.resize(dataset.N);
   cache->inv_type_order.copy_from_host(h_inv.data());
 
-  // Ensure VRAM budget before allocating essential neighbor & descriptor caches
+  // Essential neighbor & descriptor dimensions
   const FastKernelSpec kspec = to_kernel_spec(spec_);
   const size_t K_R = size_t(spec_.basis_size_radial + 1);
   const size_t K_A = size_t(spec_.basis_size_angular + 1);
   const size_t A = size_t((spec_.L_max + 1) * (spec_.L_max + 1) - 1);
   const size_t rad_width = size_t(spec_.num_types) * K_R;
   const size_t ang_width = size_t(spec_.num_types) * K_A;
-  const size_t essential_bytes =
-    size_t(dataset.total_NN_radial + dataset.total_NN_angular) * 4 * sizeof(float) +
-    size_t(dataset.N) * (rad_width * 10 + A * ang_width + 20) * sizeof(float) +
-    size_t(dataset.total_NN_radial) * K_R * sizeof(float);
-  ensure_vram_for(essential_bytes, 64ULL * 1024ULL * 1024ULL, nullptr);
 
   // Build neighbor list
   NEP_Parameters dummy_para;
@@ -3561,18 +3544,17 @@ void NEP_Fast_Engine::evaluate_batch(
     frozen_c_cache_version_ == frozen_c_version_ &&
     (!need_vir || frozen_c_cache_has_vir_);
 
-  // Pre-allocate f_edge_ before graph capture (not needed on frozen-c path)
+  // Pre-allocate f_edge_ before graph capture
   const int max_B = std::min(batch_width_, spec_.population_size);
-  if (!use_frozen && dataset.total_NN_angular > 0) {
+  if (dataset.total_NN_angular > 0) {
     const size_t max_f_edge_elems = size_t(dataset.total_NN_angular) * 3 * max_B;
     if (f_edge_.size() < max_f_edge_elems &&
-        cache_fits(max_f_edge_elems * sizeof(float), 64ULL * 1024ULL * 1024ULL, 0)) {
+        cache_fits(max_f_edge_elems * sizeof(float), 32ULL * 1024ULL * 1024ULL, 0)) {
       f_edge_.try_allocate(max_f_edge_elems);
     }
   }
-  const bool has_f_edge = !use_frozen && (
-    (dataset.total_NN_angular == 0) ||
-    (f_edge_.size() >= size_t(dataset.total_NN_angular) * 3 * max_B));
+  const bool has_f_edge = (dataset.total_NN_angular == 0) ||
+    (f_edge_.size() >= size_t(dataset.total_NN_angular) * 3 * max_B);
 
   const char* cg_env = std::getenv("GPUMD_NEP_CUDA_GRAPH");
   const bool cg_enabled = !(cg_env && std::strcmp(cg_env, "0") == 0);
@@ -3972,24 +3954,32 @@ void NEP_Fast_Engine::evaluate_batch(
       }
       {
         QnepProfileScope prof("force_frozen_c");
+        float* f_edge_ptr = has_f_edge ? f_edge_.data() : nullptr;
         if (need_vir) {
           frozen_c_force_kernel<true><<<grid, 128, 0, active_stream>>>(
             N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(),
             dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(),
             cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(),
-            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(), cache->angular_reverse_edge.data(),
+            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(),
             Fp_.data(), J_own_.data(), J_vir_.data(), J_edge_rad_.data(), J_edge_ang_.data(),
-            force_.data(), virial_.data());
+            f_edge_ptr, force_.data(), virial_.data());
         } else {
           frozen_c_force_kernel<false><<<grid, 128, 0, active_stream>>>(
             N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(),
             dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(),
             cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(),
-            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(), cache->angular_reverse_edge.data(),
+            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(),
             Fp_.data(), J_own_.data(), nullptr, J_edge_rad_.data(), J_edge_ang_.data(),
-            force_.data(), virial_.data());
+            f_edge_ptr, force_.data(), virial_.data());
         }
         GPU_CHECK_KERNEL
+        if (dataset.total_NN_angular > 0 && f_edge_ptr) {
+          gather_angular_reaction_kernel<<<grid, 128, 0, active_stream>>>(
+            N, B, dataset.NN_angular_sum.data(), dataset.NN_angular.data(),
+            cache->angular_symmetric_atom.data(), cache->angular_reverse_edge.data(),
+            f_edge_ptr, force_.data());
+          GPU_CHECK_KERNEL
+        }
       }
     } else {
     // 5. Radial Forces & Virials
