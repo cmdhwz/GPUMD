@@ -22,6 +22,7 @@
 #include "main_nep/common/energy_difference.cuh"
 #include "main_nep/common/nep_common.cuh"
 #include "main_nep/common/nep_compiled_kernels.cuh"
+#include "main_nep/common/nep_fast_engine.cuh"
 #include "utilities/common.cuh"
 #include "utilities/gpu_vector.cuh"
 #include <memory>
@@ -183,6 +184,9 @@ private:
   std::vector<double> fitness_charge;
   std::vector<double> fitness_bec;
   bool device_loss = false;
+  bool fast_engine_active_ = false;
+  int last_fast_batch_ = -1;
+  NEP_Fast_Engine fast_engine_;
   std::unique_ptr<GPU_Vector<double>> gpu_energy_loss, gpu_force_loss, gpu_virial_loss, gpu_charge_loss, gpu_bec_loss, gpu_energy_shift;
   std::unique_ptr<GPU_Vector<double>> gpu_ediff_loss;
   bool device_setup_finished = false;

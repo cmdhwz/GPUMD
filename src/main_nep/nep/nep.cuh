@@ -23,6 +23,7 @@
 #include "main_nep/common/nep_compile.cuh"
 #include "nep_evaluate.cuh"
 #include "main_nep/common/nep_common.cuh"
+#include "main_nep/common/nep_fast_engine.cuh"
 #include <memory>
 
 struct NEP_Temperature_Data {
@@ -40,15 +41,25 @@ class NEP : public Potential
 {
 public:
   explicit NEP(const ParameterInput& input);
+  ~NEP() override;
   int prepare_data() override;
   void prepare_training() override;
   void evaluate(int batch, const float* population) override;
+  bool supports_device_population() const override;
+  void evaluate_device(int batch, const float* population) override;
+  bool configure_device_loss(bool requested) override;
+  void accumulate_device_fitness(double* fitness_total) override;
+  void set_generation(int generation, int batch) override;
+  bool comparison_selected() const override { return fast_compare_selected_; }
+  void compare_fitness(int batch, const float* population, const float* gpu_population, const double* gpu_total,
+    const double* base, std::vector<int>& reference_index) override;
   void accumulate_fitness(double* fitness_total) override;
   void print_training_header() override;
   void report_error(const TrainingReport& report) override;
   void apply_training_energy_bias(int candidate, float* parameters) const override {
     energy_loss.apply_training_energy_bias(candidate, model_parameters->number_of_variables_ann - 1, parameters);
   }
+  void apply_prediction_energy_bias(int batch, int candidate, float* parameters) override;
   void predict(float* parameters) override;
   Parameters& get_parameters() override { return *model_parameters; }
 
@@ -81,6 +92,16 @@ private:
   NEP_Data nep_data[16];
   NEP_ZBL zbl;
   std::unique_ptr<NEP_Compiled_Evaluation> compiled_kernel_;
+  NEP_Fast_Engine fast_engine_;
+  GPU_Vector<double> fast_energy_shift_;
+  bool fast_legacy_ = false;
+  bool fast_device_loss_ = false;
+  bool fast_setup_finished_ = false;
+  bool fast_compare_requested_ = false;
+  bool fast_compare_selected_ = false;
+  bool fast_compare_done_ = false;
+  int fast_compare_gen_ = 0;
+  int last_fast_batch_ = -1;
   void initialize_model(const NEP_Potential_Parameters& para);
   void initialize_device(const NEP_Potential_Parameters& para, int N, int device_id);
   void initialize_compiled_kernel(const NEP_Potential_Parameters& para);

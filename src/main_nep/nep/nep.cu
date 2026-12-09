@@ -30,6 +30,10 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include "main_nep/common/nep_parameters.cuh"
 #include "utilities/error.cuh"
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
 
 void NEP::initialize(NEP_Potential_Parameters& para, int N, int deviceCount)
 {
@@ -285,11 +289,28 @@ private:
 NEP::NEP(const ParameterInput& input)
   : model_parameters(new NEP_Potential_Parameters)
 {
+  const char* legacy = std::getenv("GPUMD_NEP_LEGACY");
+  const char* compare = std::getenv("GPUMD_NEP_COMPARE");
+  fast_legacy_ = legacy && std::strcmp(legacy, "1") == 0;
+  fast_compare_requested_ = compare && std::strcmp(compare, "1") == 0;
   auto& para = *model_parameters;
   para.model_type = input.model_type;
   para.read(input);
   configure(para);
   para.finish_reading(input, para.model_type == 3 ? "temperature-dependent free energy" : "potential");
+}
+
+NEP::~NEP()
+{
+  if (fast_energy_shift_.size() > 0 || fast_engine_.is_initialized()) {
+    int previous = 0;
+    CHECK(gpuGetDevice(&previous));
+    CHECK(gpuSetDevice(0));
+    fast_engine_.release();
+    GPU_Vector<double> empty_shift;
+    fast_energy_shift_.swap(empty_shift);
+    CHECK(gpuSetDevice(previous));
+  }
 }
 
 int NEP::prepare_data()
@@ -339,6 +360,214 @@ void NEP::evaluate(int batch, const float* population)
       energy_loss.evaluate(para, data, energy_difference, batch, first + device, device);
     }
   }
+}
+
+bool NEP::supports_device_population() const
+{
+#if defined(USE_HIP) || defined(USE_CJ)
+  return false;
+#else
+  return training && training->device_count == 1 && !fast_legacy_ &&
+         paramb.L_max >= 1 && paramb.L_max <= 4 &&
+         paramb.n_max_angular <= 8 && paramb.n_max_radial <= 12;
+#endif
+}
+
+bool NEP::configure_device_loss(bool requested)
+{
+  if (!requested || !supports_device_population()) {
+    fast_device_loss_ = false;
+    fast_setup_finished_ = true;
+    return false;
+  }
+  if (fast_setup_finished_) return fast_device_loss_;
+  fast_setup_finished_ = true;
+  const auto& para = *model_parameters;
+  if (para.has_ediff_combinations) {
+    CHECK(gpuSetDevice(0));
+    for (int b = 0; b < training->num_batches; ++b) {
+      auto& data = training->train_set[b][0];
+      if (!NEP_Fast_Engine::cache_fits(energy_difference.device_cache_bytes(b), 0, 0) ||
+          !energy_difference.prepare_device_cache(data)) {
+        fast_device_loss_ = false;
+        return false;
+      }
+    }
+  }
+  NEP_Fast_Model_Spec spec;
+  spec.is_charge = false;
+  spec.has_temperature = (para.model_type == 3);
+  spec.num_types = paramb.num_types;
+  spec.dim = para.dim;
+  spec.dim_radial = para.dim_radial;
+  spec.dim_angular = para.dim_angular;
+  spec.n_max_radial = paramb.n_max_radial;
+  spec.n_max_angular = paramb.n_max_angular;
+  spec.basis_size_radial = paramb.basis_size_radial;
+  spec.basis_size_angular = paramb.basis_size_angular;
+  spec.L_max = paramb.L_max;
+  spec.num_L = paramb.num_L;
+  spec.has_q_222 = paramb.has_q_222;
+  spec.has_q_1111 = paramb.has_q_1111;
+  spec.has_q_112 = paramb.has_q_112;
+  spec.has_q_123 = paramb.has_q_123;
+  spec.has_q_233 = paramb.has_q_233;
+  spec.has_q_134 = paramb.has_q_134;
+  spec.num_hidden_layers = para.num_hidden_layers;
+  spec.num_neurons1 = para.num_neurons1;
+  spec.num_neurons2 = para.num_neurons2;
+  spec.one_ann_no_bias = para.number_of_variables_ann_1;
+  spec.number_of_variables_ann = para.number_of_variables_ann;
+  spec.number_of_variables = para.number_of_variables;
+  spec.num_c_radial = paramb.num_c_radial;
+  spec.population_size = para.population_size;
+  for (int t = 0; t < paramb.num_types; ++t) {
+    spec.rc_radial[t] = paramb.rc_radial[t];
+    spec.rc_angular[t] = paramb.rc_angular[t];
+  }
+  spec.lambda_e = para.lambda_e;
+  spec.lambda_f = para.lambda_f;
+  spec.lambda_v = para.lambda_v;
+  spec.lambda_shear = para.lambda_shear;
+  spec.lambda_d = para.has_ediff_combinations ? para.lambda_d : 0.0;
+  spec.force_delta = para.force_delta;
+  spec.has_ediff = para.has_ediff_combinations;
+  spec.zbl_enabled = zbl.enabled;
+  spec.zbl_flexible = zbl.flexible;
+  spec.zbl_typewise = zbl.use_typewise_cutoff_zbl;
+  spec.zbl_typewise_factor = zbl.typewise_cutoff_zbl_factor;
+  spec.zbl_rc_inner = zbl.rc_inner;
+  spec.zbl_rc_outer = zbl.rc_outer;
+  for (int i = 0; i < 550; ++i) spec.zbl_para[i] = zbl.para[i];
+  for (int t = 0; t < paramb.num_types; ++t) spec.atomic_numbers[t] = zbl.atomic_numbers[t];
+
+  CHECK(gpuSetDevice(0));
+  if (!fast_engine_.initialize(spec, training->N, training->Nc) ||
+      !fast_energy_shift_.try_allocate(para.population_size)) {
+    fast_engine_.release();
+    GPU_Vector<double> empty_shift;
+    fast_energy_shift_.swap(empty_shift);
+    fast_device_loss_ = false;
+    return false;
+  }
+  fast_device_loss_ = true;
+  return true;
+}
+
+void NEP::evaluate_device(int batch, const float* gpu_population)
+{
+  if (!fast_device_loss_) {
+    std::vector<float> host_pop(size_t(model_parameters->population_size) * model_parameters->number_of_variables);
+    CHECK(gpuSetDevice(0));
+    CHECK(gpuMemcpy(host_pop.data(), gpu_population, host_pop.size() * sizeof(float), gpuMemcpyDeviceToHost));
+    evaluate(batch, host_pop.data());
+    return;
+  }
+  Dataset& data = training->train_set[batch][0];
+  const float* temp_ptr = (model_parameters->model_type == 3)
+    ? temperature_data.get(data).temperature.data()
+    : nullptr;
+  fast_engine_.evaluate_batch(
+    data, nullptr, &energy_difference, temp_ptr,
+    model_parameters->q_scaler_gpu[0].data(),
+    gpu_population, fast_energy_shift_.data(), fast_compare_selected_);
+  last_fast_batch_ = batch;
+}
+
+void NEP::accumulate_device_fitness(double* fitness_total)
+{
+  fast_engine_.accumulate_fitness(fitness_total);
+}
+
+void NEP::set_generation(int generation, int)
+{
+  fast_compare_gen_ = generation;
+  fast_compare_selected_ = false;
+  if (!fast_compare_requested_ || fast_legacy_) return;
+  if (!fast_compare_done_) {
+    fast_compare_selected_ = true;
+    fast_compare_done_ = true;
+  }
+}
+
+template <typename T>
+static void nep_compare_vec(const char* name, const std::vector<T>& ref_vec, GPU_Vector<T>& dev)
+{
+  std::vector<T> leg(ref_vec.size());
+  dev.copy_to_host(leg.data(), ref_vec.size());
+  double amax = 0.0, rmax = 0.0;
+  size_t nf = 0;
+  for (size_t i = 0; i < ref_vec.size(); ++i) {
+    if (!std::isfinite(double(ref_vec[i])) || !std::isfinite(double(leg[i]))) { ++nf; continue; }
+    double d = std::abs(double(ref_vec[i]) - double(leg[i]));
+    double s = std::max(std::abs(double(ref_vec[i])), std::abs(double(leg[i])));
+    amax = std::max(amax, d);
+    rmax = std::max(rmax, d / std::max(s, 1.0e-30));
+  }
+  printf("  %-20s max_abs=%.9g max_rel=%.9g nonfinite=%zu\n", name, amax, rmax, nf);
+}
+
+void NEP::compare_fitness(int batch, const float* population, const float* gpu_population, const double* gpu_total,
+  const double* base, std::vector<int>& reference_index)
+{
+  if (!fast_compare_selected_ || !fast_device_loss_) return;
+  auto& para = *model_parameters;
+  const int size = para.population_size, groups = para.num_types + 1;
+  const size_t count = size_t(size) * groups;
+  std::vector<double> optimized(count), reference(base, base + count);
+  CHECK(gpuSetDevice(0));
+  CHECK(gpuMemcpy(optimized.data(), gpu_total, count * sizeof(double), gpuMemcpyDeviceToHost));
+
+  std::vector<float> host_pop(size_t(size) * para.number_of_variables);
+  CHECK(gpuMemcpy(host_pop.data(), gpu_population, host_pop.size() * sizeof(float), gpuMemcpyDeviceToHost));
+  (void)population;
+
+  Dataset& data = training->train_set[batch][0];
+  find_force(para, host_pop.data(), training->train_set[batch], false, 1);
+  printf("NEP fixed candidate compare: generation=%d candidate=0 batch_width=%d\n",
+    fast_compare_gen_, fast_engine_.active_batch_width());
+  nep_compare_vec("energy", fast_engine_.last_energy(), data.energy);
+  nep_compare_vec("force", fast_engine_.last_force(), data.force);
+  nep_compare_vec("virial", fast_engine_.last_virial(), data.virial);
+
+  auto saved_loss = energy_loss;
+  evaluate(batch, host_pop.data());
+  accumulate_fitness(reference.data());
+  energy_loss = std::move(saved_loss);
+  double fmax = 0.0;
+  size_t fnf = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(optimized[i]) || !std::isfinite(reference[i])) ++fnf;
+    else fmax = std::max(fmax, std::abs(optimized[i] - reference[i]));
+  }
+  printf("  %-20s max_abs=%.9g nonfinite=%zu\n", "total fitness", fmax, fnf);
+
+  reference_index.resize(count);
+  for (int g = 0; g < groups; ++g) {
+    std::vector<int> exp_idx(size);
+    std::iota(exp_idx.begin(), exp_idx.end(), 0);
+    std::stable_sort(exp_idx.begin(), exp_idx.end(), [&](int a, int b) {
+      double va = reference[g * size + a], vb = reference[g * size + b];
+      return (std::isnan(vb) && !std::isnan(va)) || (!std::isnan(va) && !std::isnan(vb) && va < vb);
+    });
+    for (int i = 0; i < size; ++i) reference_index[g * size + i] = exp_idx[i];
+  }
+}
+
+void NEP::apply_prediction_energy_bias(int batch, int candidate, float* parameters)
+{
+  if (fast_device_loss_ && batch == last_fast_batch_ && fast_energy_shift_.size() > size_t(candidate)) {
+    double shift = 0.0;
+    CHECK(gpuSetDevice(0));
+    fast_energy_shift_.copy_to_host(&shift, 1, candidate);
+    parameters[model_parameters->number_of_variables_ann - 1] += float(shift);
+    return;
+  }
+  NEP_Potential_Parameters& para = *model_parameters;
+  find_force(para, parameters, training->train_set[batch], false, 1);
+  double shift = 0.0;
+  training->train_set[batch][0].get_rmse_energy(para, shift, true, true, 0);
+  parameters[para.number_of_variables_ann - 1] += float(shift);
 }
 
 void NEP::accumulate_fitness(double* fitness_total)

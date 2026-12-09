@@ -527,6 +527,21 @@ void EnergyDifference::get_rmse_train_device(Dataset& dataset, double* result)
   GPU_CHECK_KERNEL
 }
 
+bool EnergyDifference::get_device_cache(
+  Dataset& dataset, int& groups, const int*& offsets, const int*& indices,
+  const double*& coefficients, const double*& references, const double*& weights)
+{
+  const auto& total = total_energy.get(dataset);
+  if (!total.cache_ready) return false;
+  groups = total.groups;
+  offsets = total.groups ? total.offsets->data() : nullptr;
+  indices = total.groups ? total.indices->data() : nullptr;
+  coefficients = total.groups ? total.coefficients->data() : nullptr;
+  references = total.groups ? total.references->data() : nullptr;
+  weights = total.groups ? total.weights->data() : nullptr;
+  return true;
+}
+
 /*----------------------------------------------------------------------------80
 Weighted RMSE of the energy combinations whose structures all lie in batch_id of the data set.
 The caller must have evaluated the dataset for the parameters of interest. The RMSE is 0 without

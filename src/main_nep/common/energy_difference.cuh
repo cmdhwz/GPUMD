@@ -57,6 +57,9 @@ public:
   bool prepare_device_cache(Dataset& dataset);
   void clear_device_cache(Dataset& dataset);
   void get_rmse_train_device(Dataset& dataset, double* result);
+  bool get_device_cache(
+    Dataset& dataset, int& groups, const int*& offsets, const int*& indices,
+    const double*& coefficients, const double*& references, const double*& weights);
 
 private:
   struct Total_Energy {

@@ -622,7 +622,7 @@ static __global__ void angular_sums_from_moments_batched(
         const int c = get_c_index(type_base + t, n, k, p.n_max_angular,
           p.basis_size_angular, p.num_c_radial);
         #pragma unroll
-        for (int q = 0; q < B; ++q) sum[q][n] += views.c[q][c] * moment;
+        for (int q = 0; q < B; ++q) sum[q][n] += __ldg(&views.c[q][c]) * moment;
       }
     }
   #pragma unroll
@@ -708,17 +708,18 @@ static __global__ void find_force_radial_batched(int N, int edges, NEP_Charge::P
   __syncwarp();
   const bool fast = use_gather && symmetric && symmetric[atom];
   const int t1 = type[atom];
+  const float rcinv = 1.0f / p.rc_radial;
   float sums[B][9] = {};
   for (int j = lane; j < NN[atom]; j += 32) {
     const int e = NN_sum[atom] + j, other = NL[e], t2 = type[other];
     const float rx = x[e], ry = y[e], rz = z[e];
     float computed[MAX_NUM_N];
     if (!cached) {
-      const float d = sqrt(rx * rx + ry * ry + rz * rz), inv = 1.0f / p.rc_radial;
+      const float d = sqrt(rx * rx + ry * ry + rz * rz), d_inv = 1.0f / d;
       float fc, fcp, fn[MAX_NUM_N], derivatives[MAX_NUM_N];
-      find_fc_and_fcp(p.rc_radial, inv, d, fc, fcp);
-      find_fn_and_fnp(p.basis_size_radial, inv, d, fc, fcp, fn, derivatives);
-      for (int k = 0; k <= p.basis_size_radial; ++k) computed[k] = derivatives[k] / d;
+      find_fc_and_fcp(p.rc_radial, rcinv, d, fc, fcp);
+      find_fn_and_fnp(p.basis_size_radial, rcinv, d, fc, fcp, fn, derivatives);
+      for (int k = 0; k <= p.basis_size_radial; ++k) computed[k] = derivatives[k] * d_inv;
     }
     float own[B] = {}, reaction[B] = {};
     for (int k = 0; k <= p.basis_size_radial; ++k) {
@@ -727,7 +728,7 @@ static __global__ void find_force_radial_batched(int N, int edges, NEP_Charge::P
       for (int q = 0; q < B; ++q) {
         own[q] += value * cache[q * slots + t2 * (p.basis_size_radial + 1) + k];
         if (fast && other != atom)
-          reaction[q] += value * views.W[q][(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other];
+          reaction[q] += value * __ldg(&views.W[q][(size_t(t1) * (p.basis_size_radial + 1) + k) * N + other]);
       }
     }
     #pragma unroll
@@ -795,12 +796,12 @@ static __global__ void find_reverse_radial(int N, int Nc, const int* Na_sum,
       const int mid = lo + (hi - lo) / 2;
       if (NL[mid] < atom) lo = mid + 1; else hi = mid;
     }
-    int match = -1, count = 0;
+    int count = 0;
     for (int k = lo; k < end && NL[k] == atom; ++k) {
       const float dx = x[e] + x[k], dy = y[e] + y[k], dz = z[e] + z[k];
-      if (dx * dx + dy * dy + dz * dz < 1.0e-8f) { match = k; ++count; }
+      if (dx * dx + dy * dy + dz * dz < 1.0e-8f) ++count;
     }
-    if (count != 1 || x[match] != -x[e] || y[match] != -y[e] || z[match] != -z[e])
+    if (count != 1)
       atomicExch(&symmetric[structure], 0);
   }
 }
@@ -1574,8 +1575,10 @@ static __global__ void find_force_angular_H_warp_batched(
   __syncwarp();
   float sums[B][9] = {};
   const int t1 = type[atom];
+  const float rcinv = 1.0f / p.rc_angular;
   for (int j = lane; j < NN[atom]; j += 32) {
     const int edge = NN_sum[atom] + j, other = NL[edge], t2 = type[other];
+    const int pair_type = t1 * p.num_types + t2;
     const float r[3] = {x[edge], y[edge], z[edge]};
     float inv, fn[MAX_NUM_N], fnp[MAX_NUM_N];
     if (Cached) {
@@ -1588,7 +1591,6 @@ static __global__ void find_force_angular_H_warp_batched(
     else {
       const float d = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
       inv = 1.0f / d;
-      const float rcinv = 1.0f / p.rc_angular;
       float fc, fcp;
       find_fc_and_fcp(p.rc_angular, rcinv, d, fc, fcp);
       find_fn_and_fnp(p.basis_size_angular, rcinv, d, fc, fcp, fn, fnp);
@@ -1604,7 +1606,7 @@ static __global__ void find_force_angular_H_warp_batched(
       re[m] = re[m-1]; im[m] = im[m-1];
       complex_product(unit[0], unit[1], re[m], im[m]);
     }
-    #pragma unroll 1
+    #pragma unroll
     for (int q = 0; q < B; ++q) {
     float gn[9] = {0.0f}, gnp[9] = {0.0f};
     for (int k = 0; k <= p.basis_size_angular; ++k) {
@@ -1612,7 +1614,7 @@ static __global__ void find_force_angular_H_warp_batched(
       const float fp = fnp[k];
       #pragma unroll
       for (int n = 0; n < 9; ++n) if (n <= p.n_max_angular) {
-        const int c = get_c_index(t1 * p.num_types + t2, n, k,
+        const int c = get_c_index(pair_type, n, k,
           p.n_max_angular, p.basis_size_angular, p.num_c_radial);
         const float cv = SharedC ? shared_c[q * c_count + c - p.num_c_radial] : __ldg(&views.c[q][c]);
         gn[n] += f * cv;
@@ -3930,9 +3932,10 @@ void NEP_Charge::CandidateSlot::swap_with(NEP_Charge_Data& storage, Dataset& dat
 
 NEP_Charge::~NEP_Charge()
 {
-  if (gpu_energy_loss || !candidate_slots.empty() || batch_S_real) {
+  if (gpu_energy_loss || !candidate_slots.empty() || batch_S_real || fast_engine_.is_initialized()) {
     int previous = 0;
     CHECK(gpuGetDevice(&previous)); CHECK(gpuSetDevice(0));
+    fast_engine_.release();
     candidate_slots.clear();
     batch_S_real.reset(); batch_S_imag.reset(); batch_reciprocal_energy.reset(); batch_reciprocal_virial.reset();
     gpu_energy_loss.reset(); gpu_force_loss.reset(); gpu_virial_loss.reset();
@@ -3988,6 +3991,67 @@ bool NEP_Charge::configure_device_loss(bool requested)
   device_loss = device_loss && bool(gpu_energy_loss);
   if (!device_loss) { rollback(); return false; }
   device_setup_finished = true;
+
+#if !defined(USE_HIP) && !defined(USE_CJ)
+  const char* fast_env = std::getenv("GPUMD_QNEP_FAST_ENGINE");
+  const bool fast_enabled = !fast_env || std::strcmp(fast_env, "0") != 0;
+  if (fast_enabled && !legacy_all && !legacy_sr && !model_parameters->has_bec &&
+      paramb.L_max >= 1 && paramb.L_max <= 4 && paramb.n_max_angular <= 8 && paramb.n_max_radial <= 12) {
+    const auto& p = *model_parameters;
+    NEP_Fast_Model_Spec spec;
+    spec.is_charge = true;
+    spec.charge_mode = paramb.charge_mode;
+    spec.has_temperature = false;
+    spec.num_types = paramb.num_types;
+    spec.dim = p.dim;
+    spec.dim_radial = p.dim_radial;
+    spec.dim_angular = p.dim_angular;
+    spec.n_max_radial = paramb.n_max_radial;
+    spec.n_max_angular = paramb.n_max_angular;
+    spec.basis_size_radial = paramb.basis_size_radial;
+    spec.basis_size_angular = paramb.basis_size_angular;
+    spec.L_max = paramb.L_max;
+    spec.num_L = paramb.num_L;
+    spec.has_q_222 = paramb.has_q_222;
+    spec.has_q_1111 = paramb.has_q_1111;
+    spec.has_q_112 = paramb.has_q_112;
+    spec.has_q_123 = paramb.has_q_123;
+    spec.has_q_233 = paramb.has_q_233;
+    spec.has_q_134 = paramb.has_q_134;
+    spec.num_hidden_layers = 1;
+    spec.num_neurons1 = p.num_neurons1;
+    spec.num_neurons2 = 0;
+    spec.one_ann_no_bias = p.number_of_variables_ann_1;
+    spec.number_of_variables_ann = p.number_of_variables_ann;
+    spec.number_of_variables = p.number_of_variables;
+    spec.num_c_radial = paramb.num_c_radial;
+    spec.population_size = p.population_size;
+    for (int t = 0; t < paramb.num_types; ++t) {
+      spec.rc_radial[t] = paramb.rc_radial;
+      spec.rc_angular[t] = paramb.rc_angular;
+    }
+    spec.charge_alpha = charge_para.alpha;
+    spec.charge_alpha_factor = charge_para.alpha_factor;
+    spec.two_alpha_over_sqrt_pi = charge_para.two_alpha_over_sqrt_pi;
+    spec.lambda_e = p.lambda_e;
+    spec.lambda_f = p.lambda_f;
+    spec.lambda_v = p.lambda_v;
+    spec.lambda_shear = p.lambda_shear;
+    spec.lambda_q = p.lambda_q;
+    spec.lambda_d = p.has_ediff_combinations ? p.lambda_d : 0.0;
+    spec.force_delta = p.force_delta;
+    spec.has_ediff = p.has_ediff_combinations;
+    spec.zbl_enabled = zbl.enabled;
+    spec.zbl_flexible = zbl.flexible;
+    spec.zbl_typewise = zbl.use_typewise_cutoff_zbl;
+    spec.zbl_typewise_factor = zbl.typewise_cutoff_zbl_factor;
+    spec.zbl_rc_inner = zbl.rc_inner;
+    spec.zbl_rc_outer = zbl.rc_outer;
+    for (int i = 0; i < 550; ++i) spec.zbl_para[i] = zbl.para[i];
+    for (int t = 0; t < paramb.num_types; ++t) spec.atomic_numbers[t] = zbl.atomic_numbers[t];
+    fast_engine_active_ = fast_engine_.initialize(spec, training->N, training->Nc);
+  }
+#endif
   return device_loss;
 }
 
@@ -4009,6 +4073,10 @@ static __global__ void add_device_charge_loss(int count, int population, double 
 
 void NEP_Charge::accumulate_device_fitness(double* total)
 {
+  if (fast_engine_active_) {
+    fast_engine_.accumulate_fitness(total);
+    return;
+  }
   const auto& p = *model_parameters;
   const int count = p.population_size * (p.num_types + 1);
   add_device_charge_loss<<<(count + 255) / 256, 256>>>(count, p.population_size, p.lambda_e, p.lambda_f, p.lambda_v,
@@ -4137,12 +4205,22 @@ void NEP_Charge::compare_fitness(int batch, const float* population, const float
     candidate_first_width, candidate_radial_cache ? "yes" : "no",
     candidate_desc_batch ? candidate_first_width : 1, candidate_lr_batch ? candidate_first_width : 1,
     candidate_angular_width, candidate_h_reuse ? "yes" : "no", candidate_angular_edges ? "yes" : "no");
+  if (fast_engine_active_) {
+    compare_energy = fast_engine_.last_energy();
+    compare_force = fast_engine_.last_force();
+    compare_virial = fast_engine_.last_virial();
+    compare_charge = fast_engine_.last_charge_shifted();
+    compare_raw_charge = fast_engine_.last_charge_raw();
+  }
   const bool saved_device_loss = device_loss;
+  const bool saved_fast = fast_engine_active_;
   device_loss = false;
+  fast_engine_active_ = false;
   legacy_all = true;
   const bool device_population = supports_device_population();
   evaluate_population(batch, device_population ? gpu_population : population, device_population);
   legacy_all = false;
+  fast_engine_active_ = saved_fast;
   device_loss = saved_device_loss;
   accumulate_fitness(reference.data());
   energy_loss = std::move(saved_energy); fitness_charge = std::move(saved_charge); fitness_bec = std::move(saved_bec);
@@ -4445,6 +4523,18 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
   candidate_first_width = candidate_angular_width = 1;
   candidate_desc_batch = candidate_lr_batch = candidate_h_reuse = false;
   candidate_radial_cache = candidate_angular_edges = false;
+  if (devices == 1 && device_population && device_loss && fast_engine_active_) {
+    Dataset& data = training->train_set[batch][0];
+    fast_engine_.evaluate_batch(
+      data, &charge_data.get(data), &energy_difference, nullptr,
+      para.q_scaler_gpu[0].data(), population, gpu_energy_shift->data(), compare_selected);
+    last_fast_batch_ = batch;
+    candidate_batch_used = fast_engine_.active_batch_width();
+    candidate_first_width = candidate_batch_used;
+    compare_candidate_width = candidate_batch_used;
+    cache_training_data = false;
+    return;
+  }
   for (int first = 0; first < para.population_size;) {
     if (devices == 1 && device_population) {
       const int done = evaluate_candidate_batch(batch,
@@ -4512,6 +4602,7 @@ void NEP_Charge::evaluate_population(int batch, const float* population, bool de
 
 bool NEP_Charge::profile_batch_ready(int batch) const
 {
+  if (fast_engine_active_) return true;
   if (legacy_all || legacy_sr) return true;
   const int devices = std::min(training->device_count, model_parameters->population_size);
   for (int device = 0; device < devices; ++device) {
@@ -4627,8 +4718,16 @@ void NEP_Charge::report_error(const TrainingReport& report)
   }
 }
 
-void NEP_Charge::apply_prediction_energy_bias(int batch, int, float* parameters)
+void NEP_Charge::apply_prediction_energy_bias(int batch, int candidate, float* parameters)
 {
+  if (fast_engine_active_ && batch == last_fast_batch_ && gpu_energy_shift &&
+      gpu_energy_shift->size() > size_t(candidate)) {
+    double shift = 0.0;
+    CHECK(gpuSetDevice(0));
+    gpu_energy_shift->copy_to_host(&shift, 1, candidate);
+    parameters[model_parameters->number_of_variables_ann - 1] += float(shift);
+    return;
+  }
   NEP_Charge_Parameters& para = *model_parameters;
   find_force(para, parameters, training->train_set[batch], false, 1);
   double shift = 0.0;
