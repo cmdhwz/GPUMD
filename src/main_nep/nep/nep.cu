@@ -484,10 +484,34 @@ void NEP::set_generation(int generation, int)
   fast_compare_gen_ = generation;
   fast_compare_selected_ = false;
   if (!fast_compare_requested_ || fast_legacy_) return;
-  if (!fast_compare_done_) {
-    fast_compare_selected_ = true;
-    fast_compare_done_ = true;
+  const char* list = std::getenv("GPUMD_NEP_COMPARE_GENS");
+  if (!list || !*list) {
+    if (!fast_compare_done_) {
+      fast_compare_selected_ = true;
+      fast_compare_done_ = true;
+    }
+    return;
   }
+  while (*list) {
+    char* end = nullptr;
+    const long value = std::strtol(list, &end, 10);
+    if (end == list) break;
+    if (value == generation) {
+      fast_compare_selected_ = true;
+      return;
+    }
+    list = *end ? end + 1 : end;
+  }
+}
+
+int NEP::frozen_descriptor_start_index() const
+{
+  return fast_engine_.is_initialized() ? model_parameters->number_of_variables_ann : -1;
+}
+
+void NEP::set_frozen_descriptor_step(bool frozen, unsigned long long descriptor_version)
+{
+  fast_engine_.set_frozen_c_step(frozen, descriptor_version);
 }
 
 template <typename T>

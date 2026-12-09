@@ -105,13 +105,19 @@ static FastKernelSpec to_kernel_spec(const NEP_Fast_Model_Spec& s)
 
 static size_t get_vram_reserve_bytes(size_t total_bytes)
 {
+  if (const char* env = std::getenv("GPUMD_NEP_MAX_VRAM_MB")) {
+    const long mb = std::atol(env);
+    if (mb > 0) {
+      const size_t cap = size_t(mb) * 1024ULL * 1024ULL;
+      return (total_bytes > cap) ? (total_bytes - cap) : (256ULL * 1024ULL * 1024ULL);
+    }
+  }
   if (const char* env = std::getenv("GPUMD_NEP_VRAM_RESERVE_MB")) {
     const long mb = std::atol(env);
     if (mb > 0) return size_t(mb) * 1024ULL * 1024ULL;
   }
-  const size_t min_res = 384ULL * 1024ULL * 1024ULL;
-  const size_t max_res = 4096ULL * 1024ULL * 1024ULL;
-  return std::min(max_res, std::max(min_res, total_bytes / 8));
+  const size_t min_res = 512ULL * 1024ULL * 1024ULL;
+  return std::max(min_res, total_bytes / 4);
 }
 
 // ============================================================================
@@ -564,6 +570,60 @@ static __global__ void pack_candidates_kernel(
     const size_t t_stride = size_t(p.num_types * K_A) * size_t(N_A * B);
     C_ang_packed[size_t(t1) * t_stride + size_t(t2 * K_A + k) * (N_A * B) + n * B + cand] = val;
     C_ang_cm[size_t(av) * B + cand] = val;
+  }
+}
+
+static __global__ void pack_ann_only_kernel(
+  int B, FastKernelSpec p, const float* pop,
+  float* ann_W0, float* ann_b0, float* ann_W1, float* ann_b1, float* ann_W2, float* ann_b2)
+{
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int ann_vars = p.number_of_variables_ann;
+  const int total = B * ann_vars;
+  if (tid >= total) return;
+  const int cand = tid / ann_vars;
+  const int v = tid % ann_vars;
+  const float val = pop[size_t(cand) * p.number_of_variables + v];
+
+  const int per_type = p.one_ann_no_bias;
+  const int t = v / per_type;
+  if (t < p.num_types) {
+    const int rem = v % per_type;
+    const int w0_sz = p.num_neurons1 * p.dim;
+    if (rem < w0_sz) {
+      const int n = rem / p.dim;
+      const int d = rem % p.dim;
+      ann_W0[((size_t(t) * B + cand) * p.num_neurons1 + n) * p.dim + d] = val;
+    } else if (rem < w0_sz + p.num_neurons1) {
+      ann_b0[(size_t(t) * B + cand) * p.num_neurons1 + (rem - w0_sz)] = val;
+    } else if (p.num_hidden_layers == 1) {
+      const int n_out = p.is_charge ? 2 : 1;
+      const int w1_rem = rem - w0_sz - p.num_neurons1;
+      const int out_idx = w1_rem / p.num_neurons1;
+      const int neu_idx = w1_rem % p.num_neurons1;
+      ann_W1[((size_t(t) * B + cand) * n_out + out_idx) * p.num_neurons1 + neu_idx] = val;
+    } else {
+      const int r2 = rem - w0_sz - p.num_neurons1;
+      const int w1_sz = p.num_neurons1 * p.num_neurons2;
+      if (r2 < w1_sz) {
+        const int n2 = r2 / p.num_neurons1;
+        const int m1 = r2 % p.num_neurons1;
+        ann_W1[((size_t(t) * B + cand) * p.num_neurons2 + n2) * p.num_neurons1 + m1] = val;
+      } else if (r2 < w1_sz + p.num_neurons2) {
+        ann_b1[(size_t(t) * B + cand) * p.num_neurons2 + (r2 - w1_sz)] = val;
+      } else {
+        ann_W2[(size_t(t) * B + cand) * p.num_neurons2 + (r2 - w1_sz - p.num_neurons2)] = val;
+      }
+    }
+  } else {
+    const int g_off = v - p.num_types * per_type;
+    if (p.num_hidden_layers == 2) {
+      if (g_off == 0) ann_b2[cand] = val;
+    } else if (p.is_charge) {
+      if (g_off == 1) ann_b1[cand] = val;
+    } else {
+      if (g_off == 0) ann_b1[cand] = val;
+    }
   }
 }
 
@@ -1449,6 +1509,474 @@ static __global__ void prepare_angular_H_batched(
   }
 }
 
+template <int L>
+static __global__ void build_frozen_Q_cm_kernel(
+  int N, FastKernelSpec p,
+  const int* type_order, const int* type, const int* type_offsets,
+  const float* Q_rad, const float* S_ang, const float* q_scaler, const float* temperature,
+  float* Q_frozen_cm)
+{
+  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= N) return;
+  const int atom = type_order[g];
+  const int t1 = type[atom];
+  const int g_local = g - type_offsets[t1];
+  const int nt = type_offsets[t1 + 1] - type_offsets[t1];
+  const int ld_nt = ((nt + 31) / 32) * 32;
+  size_t t_base = 0;
+  for (int u = 0; u < t1; ++u) {
+    const int nu = type_offsets[u + 1] - type_offsets[u];
+    if (nu > 0) t_base += size_t(((nu + 31) / 32) * 32) * p.dim;
+  }
+
+  const int N_R = p.n_max_radial + 1;
+  const int N_A = p.n_max_angular + 1;
+  constexpr int A = (L + 1) * (L + 1) - 1;
+
+  for (int n = 0; n < N_R; ++n) {
+    Q_frozen_cm[t_base + size_t(n) * ld_nt + g_local] =
+      Q_rad[size_t(g) * N_R + n] * q_scaler[n];
+  }
+  for (int n = 0; n < N_A; ++n) {
+    float s[A];
+    #pragma unroll
+    for (int a = 0; a < A; ++a) s[a] = S_ang[(size_t(g) * A + a) * N_A + n];
+    float q[14] = {};
+    find_q(L, p.has_q_222, p.has_q_1111, p.has_q_112,
+      (L >= 3) && p.has_q_123, (L >= 3) && p.has_q_233, (L >= 4) && p.has_q_134,
+      1, 0, s, q);
+    for (int l = 0; l < p.num_L; ++l) {
+      const int d = N_R + l * N_A + n;
+      Q_frozen_cm[t_base + size_t(d) * ld_nt + g_local] = q[l] * q_scaler[d];
+    }
+  }
+  if (p.has_temperature) {
+    const int d = p.dim - 1;
+    Q_frozen_cm[t_base + size_t(d) * ld_nt + g_local] = temperature[atom] * q_scaler[d];
+  }
+}
+
+static __global__ void build_frozen_radial_jacobian_kernel(
+  int N, int dim_nt, FastKernelSpec p, bool need_vir,
+  const int* NN_sum, const int* NN, const int* NL, const int* type, const int* radial_sym,
+  const float* C_rad_cm, const float* R_own, const float* V_rad, const float* radial_fnp_over_d,
+  float* J_own, float* J_vir, float* J_edge_rad)
+{
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= N) return;
+  const int t1 = type[atom];
+  const int N_R = p.n_max_radial + 1;
+  const int K_R = p.basis_size_radial + 1;
+  const int width = p.num_types * K_R;
+
+  for (int n = 0; n < N_R; ++n) {
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
+    for (int t2 = 0; t2 < p.num_types; ++t2) {
+      const int pair = t1 * p.num_types + t2;
+      for (int k = 0; k < K_R; ++k) {
+        const float c = C_rad_cm[get_c_index(pair, n, k, p.n_max_radial, p.basis_size_radial)];
+        const size_t geom_idx = size_t(atom) * width + t2 * K_R + k;
+        ox += c * R_own[geom_idx * 3 + 0];
+        oy += c * R_own[geom_idx * 3 + 1];
+        oz += c * R_own[geom_idx * 3 + 2];
+        if (need_vir) {
+          v0 += c * V_rad[geom_idx * 6 + 0];
+          v1 += c * V_rad[geom_idx * 6 + 1];
+          v2 += c * V_rad[geom_idx * 6 + 2];
+          v3 += c * V_rad[geom_idx * 6 + 3];
+          v4 += c * V_rad[geom_idx * 6 + 4];
+          v5 += c * V_rad[geom_idx * 6 + 5];
+        }
+      }
+    }
+    const size_t j_base = size_t(atom) * dim_nt + n;
+    J_own[j_base * 3 + 0] = ox;
+    J_own[j_base * 3 + 1] = oy;
+    J_own[j_base * 3 + 2] = oz;
+    if (need_vir) {
+      J_vir[j_base * 6 + 0] = v0;
+      J_vir[j_base * 6 + 1] = v1;
+      J_vir[j_base * 6 + 2] = v2;
+      J_vir[j_base * 6 + 3] = v3;
+      J_vir[j_base * 6 + 4] = v4;
+      J_vir[j_base * 6 + 5] = v5;
+    }
+  }
+
+  const bool fast = radial_sym && radial_sym[atom];
+  const int start = NN_sum[atom];
+  const int count = NN[atom];
+  for (int j = 0; j < count; ++j) {
+    const int e = start + j;
+    const int other = NL[e];
+    const int t2 = type[other];
+    const int pair = fast ? (t2 * p.num_types + t1) : (t1 * p.num_types + t2);
+    for (int n = 0; n < N_R; ++n) {
+      float acc = 0.0f;
+      for (int k = 0; k < K_R; ++k) {
+        const float c = C_rad_cm[get_c_index(pair, n, k, p.n_max_radial, p.basis_size_radial)];
+        acc += c * radial_fnp_over_d[size_t(e) * K_R + k];
+      }
+      J_edge_rad[size_t(e) * N_R + n] = acc;
+    }
+  }
+}
+
+template <int L>
+static __device__ __forceinline__ void compute_angular_D_for_l(
+  const FastKernelSpec& p, int target_l, const float* s, float* h)
+{
+  constexpr int A = (L + 1) * (L + 1) - 1;
+  #pragma unroll
+  for (int a = 0; a < A; ++a) h[a] = 0.0f;
+  if (target_l < L) {
+    const int l = target_l + 1;
+    const int base = l * l - 1;
+    for (int a = 0; a < 2 * l + 1; ++a) {
+      h[base + a] = (a ? 4.0f : 2.0f) * C3B[base + a] * s[base + a];
+    }
+    return;
+  }
+  int L_index = L;
+  if (p.has_q_222) {
+    if (L_index++ == target_l) {
+      h[3] = C4B[0] * 3.0f * s[3] * s[3] + C4B[1] * (s[4] * s[4] + s[5] * s[5]) + C4B[2] * (s[6] * s[6] + s[7] * s[7]);
+      h[4] = C4B[1] * s[3] * s[4] * 2.0f - C4B[3] * s[6] * s[4] * 2.0f + C4B[4] * s[5] * s[7];
+      h[5] = C4B[1] * s[3] * s[5] * 2.0f + C4B[3] * s[6] * s[5] * 2.0f + C4B[4] * s[4] * s[7];
+      h[6] = C4B[2] * s[3] * s[6] * 2.0f + C4B[3] * (s[5] * s[5] - s[4] * s[4]);
+      h[7] = C4B[2] * s[3] * s[7] * 2.0f + C4B[4] * s[4] * s[5];
+      return;
+    }
+  }
+  if (p.has_q_1111) {
+    if (L_index++ == target_l) {
+      const float s1_sq_plus_s2_sq = s[1] * s[1] + s[2] * s[2];
+      h[0] = C5B[0] * 4.0f * s[0] * s[0] * s[0] + C5B[1] * s1_sq_plus_s2_sq * 2.0f * s[0];
+      h[1] = C5B[1] * s[0] * s[0] * s[1] * 2.0f + C5B[2] * s1_sq_plus_s2_sq * s[1] * 4.0f;
+      h[2] = C5B[1] * s[0] * s[0] * s[2] * 2.0f + C5B[2] * s1_sq_plus_s2_sq * s[2] * 4.0f;
+      return;
+    }
+  }
+  if (p.has_q_112) {
+    if (L_index++ == target_l) {
+      h[3] = C4B2[0] * s[0] * s[0] + C4B2[2] * (s[1] * s[1] + s[2] * s[2]);
+      h[4] = C4B2[1] * s[0] * s[1];
+      h[5] = C4B2[1] * s[0] * s[2];
+      h[6] = C4B2[3] * (s[1] * s[1] - s[2] * s[2]);
+      h[7] = C4B2[4] * s[1] * s[2];
+      h[0] = C4B2[0] * 2.0f * s[0] * s[3] + C4B2[1] * (s[1] * s[4] + s[2] * s[5]);
+      h[1] = C4B2[1] * s[0] * s[4] + C4B2[2] * s[1] * s[3] * 2.0f + C4B2[3] * s[1] * s[6] * 2.0f + C4B2[4] * s[2] * s[7];
+      h[2] = C4B2[1] * s[0] * s[5] + C4B2[2] * s[2] * s[3] * 2.0f - C4B2[3] * s[2] * s[6] * 2.0f + C4B2[4] * s[1] * s[7];
+      return;
+    }
+  }
+  if (L >= 3 && p.has_q_123) {
+    if (L_index++ == target_l) {
+      h[0] = C4B_123[5] * s[11] * s[6] + C4B_123[5] * s[12] * s[7] + C4B_123[4] * s[10] * s[5] + C4B_123[1] * s[3] * s[8] + C4B_123[4] * s[4] * s[9];
+      h[1] = -C4B_123[0] * s[10] * s[7] + C4B_123[6] * s[11] * s[4] + C4B_123[6] * s[12] * s[5] + C4B_123[3] * s[13] * s[6]
+         + C4B_123[3] * s[14] * s[7] - C4B_123[2] * s[4] * s[8] + C4B_123[1] * s[3] * s[9] - C4B_123[0] * s[6] * s[9];
+      h[2] = +C4B_123[6] * s[12] * s[4] - C4B_123[6] * s[11] * s[5] + C4B_123[3] * s[14] * s[6] - C4B_123[3] * s[13] * s[7]
+         + C4B_123[1] * s[10] * s[3] + C4B_123[0] * s[10] * s[6] - C4B_123[2] * s[5] * s[8] - C4B_123[0] * s[7] * s[9];
+      h[3] = C4B_123[1] * (s[10] * s[2] + s[0] * s[8] + s[1] * s[9]);
+      h[4] = C4B_123[6] * s[12] * s[2] + C4B_123[4] * s[0] * s[9] + C4B_123[6] * s[1] * s[11] - C4B_123[2] * s[1] * s[8];
+      h[5] = -C4B_123[6] * s[11] * s[2] + C4B_123[4] * s[10] * s[0] - C4B_123[2] * s[2] * s[8] + C4B_123[6] * s[1] * s[12];
+      h[6] = +C4B_123[5] * s[0] * s[11] + C4B_123[3] * s[14] * s[2] + C4B_123[0] * s[10] * s[2] + C4B_123[3] * s[1] * s[13] - C4B_123[0] * s[1] * s[9];
+      h[7] = +C4B_123[5] * s[0] * s[12] - C4B_123[3] * s[13] * s[2] - C4B_123[0] * s[10] * s[1] - C4B_123[0] * s[2] * s[9] + C4B_123[3] * s[1] * s[14];
+      h[8] = C4B_123[1] * s[0] * s[3] - C4B_123[2] * (s[2] * s[5] + s[1] * s[4]);
+      h[9] = C4B_123[4] * s[0] * s[4] + C4B_123[1] * s[1] * s[3] - C4B_123[0] * (s[2] * s[7] + s[1] * s[6]);
+      h[10] = C4B_123[4] * s[0] * s[5] + C4B_123[1] * s[2] * s[3] + C4B_123[0] * (s[2] * s[6] - s[1] * s[7]);
+      h[11] = -C4B_123[6] * s[2] * s[5] + C4B_123[5] * s[0] * s[6] + C4B_123[6] * s[1] * s[4];
+      h[12] = C4B_123[6] * (s[2] * s[4] + s[1] * s[5]) + C4B_123[5] * s[0] * s[7];
+      h[13] = C4B_123[3] * (-s[2] * s[7] + s[1] * s[6]);
+      h[14] = C4B_123[3] * (s[2] * s[6] + s[1] * s[7]);
+      return;
+    }
+  }
+  if (L >= 3 && p.has_q_233) {
+    if (L_index++ == target_l) {
+      h[3] = C4B_233[0] * (s[8] * s[8]) + C4B_233[1] * (s[10] * s[10] + s[9] * s[9]) + C4B_233[4] * (-s[13] * s[13] - s[14] * s[14]);
+      h[4] = C4B_233[3] * (s[8] * s[9]) + C4B_233[8] * (s[11] * s[9] + s[10] * s[12]) + C4B_233[9] * (s[12] * s[14] + s[13] * s[11]);
+      h[5] = C4B_233[3] * (s[10] * s[8]) + C4B_233[8] * (s[12] * s[9] - s[10] * s[11]) + C4B_233[9] * (s[11] * s[14] - s[13] * s[12]);
+      h[6] = C4B_233[2] * (-s[10] * s[10] + s[9] * s[9]) + C4B_233[5] * (-s[13] * s[9] - s[10] * s[14]) + C4B_233[7] * (-s[11] * s[8]);
+      h[7] = C4B_233[5] * (-s[14] * s[9] + s[10] * s[13]) + C4B_233[6] * (s[10] * s[9]) + C4B_233[7] * (-s[12] * s[8]);
+      h[8] = 2.0f * C4B_233[0] * s[3] * s[8] + C4B_233[3] * (s[4] * s[9] + s[5] * s[10]) + C4B_233[7] * (-s[6] * s[11] - s[7] * s[12]);
+      h[9] = 2.0f * C4B_233[1] * s[3] * s[9] + 2.0f * C4B_233[2] * s[6] * s[9] + C4B_233[3] * (s[4] * s[8])
+           + C4B_233[5] * (-s[7] * s[14] - s[6] * s[13]) + C4B_233[6] * (s[7] * s[10]) + C4B_233[8] * (s[4] * s[11] + s[5] * s[12]);
+      h[10] = 2.0f * C4B_233[1] * s[3] * s[10] - 2.0f * C4B_233[2] * s[6] * s[10] + C4B_233[3] * (s[5] * s[8])
+           + C4B_233[5] * (-s[6] * s[14] + s[7] * s[13]) + C4B_233[6] * (s[7] * s[9]) + C4B_233[8] * (s[4] * s[12] - s[5] * s[11]);
+      h[11] = C4B_233[7] * (-s[6] * s[8]) + C4B_233[8] * (s[4] * s[9] - s[5] * s[10]) + C4B_233[9] * (s[5] * s[14] + s[4] * s[13]);
+      h[12] = C4B_233[7] * (-s[7] * s[8]) + C4B_233[8] * (s[5] * s[9] + s[4] * s[10]) + C4B_233[9] * (s[4] * s[14] - s[5] * s[13]);
+      h[13] = -2.0f * C4B_233[4] * s[3] * s[13] + C4B_233[5] * (s[7] * s[10] - s[6] * s[9]) + C4B_233[9] * (s[4] * s[11] - s[5] * s[12]);
+      h[14] = -2.0f * C4B_233[4] * s[3] * s[14] + C4B_233[5] * (-s[6] * s[10] - s[7] * s[9]) + C4B_233[9] * (s[4] * s[12] + s[5] * s[11]);
+      return;
+    }
+  }
+  if (L >= 4 && p.has_q_134 && L_index == target_l) {
+    h[0] = C4B_134[1] * s[15] * s[8] + C4B_134[5] * (s[10] * s[17] + s[16] * s[9]) + C4B_134[7] * (s[11] * s[18] + s[12] * s[19]) + C4B_134[8] * (s[13] * s[20] + s[14] * s[21]);
+    h[1] = -C4B_134[0] * s[15] * s[9] + C4B_134[2] * (-s[13] * s[18] - s[14] * s[19]) + C4B_134[3] * (s[10] * s[19] + s[18] * s[9]) + C4B_134[4] * s[16] * s[8] + C4B_134[5] * (-s[11] * s[16] - s[12] * s[17]) + C4B_134[6] * (s[13] * s[22] + s[14] * s[23]) + C4B_134[9] * (s[11] * s[20] + s[12] * s[21]);
+    h[2] = -C4B_134[0] * s[10] * s[15] + C4B_134[2] * (-s[14] * s[18] + s[13] * s[19]) + C4B_134[3] * (-s[10] * s[18] + s[19] * s[9]) + C4B_134[4] * s[17] * s[8] + C4B_134[5] * (-s[12] * s[16] + s[11] * s[17]) + C4B_134[6] * (-s[14] * s[22] + s[13] * s[23]) + C4B_134[9] * (-s[12] * s[20] + s[11] * s[21]);
+    h[8] = C4B_134[1] * s[0] * s[15] + C4B_134[4] * (s[1] * s[16] + s[2] * s[17]);
+    h[9] = -C4B_134[0] * s[1] * s[15] + C4B_134[3] * (s[1] * s[18] + s[2] * s[19]) + C4B_134[5] * s[0] * s[16];
+    h[10] = -C4B_134[0] * s[15] * s[2] + C4B_134[3] * (-s[18] * s[2] + s[1] * s[19]) + C4B_134[5] * s[0] * s[17];
+    h[11] = C4B_134[5] * (-s[1] * s[16] + s[2] * s[17]) + C4B_134[7] * s[0] * s[18] + C4B_134[9] * (s[1] * s[20] + s[2] * s[21]);
+    h[12] = C4B_134[5] * (-s[1] * s[17] - s[2] * s[16]) + C4B_134[7] * s[0] * s[19] + C4B_134[9] * (s[1] * s[21] - s[2] * s[20]);
+    h[13] = C4B_134[2] * (-s[1] * s[18] + s[2] * s[19]) + C4B_134[6] * (s[1] * s[22] + s[2] * s[23]) + C4B_134[8] * s[0] * s[20];
+    h[14] = C4B_134[2] * (-s[1] * s[19] - s[2] * s[18]) + C4B_134[6] * (s[1] * s[23] - s[2] * s[22]) + C4B_134[8] * s[0] * s[21];
+    h[15] = C4B_134[0] * (-s[10] * s[2] - s[1] * s[9]) + C4B_134[1] * s[0] * s[8];
+    h[16] = C4B_134[4] * s[1] * s[8] + C4B_134[5] * (s[0] * s[9] - s[1] * s[11] - s[2] * s[12]);
+    h[17] = C4B_134[4] * s[2] * s[8] + C4B_134[5] * (s[0] * s[10] - s[1] * s[12] + s[2] * s[11]);
+    h[18] = C4B_134[2] * (-s[1] * s[13] - s[2] * s[14]) + C4B_134[3] * (-s[10] * s[2] + s[1] * s[9]) + C4B_134[7] * s[0] * s[11];
+    h[19] = C4B_134[2] * (-s[1] * s[14] + s[2] * s[13]) + C4B_134[3] * (s[1] * s[10] + s[2] * s[9]) + C4B_134[7] * s[0] * s[12];
+    h[20] = C4B_134[8] * s[0] * s[13] + C4B_134[9] * (s[1] * s[11] - s[2] * s[12]);
+    h[21] = C4B_134[8] * s[0] * s[14] + C4B_134[9] * (s[1] * s[12] + s[2] * s[11]);
+    h[22] = C4B_134[6] * (s[1] * s[13] - s[2] * s[14]);
+    h[23] = C4B_134[6] * (s[1] * s[14] + s[2] * s[13]);
+  }
+}
+
+template <int L>
+static __global__ void build_frozen_angular_jacobian_kernel(
+  int N, int dim_nt, int dim_ang, FastKernelSpec p, bool need_vir,
+  const int* inv_type_order, const int* NN_sum, const int* NN, const int* NL, const int* type,
+  const float* x12, const float* y12, const float* z12,
+  const float* edges_cache, const float* edge_geom, const float* C_ang_cm, const float* S_ang,
+  float* J_own, float* J_vir, float* J_edge_ang)
+{
+  constexpr int A = (L + 1) * (L + 1) - 1;
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  const int m = blockIdx.y;
+  if (atom >= N || m >= dim_ang) return;
+
+  const int g = inv_type_order[atom];
+  const int t1 = type[atom];
+  const int N_R = p.n_max_radial + 1;
+  const int N_A = p.n_max_angular + 1;
+  const int K_A = p.basis_size_angular + 1;
+  const int start = NN_sum[atom];
+  const int count = NN[atom];
+  const int l_idx = m / N_A;
+  const int n = m % N_A;
+  const int col = N_R + m;
+
+  float s[A];
+  #pragma unroll
+  for (int a = 0; a < A; ++a) s[a] = S_ang[(size_t(g) * A + a) * N_A + n];
+
+  float D[A];
+  compute_angular_D_for_l<L>(p, l_idx, s, D);
+
+  float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
+
+  for (int j = 0; j < count; ++j) {
+    const int e = start + j;
+    const int other = NL[e];
+    const int t2 = type[other];
+    const float rx = x12[e], ry = y12[e], rz = z12[e];
+
+    float fn[MAX_NUM_N], fnp[MAX_NUM_N], inv;
+    if (edges_cache) {
+      const size_t ebase = size_t(e) * (2 * K_A + 1);
+      for (int k = 0; k < K_A; ++k) {
+        fn[k] = edges_cache[ebase + k];
+        fnp[k] = edges_cache[ebase + K_A + k];
+      }
+      inv = edges_cache[ebase + 2 * K_A];
+    } else {
+      const float d = sqrtf(rx * rx + ry * ry + rz * rz);
+      inv = 1.0f / d;
+      const float rc = 0.5f * (p.rc_angular[t1] + p.rc_angular[t2]);
+      const float rcinv = 1.0f / rc;
+      float fc, fcp;
+      find_fc_and_fcp(rc, rcinv, d, fc, fcp);
+      find_fn_and_fnp(p.basis_size_angular, rcinv, d, fc, fcp, fn, fnp);
+    }
+    const float ux = rx * inv, uy = ry * inv, uz = rz * inv;
+
+    float gn = 0.0f, gnp = 0.0f;
+    const int pair_own = t1 * p.num_types + t2;
+    for (int k = 0; k < K_A; ++k) {
+      const float cvo = C_ang_cm[get_c_index(pair_own, n, k, p.n_max_angular, p.basis_size_angular, 0)];
+      gn = fmaf(fn[k], cvo, gn);
+      gnp = fmaf(fnp[k], cvo, gnp);
+    }
+
+    float p_val = 0.0f, qx = 0.0f, qy = 0.0f, qz = 0.0f;
+    const size_t gbase = size_t(e) * 4 * A;
+    #pragma unroll
+    for (int a = 0; a < A; ++a) {
+      const float da = D[a];
+      p_val = fmaf(da, edge_geom[gbase + a], p_val);
+      qx = fmaf(da, edge_geom[gbase + A + a], qx);
+      qy = fmaf(da, edge_geom[gbase + 2 * A + a], qy);
+      qz = fmaf(da, edge_geom[gbase + 3 * A + a], qz);
+    }
+
+    const float f0 = fmaf(gnp * p_val, ux, gn * qx);
+    const float f1 = fmaf(gnp * p_val, uy, gn * qy);
+    const float f2 = fmaf(gnp * p_val, uz, gn * qz);
+    const size_t je = (size_t(e) * dim_ang + m) * 3;
+    J_edge_ang[je + 0] = f0;
+    J_edge_ang[je + 1] = f1;
+    J_edge_ang[je + 2] = f2;
+
+    if (other != atom) {
+      ox += f0; oy += f1; oz += f2;
+    }
+    if (need_vir) {
+      v0 -= rx * f0; v1 -= ry * f1; v2 -= rz * f2;
+      v3 -= rx * f1; v4 -= ry * f2; v5 -= rz * f0;
+    }
+  }
+
+  const size_t j_base = size_t(atom) * dim_nt + col;
+  J_own[j_base * 3 + 0] = ox;
+  J_own[j_base * 3 + 1] = oy;
+  J_own[j_base * 3 + 2] = oz;
+  if (need_vir) {
+    J_vir[j_base * 6 + 0] = v0;
+    J_vir[j_base * 6 + 1] = v1;
+    J_vir[j_base * 6 + 2] = v2;
+    J_vir[j_base * 6 + 3] = v3;
+    J_vir[j_base * 6 + 4] = v4;
+    J_vir[j_base * 6 + 5] = v5;
+  }
+}
+
+static __global__ void combine_fp_qderiv_kernel(
+  int N, int B, int dim, int dim_nt,
+  const int* type_order, const float* D_real, const float* q_deriv, float* Fp)
+{
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int g = blockIdx.x * 4 + warp;
+  const int cand = blockIdx.y * 32 + lane;
+  if (g >= N || cand >= B) return;
+  const int atom = type_order[g];
+  const float d_val = D_real[size_t(atom) * B + cand];
+  for (int col = 0; col < dim_nt; ++col) {
+    const size_t idx = (size_t(g) * dim + col) * B + cand;
+    Fp[idx] = fmaf(d_val, q_deriv[idx], Fp[idx]);
+  }
+}
+
+template <bool NeedVirial>
+static __global__ void frozen_c_force_kernel(
+  int N, int B, int dim_nt, int N_R, int dim_ang, FastKernelSpec p,
+  const int* inv_type_order,
+  const int* NN_rad_sum, const int* NN_rad, const int* NL_rad, const int* rad_sym,
+  const float* x12_rad, const float* y12_rad, const float* z12_rad,
+  const int* NN_ang_sum, const int* NN_ang, const int* NL_ang, const int* ang_sym, const int* rev_edge_ang,
+  const float* Fp,
+  const float* J_own, const float* J_vir, const float* J_edge_rad, const float* J_edge_ang,
+  float* force, float* virial)
+{
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int atom = blockIdx.x * 4 + warp;
+  const int cand = blockIdx.y * 32 + lane;
+  if (atom >= N || cand >= B) return;
+
+  const int g = inv_type_order[atom];
+  float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
+
+  for (int col = 0; col < dim_nt; ++col) {
+    const float fp = Fp[(size_t(g) * p.dim + col) * B + cand];
+    const size_t j_base = size_t(atom) * dim_nt + col;
+    fx = fmaf(fp, __ldg(&J_own[j_base * 3 + 0]), fx);
+    fy = fmaf(fp, __ldg(&J_own[j_base * 3 + 1]), fy);
+    fz = fmaf(fp, __ldg(&J_own[j_base * 3 + 2]), fz);
+    if (NeedVirial) {
+      v0 = fmaf(fp, __ldg(&J_vir[j_base * 6 + 0]), v0);
+      v1 = fmaf(fp, __ldg(&J_vir[j_base * 6 + 1]), v1);
+      v2 = fmaf(fp, __ldg(&J_vir[j_base * 6 + 2]), v2);
+      v3 = fmaf(fp, __ldg(&J_vir[j_base * 6 + 3]), v3);
+      v4 = fmaf(fp, __ldg(&J_vir[j_base * 6 + 4]), v4);
+      v5 = fmaf(fp, __ldg(&J_vir[j_base * 6 + 5]), v5);
+    }
+  }
+
+  const bool fast_rad = rad_sym && rad_sym[atom];
+  const int r_start = NN_rad_sum[atom];
+  const int r_count = NN_rad[atom];
+  for (int j = 0; j < r_count; ++j) {
+    const int e = r_start + j;
+    const int other = NL_rad[e];
+    if (other == atom) continue;
+    if (fast_rad) {
+      const int g_other = inv_type_order[other];
+      float react = 0.0f;
+      for (int n = 0; n < N_R; ++n) {
+        react = fmaf(__ldg(&J_edge_rad[size_t(e) * N_R + n]), Fp[(size_t(g_other) * p.dim + n) * B + cand], react);
+      }
+      fx = fmaf(react, x12_rad[e], fx);
+      fy = fmaf(react, y12_rad[e], fy);
+      fz = fmaf(react, z12_rad[e], fz);
+    } else {
+      float own = 0.0f;
+      for (int n = 0; n < N_R; ++n) {
+        own = fmaf(__ldg(&J_edge_rad[size_t(e) * N_R + n]), Fp[(size_t(g) * p.dim + n) * B + cand], own);
+      }
+      atomicAdd(&force[(size_t(other) * 3 + 0) * B + cand], -own * x12_rad[e]);
+      atomicAdd(&force[(size_t(other) * 3 + 1) * B + cand], -own * y12_rad[e]);
+      atomicAdd(&force[(size_t(other) * 3 + 2) * B + cand], -own * z12_rad[e]);
+    }
+  }
+
+  const bool fast_ang = ang_sym && ang_sym[atom];
+  const int a_start = NN_ang_sum[atom];
+  const int a_count = NN_ang[atom];
+  for (int j = 0; j < a_count; ++j) {
+    const int e = a_start + j;
+    const int other = NL_ang[e];
+    if (fast_ang) {
+      const int re = rev_edge_ang[e];
+      if (re < 0) continue;
+      const int g_other = inv_type_order[other];
+      for (int m = 0; m < dim_ang; ++m) {
+        const float fp = Fp[(size_t(g_other) * p.dim + N_R + m) * B + cand];
+        const size_t je = (size_t(re) * dim_ang + m) * 3;
+        fx -= fp * __ldg(&J_edge_ang[je + 0]);
+        fy -= fp * __ldg(&J_edge_ang[je + 1]);
+        fz -= fp * __ldg(&J_edge_ang[je + 2]);
+      }
+    } else {
+      if (other == atom) continue;
+      float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+      for (int m = 0; m < dim_ang; ++m) {
+        const float fp = Fp[(size_t(g) * p.dim + N_R + m) * B + cand];
+        const size_t je = (size_t(e) * dim_ang + m) * 3;
+        ox = fmaf(fp, __ldg(&J_edge_ang[je + 0]), ox);
+        oy = fmaf(fp, __ldg(&J_edge_ang[je + 1]), oy);
+        oz = fmaf(fp, __ldg(&J_edge_ang[je + 2]), oz);
+      }
+      atomicAdd(&force[(size_t(other) * 3 + 0) * B + cand], -ox);
+      atomicAdd(&force[(size_t(other) * 3 + 1) * B + cand], -oy);
+      atomicAdd(&force[(size_t(other) * 3 + 2) * B + cand], -oz);
+    }
+  }
+
+  if (fast_rad && fast_ang) {
+    force[(size_t(atom) * 3 + 0) * B + cand] += fx;
+    force[(size_t(atom) * 3 + 1) * B + cand] += fy;
+    force[(size_t(atom) * 3 + 2) * B + cand] += fz;
+  } else {
+    atomicAdd(&force[(size_t(atom) * 3 + 0) * B + cand], fx);
+    atomicAdd(&force[(size_t(atom) * 3 + 1) * B + cand], fy);
+    atomicAdd(&force[(size_t(atom) * 3 + 2) * B + cand], fz);
+  }
+  if (NeedVirial) {
+    virial[(size_t(atom) * 6 + 0) * B + cand] += v0;
+    virial[(size_t(atom) * 6 + 1) * B + cand] += v1;
+    virial[(size_t(atom) * 6 + 2) * B + cand] += v2;
+    virial[(size_t(atom) * 6 + 3) * B + cand] += v3;
+    virial[(size_t(atom) * 6 + 4) * B + cand] += v4;
+    virial[(size_t(atom) * 6 + 5) * B + cand] += v5;
+  }
+}
+
 template <int l_val>
 static __device__ __forceinline__ void fill_Y_and_gradY_l(
   const float* dx, const float* dy, const float* dz,
@@ -2215,6 +2743,22 @@ void NEP_Fast_Engine::release()
   free_vec(elec_energy_); free_vec(elec_virial_);
   free_vec(S_real_); free_vec(S_imag_); free_vec(rec_energy_); free_vec(rec_virial_);
   free_vec(struct_err_); free_vec(struct_etot_); free_vec(loss_tmp_); free_vec(model_loss_);
+  free_vec(Q_frozen_cm_); free_vec(J_own_); free_vec(J_vir_); free_vec(J_edge_rad_); free_vec(J_edge_ang_);
+  frozen_c_dataset_ = nullptr;
+  frozen_c_cache_valid_ = false;
+  frozen_c_cache_has_vir_ = false;
+  frozen_c_cache_version_ = 0;
+  if (frozen_graph_exec_) {
+    cudaGraphExecDestroy(frozen_graph_exec_);
+    frozen_graph_exec_ = nullptr;
+  }
+  if (frozen_graph_) {
+    cudaGraphDestroy(frozen_graph_);
+    frozen_graph_ = nullptr;
+  }
+  frozen_graph_valid_ = false;
+  frozen_c_active_ = false;
+  frozen_c_version_ = 0;
   if (graph_exec_) {
     cudaGraphExecDestroy(graph_exec_);
     graph_exec_ = nullptr;
@@ -2264,6 +2808,65 @@ bool NEP_Fast_Engine::cache_fits(size_t needed, size_t extra_reserve, int device
 #endif
 }
 
+#if !defined(USE_HIP) && !defined(USE_CJ)
+void NEP_Fast_Engine::invalidate_graphs_for(const Dataset* ds)
+{
+  if (graph_valid_ && graph_key_.dataset == ds) {
+    if (graph_exec_) { cudaGraphExecDestroy(graph_exec_); graph_exec_ = nullptr; }
+    if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
+    graph_valid_ = false;
+  }
+  if (frozen_graph_valid_ && frozen_graph_key_.dataset == ds) {
+    if (frozen_graph_exec_) { cudaGraphExecDestroy(frozen_graph_exec_); frozen_graph_exec_ = nullptr; }
+    if (frozen_graph_) { cudaGraphDestroy(frozen_graph_); frozen_graph_ = nullptr; }
+    frozen_graph_valid_ = false;
+  }
+  if (frozen_c_cache_valid_ && frozen_c_dataset_ == ds) {
+    frozen_c_cache_valid_ = false;
+    frozen_c_dataset_ = nullptr;
+  }
+}
+
+bool NEP_Fast_Engine::ensure_vram_for(size_t needed, size_t extra_reserve, const BatchCache* pinned)
+{
+  if (cache_fits(needed, extra_reserve, 0)) return true;
+
+  // Tier 1: drop optional angular edge caches from LRU BatchCaches first
+  while (!cache_fits(needed, extra_reserve, 0)) {
+    BatchCache* victim = nullptr;
+    for (auto& c : caches_) {
+      if (c.get() == pinned) continue;
+      if (!c->has_angular_geom && !c->has_angular_edges) continue;
+      if (!victim || c->last_used_step < victim->last_used_step) {
+        victim = c.get();
+      }
+    }
+    if (!victim) break;
+    free_vec(victim->angular_edge_geom);
+    free_vec(victim->angular_edges);
+    victim->has_angular_geom = false;
+    victim->has_angular_edges = false;
+    invalidate_graphs_for(victim->dataset);
+  }
+
+  // Tier 2: evict entire LRU BatchCache entries if still needed
+  while (!cache_fits(needed, extra_reserve, 0)) {
+    auto victim_it = caches_.end();
+    for (auto it = caches_.begin(); it != caches_.end(); ++it) {
+      if (it->get() == pinned) continue;
+      if (victim_it == caches_.end() || (*it)->last_used_step < (*victim_it)->last_used_step) {
+        victim_it = it;
+      }
+    }
+    if (victim_it == caches_.end()) break;
+    invalidate_graphs_for((*victim_it)->dataset);
+    caches_.erase(victim_it);
+  }
+
+  return cache_fits(needed, extra_reserve, 0);
+}
+#endif
+
 bool NEP_Fast_Engine::initialize(const NEP_Fast_Model_Spec& spec, int max_atoms, int max_configs)
 {
 #if defined(USE_HIP) || defined(USE_CJ)
@@ -2283,7 +2886,12 @@ bool NEP_Fast_Engine::initialize(const NEP_Fast_Model_Spec& spec, int max_atoms,
     cublas_ = nullptr;
     return false;
   }
-  cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
+  const char* tf32_env = std::getenv("GPUMD_NEP_TF32");
+  if (tf32_env && std::strcmp(tf32_env, "1") == 0) {
+    cublasSetMathMode(cublas_, CUBLAS_TF32_TENSOR_OP_MATH);
+  } else {
+    cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
+  }
   CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   CHECK(cudaEventCreateWithFlags(&start_event_, cudaEventDisableTiming));
   CHECK(cudaEventCreateWithFlags(&done_event_, cudaEventDisableTiming));
@@ -2292,12 +2900,16 @@ bool NEP_Fast_Engine::initialize(const NEP_Fast_Model_Spec& spec, int max_atoms,
     return false;
   }
 
+  size_t free_bytes = 0, total_bytes = 0;
+  CHECK(gpuMemGetInfo(&free_bytes, &total_bytes));
+  const int max_B = (total_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 64 : 32;
+
   int req_B = spec_.population_size;
   if (const char* env = std::getenv("GPUMD_NEP_BATCH_WIDTH")) {
     const int v = std::atoi(env);
     if (v > 0) req_B = std::min(req_B, v);
   }
-  req_B = std::min(req_B, 32);
+  req_B = std::min(req_B, max_B);
 
   int chosen = 0;
   for (int b = req_B; b >= 4; b = (b > 32 ? 32 : (b > 16 ? 16 : (b > 8 ? 8 : (b > 4 ? 4 : 0))))) {
@@ -2354,7 +2966,10 @@ bool NEP_Fast_Engine::allocate_workspace(int B)
     (spec_.is_charge ? (N * 3 * B + Nc * 6 * B) : 0);
   size_t doubles = N * B + Nc * B * (spec_.is_charge ? 3 : 2) + B;
   size_t bytes = floats * sizeof(float) + doubles * sizeof(double);
-  if (!cache_fits(bytes, 0, 0)) return false;
+  size_t free_bytes = 0, total_bytes = 0;
+  if (gpuMemGetInfo(&free_bytes, &total_bytes) != gpuSuccess) return false;
+  const size_t extra_reserve = (B > 4) ? (total_bytes / 3) : 0;
+  if (!cache_fits(bytes, extra_reserve, 0)) return false;
 
   bool ok =
     C_rad_packed_.try_allocate(T * T * K_R * N_R * B) &&
@@ -2577,10 +3192,14 @@ void NEP_Fast_Engine::build_greens_cache(BatchCache& cache, Dataset& dataset)
 NEP_Fast_Engine::BatchCache* NEP_Fast_Engine::get_or_build_cache(Dataset& dataset, const float*)
 {
   for (auto& c : caches_) {
-    if (c->dataset == &dataset) return c.get();
+    if (c->dataset == &dataset) {
+      c->last_used_step = ++cache_access_counter_;
+      return c.get();
+    }
   }
   QnepProfileScope scope("cache_build");
   std::unique_ptr<BatchCache> cache(new BatchCache);
+  cache->last_used_step = ++cache_access_counter_;
   cache->dataset = &dataset;
   cache->N = dataset.N;
   cache->Nc = dataset.Nc;
@@ -2607,6 +3226,19 @@ NEP_Fast_Engine::BatchCache* NEP_Fast_Engine::get_or_build_cache(Dataset& datase
   cache->type_order.copy_from_host(h_order.data());
   cache->inv_type_order.resize(dataset.N);
   cache->inv_type_order.copy_from_host(h_inv.data());
+
+  // Ensure VRAM budget before allocating essential neighbor & descriptor caches
+  const FastKernelSpec kspec = to_kernel_spec(spec_);
+  const size_t K_R = size_t(spec_.basis_size_radial + 1);
+  const size_t K_A = size_t(spec_.basis_size_angular + 1);
+  const size_t A = size_t((spec_.L_max + 1) * (spec_.L_max + 1) - 1);
+  const size_t rad_width = size_t(spec_.num_types) * K_R;
+  const size_t ang_width = size_t(spec_.num_types) * K_A;
+  const size_t essential_bytes =
+    size_t(dataset.total_NN_radial + dataset.total_NN_angular) * 4 * sizeof(float) +
+    size_t(dataset.N) * (rad_width * 10 + A * ang_width + 20) * sizeof(float) +
+    size_t(dataset.total_NN_radial) * K_R * sizeof(float);
+  ensure_vram_for(essential_bytes, 64ULL * 1024ULL * 1024ULL, nullptr);
 
   // Build neighbor list
   NEP_Parameters dummy_para;
@@ -2658,13 +3290,6 @@ NEP_Fast_Engine::BatchCache* NEP_Fast_Engine::get_or_build_cache(Dataset& datase
   }
 
   // Allocate & build radial cache
-  const FastKernelSpec kspec = to_kernel_spec(spec_);
-  const size_t K_R = size_t(spec_.basis_size_radial + 1);
-  const size_t K_A = size_t(spec_.basis_size_angular + 1);
-  const size_t A = size_t((spec_.L_max + 1) * (spec_.L_max + 1) - 1);
-  const size_t rad_width = size_t(spec_.num_types) * K_R;
-  const size_t ang_width = size_t(spec_.num_types) * K_A;
-
   cache->M_rad.resize(spec_.num_types);
   cache->M_ang.resize(spec_.num_types);
   std::vector<float*> h_m_rad_ptrs(spec_.num_types, nullptr), h_m_ang_ptrs(spec_.num_types, nullptr);
@@ -2683,7 +3308,7 @@ NEP_Fast_Engine::BatchCache* NEP_Fast_Engine::get_or_build_cache(Dataset& datase
   }
 
   const size_t ang_edge_floats = std::max(size_t(1), size_t(dataset.total_NN_angular)) * (2 * K_A + 1);
-  if (cache_fits(ang_edge_floats * sizeof(float), 32ULL * 1024ULL * 1024ULL, 0) &&
+  if (cache_fits(ang_edge_floats * sizeof(float), 64ULL * 1024ULL * 1024ULL, 0) &&
       cache->angular_edges.try_allocate(ang_edge_floats)) {
     cache->has_angular_edges = true;
   }
@@ -2757,6 +3382,123 @@ NEP_Fast_Engine::BatchCache* NEP_Fast_Engine::get_or_build_cache(Dataset& datase
   caches_.push_back(std::move(cache));
   return ptr;
 }
+
+bool NEP_Fast_Engine::build_frozen_c_cache(
+  BatchCache& cache,
+  Dataset& dataset,
+  const float* temperature_gpu,
+  const float* q_scaler_gpu,
+  const float* gpu_population,
+  bool need_vir)
+{
+  if (dataset.total_NN_angular > 0 && !cache.has_angular_geom) return false;
+  QnepProfileScope prof("frozen_c_cache");
+
+  const int N = dataset.N;
+  const int T = spec_.num_types;
+  const int N_R = spec_.n_max_radial + 1;
+  const int K_R = spec_.basis_size_radial + 1;
+  const int N_A = spec_.n_max_angular + 1;
+  const int K_A = spec_.basis_size_angular + 1;
+  const int A = (spec_.L_max + 1) * (spec_.L_max + 1) - 1;
+  const int dim_ang = spec_.num_L * N_A;
+  const int dim_nt = N_R + dim_ang;
+  const size_t N_pad = size_t(N) + 32 * size_t(T);
+
+  const size_t q_floats = N_pad * size_t(spec_.dim);
+  const size_t j_own_floats = size_t(N) * dim_nt * 3;
+  const size_t j_vir_floats = need_vir ? (size_t(N) * dim_nt * 6) : 0;
+  const size_t j_rad_floats = std::max(size_t(1), size_t(dataset.total_NN_radial)) * N_R;
+  const size_t j_ang_floats = std::max(size_t(1), size_t(dataset.total_NN_angular)) * dim_ang * 3;
+
+  const size_t need_floats =
+    (Q_frozen_cm_.size() < q_floats ? q_floats : 0) +
+    (J_own_.size() < j_own_floats ? j_own_floats : 0) +
+    (need_vir && J_vir_.size() < j_vir_floats ? j_vir_floats : 0) +
+    (J_edge_rad_.size() < j_rad_floats ? j_rad_floats : 0) +
+    (J_edge_ang_.size() < j_ang_floats ? j_ang_floats : 0);
+  if (need_floats > 0 && !ensure_vram_for(need_floats * sizeof(float), 64ULL * 1024ULL * 1024ULL, &cache)) {
+    return false;
+  }
+  if (!Q_frozen_cm_.try_allocate(q_floats) ||
+      !J_own_.try_allocate(j_own_floats) ||
+      (need_vir && !J_vir_.try_allocate(j_vir_floats)) ||
+      !J_edge_rad_.try_allocate(j_rad_floats) ||
+      !J_edge_ang_.try_allocate(j_ang_floats)) {
+    return false;
+  }
+
+  const FastKernelSpec kspec = to_kernel_spec(spec_);
+  const float one = 1.0f, zero = 0.0f;
+  cublasSetStream(cublas_, 0);
+
+  // Pack candidate 0's c parameters with B = 1
+  pack_candidates_kernel<<<(spec_.number_of_variables + 255) / 256, 256>>>(
+    1, kspec, gpu_population,
+    C_rad_packed_.data(), C_ang_packed_.data(),
+    C_rad_cm_.data(), C_ang_cm_.data(),
+    ann_W0_.data(), ann_b0_.data(), ann_W1_.data(), ann_b1_.data(),
+    spec_.num_hidden_layers == 2 ? ann_W2_.data() : nullptr,
+    spec_.num_hidden_layers == 2 ? ann_b2_.data() : nullptr);
+  GPU_CHECK_KERNEL
+
+  // Compute B = 1 radial and angular descriptor sums into Q_rad_ / S_ang_
+  const size_t c_rad_t_stride = size_t(T * K_R) * size_t(N_R);
+  const size_t c_ang_t_stride = size_t(T * K_A) * size_t(N_A);
+  for (int t = 0; t < T; ++t) {
+    const int nt = cache.type_offsets_cpu[t + 1] - cache.type_offsets_cpu[t];
+    if (nt == 0) continue;
+    const int g0 = cache.type_offsets_cpu[t];
+    cublasSgemm(cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+      N_R, nt, T * K_R, &one,
+      C_rad_packed_.data() + size_t(t) * c_rad_t_stride, N_R,
+      cache.M_rad[t].data(), T * K_R, &zero,
+      Q_rad_.data() + size_t(g0) * N_R, N_R);
+    cublasSgemm(cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+      N_A, nt * A, T * K_A, &one,
+      C_ang_packed_.data() + size_t(t) * c_ang_t_stride, N_A,
+      cache.M_ang[t].data(), T * K_A, &zero,
+      S_ang_.data() + size_t(g0) * A * N_A, N_A);
+  }
+
+  const int ngrid = (N + 127) / 128;
+  if (spec_.L_max == 1) build_frozen_Q_cm_kernel<1><<<ngrid, 128>>>(N, kspec, cache.type_order.data(), dataset.type.data(), cache.type_offsets_gpu.data(), Q_rad_.data(), S_ang_.data(), q_scaler_gpu, temperature_gpu, Q_frozen_cm_.data());
+  else if (spec_.L_max == 2) build_frozen_Q_cm_kernel<2><<<ngrid, 128>>>(N, kspec, cache.type_order.data(), dataset.type.data(), cache.type_offsets_gpu.data(), Q_rad_.data(), S_ang_.data(), q_scaler_gpu, temperature_gpu, Q_frozen_cm_.data());
+  else if (spec_.L_max == 3) build_frozen_Q_cm_kernel<3><<<ngrid, 128>>>(N, kspec, cache.type_order.data(), dataset.type.data(), cache.type_offsets_gpu.data(), Q_rad_.data(), S_ang_.data(), q_scaler_gpu, temperature_gpu, Q_frozen_cm_.data());
+  else build_frozen_Q_cm_kernel<4><<<ngrid, 128>>>(N, kspec, cache.type_order.data(), dataset.type.data(), cache.type_offsets_gpu.data(), Q_rad_.data(), S_ang_.data(), q_scaler_gpu, temperature_gpu, Q_frozen_cm_.data());
+  GPU_CHECK_KERNEL
+
+  build_frozen_radial_jacobian_kernel<<<ngrid, 128>>>(
+    N, dim_nt, kspec, need_vir,
+    dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache.neighbor->NL_radial.data(),
+    dataset.type.data(), cache.radial_symmetric_atom.data(),
+    C_rad_cm_.data(), cache.R_own.data(), cache.V_rad.data(), cache.radial_fnp_over_d.data(),
+    J_own_.data(), need_vir ? J_vir_.data() : nullptr, J_edge_rad_.data());
+  GPU_CHECK_KERNEL
+
+  if (dataset.total_NN_angular > 0) {
+    const float* ecache = cache.has_angular_edges ? cache.angular_edges.data() : nullptr;
+#define FROZEN_ANG_JAC(L) build_frozen_angular_jacobian_kernel<L><<<dim3(ngrid, dim_ang), 128>>>( \
+      N, dim_nt, dim_ang, kspec, need_vir, \
+      cache.inv_type_order.data(), dataset.NN_angular_sum.data(), dataset.NN_angular.data(), \
+      cache.neighbor->NL_angular.data(), dataset.type.data(), \
+      cache.neighbor->x12_angular.data(), cache.neighbor->y12_angular.data(), cache.neighbor->z12_angular.data(), \
+      ecache, cache.angular_edge_geom.data(), C_ang_cm_.data(), S_ang_.data(), \
+      J_own_.data(), need_vir ? J_vir_.data() : nullptr, J_edge_ang_.data())
+    if (spec_.L_max == 1) FROZEN_ANG_JAC(1);
+    else if (spec_.L_max == 2) FROZEN_ANG_JAC(2);
+    else if (spec_.L_max == 3) FROZEN_ANG_JAC(3);
+    else FROZEN_ANG_JAC(4);
+#undef FROZEN_ANG_JAC
+    GPU_CHECK_KERNEL
+  }
+
+  frozen_c_dataset_ = &dataset;
+  frozen_c_cache_valid_ = true;
+  frozen_c_cache_has_vir_ = need_vir;
+  frozen_c_cache_version_ = frozen_c_version_;
+  return true;
+}
 #endif
 
 void NEP_Fast_Engine::evaluate_batch(
@@ -2788,18 +3530,6 @@ void NEP_Fast_Engine::evaluate_batch(
   const int A = (spec_.L_max + 1) * (spec_.L_max + 1) - 1;
   const float one = 1.0f, zero = 0.0f;
 
-  // Pre-allocate f_edge_ before graph capture
-  const int max_B = std::min(batch_width_, spec_.population_size);
-  if (dataset.total_NN_angular > 0) {
-    const size_t max_f_edge_elems = size_t(dataset.total_NN_angular) * 3 * max_B;
-    if (f_edge_.size() < max_f_edge_elems &&
-        cache_fits(max_f_edge_elems * sizeof(float), 32ULL * 1024ULL * 1024ULL, 0)) {
-      f_edge_.try_allocate(max_f_edge_elems);
-    }
-  }
-  const bool has_f_edge = (dataset.total_NN_angular == 0) ||
-    (f_edge_.size() >= size_t(dataset.total_NN_angular) * 3 * max_B);
-
   // Pre-fetch ediff device cache before graph capture
   int ediff_groups = 0;
   const int* ediff_offsets = nullptr;
@@ -2814,6 +3544,34 @@ void NEP_Fast_Engine::evaluate_batch(
       ediff_coefficients, ediff_references, ediff_weights) && ediff_groups > 0;
   }
 
+  const bool need_vir = cache->need_virial || capture_first_candidate;
+  if (frozen_c_active_) {
+    const bool cache_ok = frozen_c_cache_valid_ &&
+      frozen_c_dataset_ == &dataset &&
+      frozen_c_cache_version_ == frozen_c_version_ &&
+      (!need_vir || frozen_c_cache_has_vir_);
+    if (!cache_ok) {
+      build_frozen_c_cache(*cache, dataset, temperature_gpu, q_scaler_gpu, gpu_population, need_vir);
+    }
+  }
+  const bool use_frozen = frozen_c_active_ && frozen_c_cache_valid_ &&
+    frozen_c_dataset_ == &dataset &&
+    frozen_c_cache_version_ == frozen_c_version_ &&
+    (!need_vir || frozen_c_cache_has_vir_);
+
+  // Pre-allocate f_edge_ before graph capture (not needed on frozen-c path)
+  const int max_B = std::min(batch_width_, spec_.population_size);
+  if (!use_frozen && dataset.total_NN_angular > 0) {
+    const size_t max_f_edge_elems = size_t(dataset.total_NN_angular) * 3 * max_B;
+    if (f_edge_.size() < max_f_edge_elems &&
+        cache_fits(max_f_edge_elems * sizeof(float), 64ULL * 1024ULL * 1024ULL, 0)) {
+      f_edge_.try_allocate(max_f_edge_elems);
+    }
+  }
+  const bool has_f_edge = !use_frozen && (
+    (dataset.total_NN_angular == 0) ||
+    (f_edge_.size() >= size_t(dataset.total_NN_angular) * 3 * max_B));
+
   const char* cg_env = std::getenv("GPUMD_NEP_CUDA_GRAPH");
   const bool cg_enabled = !(cg_env && std::strcmp(cg_env, "0") == 0);
   const bool use_graph = cg_enabled && !capture_first_candidate && !QnepProfile::instance().is_active();
@@ -2824,24 +3582,29 @@ void NEP_Fast_Engine::evaluate_batch(
     temperature_gpu, q_scaler_gpu, gpu_population, gpu_energy_shift,
     batch_width_, has_f_edge};
 
+  cudaGraph_t* g_ptr = use_frozen ? &frozen_graph_ : &graph_;
+  cudaGraphExec_t* gexec_ptr = use_frozen ? &frozen_graph_exec_ : &graph_exec_;
+  GraphKey* gkey_ptr = use_frozen ? &frozen_graph_key_ : &graph_key_;
+  bool* gvalid_ptr = use_frozen ? &frozen_graph_valid_ : &graph_valid_;
+
   if (use_graph) {
     CHECK(cudaEventRecord(start_event_, 0));
     CHECK(cudaStreamWaitEvent(stream_, start_event_, 0));
-    if (graph_valid_ && graph_key_ == key) {
-      CHECK(cudaGraphLaunch(graph_exec_, stream_));
+    if (*gvalid_ptr && *gkey_ptr == key) {
+      CHECK(cudaGraphLaunch(*gexec_ptr, stream_));
       CHECK(cudaEventRecord(done_event_, stream_));
       CHECK(cudaStreamWaitEvent(0, done_event_, 0));
       return;
     }
-    if (graph_exec_) {
-      cudaGraphExecDestroy(graph_exec_);
-      graph_exec_ = nullptr;
+    if (*gexec_ptr) {
+      cudaGraphExecDestroy(*gexec_ptr);
+      *gexec_ptr = nullptr;
     }
-    if (graph_) {
-      cudaGraphDestroy(graph_);
-      graph_ = nullptr;
+    if (*g_ptr) {
+      cudaGraphDestroy(*g_ptr);
+      *g_ptr = nullptr;
     }
-    graph_valid_ = false;
+    *gvalid_ptr = false;
     CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
   }
 
@@ -2852,6 +3615,125 @@ void NEP_Fast_Engine::evaluate_batch(
     const int B = std::min(batch_width_, spec_.population_size - p0);
     const float* pop_slice = gpu_population + size_t(p0) * spec_.number_of_variables;
 
+    if (use_frozen) {
+      // 1. Pack ANN parameters only
+      {
+        const int total = B * spec_.number_of_variables_ann;
+        pack_ann_only_kernel<<<(total + 255) / 256, 256, 0, active_stream>>>(
+          B, kspec, pop_slice,
+          ann_W0_.data(), ann_b0_.data(), ann_W1_.data(), ann_b1_.data(),
+          spec_.num_hidden_layers == 2 ? ann_W2_.data() : nullptr,
+          spec_.num_hidden_layers == 2 ? ann_b2_.data() : nullptr);
+        GPU_CHECK_KERNEL
+      }
+
+      // 2-3. Frozen-c Batched ANN (single cublasSgemm for layer 0 across all B candidates)
+      {
+        QnepProfileScope prof("ann");
+        const int dim = spec_.dim;
+        const int neu1 = spec_.num_neurons1;
+        const int neu2 = spec_.num_neurons2;
+        const int n_out = spec_.is_charge ? 2 : 1;
+        const size_t N_pad = size_t(N) + 32 * size_t(spec_.num_types);
+        size_t q1_off = 0, q_off = 0, z1_off = 0, z2_off = 0, x1_off = 0;
+        for (int t = 0; t < spec_.num_types; ++t) {
+          const int nt = cache->type_offsets_cpu[t + 1] - cache->type_offsets_cpu[t];
+          if (nt == 0) continue;
+          const int ld_nt = ((nt + 31) / 32) * 32;
+          const int g0 = cache->type_offsets_cpu[t];
+          const float* Q_frozen_t = Q_frozen_cm_.data() + q1_off;
+          float* Q_t = Q_cm_.data() + q_off;
+          float* Z1_t = Z1_cm_.data() + z1_off;
+          const float* W0_t = ann_W0_.data() + size_t(t) * B * neu1 * dim;
+          const float* b0_t = ann_b0_.data() + size_t(t) * B * neu1;
+
+          // Z1_t [nt, neu1*B] = Q_frozen_t [nt, dim] * W0_t [dim, neu1*B]
+          cublasSgemm(
+            cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+            nt, neu1 * B, dim,
+            &one,
+            Q_frozen_t, ld_nt,
+            W0_t, dim,
+            &zero,
+            Z1_t, ld_nt);
+
+          const dim3 tgrid((nt + 31) / 32, (B + 31) / 32, dim);
+          const dim3 tblock(32, 8);
+          const dim3 agrid((nt + 127) / 128, B);
+          if (spec_.num_hidden_layers == 2) {
+            float* Z2_t = Z2_cm_.data() + z2_off;
+            float* X1_t = Z2_cm_.data() + N_pad * neu2 * B + x1_off;
+            const float* W1_t = ann_W1_.data() + size_t(t) * B * neu2 * neu1;
+            const float* b1_t = ann_b1_.data() + size_t(t) * B * neu2;
+            const float* W2_t = ann_W2_.data() + size_t(t) * B * neu2;
+
+            ann_act_tanh_bias_batched<<<agrid, 128, 0, active_stream>>>(nt, ld_nt, B, neu1, b0_t, Z1_t, X1_t);
+            cublasSgemmStridedBatched(
+              cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+              nt, neu2, neu1,
+              &one,
+              X1_t, ld_nt, static_cast<long long>(ld_nt) * neu1,
+              W1_t, neu1, static_cast<long long>(neu1) * neu2,
+              &zero,
+              Z2_t, ld_nt, static_cast<long long>(ld_nt) * neu2,
+              B);
+            ann_act_2layer_out_batched<<<agrid, 128, 0, active_stream>>>(
+              g0, nt, ld_nt, B, neu2, cache->type_order.data(), b1_t, W2_t, ann_b2_.data(),
+              Z2_t, energy_.data());
+            cublasSgemmStridedBatched(
+              cublas_, CUBLAS_OP_N, CUBLAS_OP_T,
+              nt, neu1, neu2,
+              &one,
+              Z2_t, ld_nt, static_cast<long long>(ld_nt) * neu2,
+              W1_t, neu1, static_cast<long long>(neu1) * neu2,
+              &zero,
+              Z1_t, ld_nt, static_cast<long long>(ld_nt) * neu1,
+              B);
+            ann_mul_tanh_deriv_batched<<<agrid, 128, 0, active_stream>>>(nt, ld_nt, B, neu1, X1_t, Z1_t);
+          } else {
+            float* dq_t = spec_.is_charge ? (Z2_cm_.data() + z1_off) : nullptr;
+            const float* W1_t = ann_W1_.data() + size_t(t) * B * n_out * neu1;
+            ann_act_one_layer_batched<<<agrid, 128, 0, active_stream>>>(
+              g0, nt, ld_nt, B, neu1, spec_.is_charge, cache->type_order.data(),
+              b0_t, W1_t, ann_b1_.data(), Z1_t, dq_t,
+              energy_.data(), spec_.is_charge ? charge_raw_.data() : nullptr);
+            if (spec_.is_charge) {
+              float* q_cm_t = q_deriv_cm_.data() + q_off;
+              cublasSgemmStridedBatched(
+                cublas_, CUBLAS_OP_N, CUBLAS_OP_T,
+                nt, dim, neu1,
+                &one,
+                dq_t, ld_nt, static_cast<long long>(ld_nt) * neu1,
+                W0_t, dim, static_cast<long long>(dim) * neu1,
+                &zero,
+                q_cm_t, ld_nt, static_cast<long long>(ld_nt) * dim,
+                B);
+              transpose_Fp_from_cm_kernel<<<tgrid, tblock, 0, active_stream>>>(
+                g0, nt, ld_nt, B, dim, q_scaler_gpu, q_cm_t, q_deriv_.data());
+            }
+          }
+
+          cublasSgemmStridedBatched(
+            cublas_, CUBLAS_OP_N, CUBLAS_OP_T,
+            nt, dim, neu1,
+            &one,
+            Z1_t, ld_nt, static_cast<long long>(ld_nt) * neu1,
+            W0_t, dim, static_cast<long long>(dim) * neu1,
+            &zero,
+            Q_t, ld_nt, static_cast<long long>(ld_nt) * dim,
+            B);
+          transpose_Fp_from_cm_kernel<<<tgrid, tblock, 0, active_stream>>>(
+            g0, nt, ld_nt, B, dim, q_scaler_gpu, Q_t, Fp_.data());
+
+          q1_off += size_t(ld_nt) * dim;
+          q_off  += size_t(ld_nt) * dim * B;
+          z1_off += size_t(ld_nt) * neu1 * B;
+          z2_off += size_t(ld_nt) * neu2 * B;
+          x1_off += size_t(ld_nt) * neu1 * B;
+        }
+        GPU_CHECK_KERNEL
+      }
+    } else {
     // 1. Pack parameters
     {
       const int total = B * spec_.number_of_variables;
@@ -3014,9 +3896,9 @@ void NEP_Fast_Engine::evaluate_batch(
       }
       GPU_CHECK_KERNEL
     }
+    } // end if (!use_frozen)
 
     // Zero forces & virials
-    const bool need_vir = cache->need_virial || capture_first_candidate;
     CHECK(cudaMemsetAsync(force_.data(), 0, size_t(N) * 3 * B * sizeof(float), active_stream));
     if (need_vir) {
       CHECK(cudaMemsetAsync(virial_.data(), 0, size_t(N) * 6 * B * sizeof(float), active_stream));
@@ -3078,6 +3960,36 @@ void NEP_Fast_Engine::evaluate_batch(
       }
     }
 
+    if (use_frozen) {
+      const dim3 grid((N + 3) / 4, (B + 31) / 32);
+      const int dim_ang = spec_.num_L * N_A;
+      const int dim_nt = N_R + dim_ang;
+      if (spec_.is_charge) {
+        combine_fp_qderiv_kernel<<<grid, 128, 0, active_stream>>>(
+          N, B, spec_.dim, dim_nt, cache->type_order.data(), D_real_.data(), q_deriv_.data(), Fp_.data());
+      }
+      {
+        QnepProfileScope prof("force_frozen_c");
+        if (need_vir) {
+          frozen_c_force_kernel<true><<<grid, 128, 0, active_stream>>>(
+            N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(),
+            dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(),
+            cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(),
+            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(), cache->angular_reverse_edge.data(),
+            Fp_.data(), J_own_.data(), J_vir_.data(), J_edge_rad_.data(), J_edge_ang_.data(),
+            force_.data(), virial_.data());
+        } else {
+          frozen_c_force_kernel<false><<<grid, 128, 0, active_stream>>>(
+            N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(),
+            dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(),
+            cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(),
+            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(), cache->angular_reverse_edge.data(),
+            Fp_.data(), J_own_.data(), nullptr, J_edge_rad_.data(), J_edge_ang_.data(),
+            force_.data(), virial_.data());
+        }
+        GPU_CHECK_KERNEL
+      }
+    } else {
     // 5. Radial Forces & Virials
     {
       QnepProfileScope prof("force_radial");
@@ -3212,6 +4124,7 @@ void NEP_Fast_Engine::evaluate_batch(
         }
       }
     }
+    } // end if (!use_frozen)
 
     // 7. Cached ZBL
     if (cache->has_zbl) {
@@ -3333,11 +4246,11 @@ void NEP_Fast_Engine::evaluate_batch(
   }
 
   if (use_graph) {
-    CHECK(cudaStreamEndCapture(stream_, &graph_));
-    CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
-    graph_key_ = key;
-    graph_valid_ = true;
-    CHECK(cudaGraphLaunch(graph_exec_, stream_));
+    CHECK(cudaStreamEndCapture(stream_, g_ptr));
+    CHECK(cudaGraphInstantiate(gexec_ptr, *g_ptr, nullptr, nullptr, 0));
+    *gkey_ptr = key;
+    *gvalid_ptr = true;
+    CHECK(cudaGraphLaunch(*gexec_ptr, stream_));
     CHECK(cudaEventRecord(done_event_, stream_));
     CHECK(cudaStreamWaitEvent(0, done_event_, 0));
   }

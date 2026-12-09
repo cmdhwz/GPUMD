@@ -47,6 +47,7 @@ public:
   void report_alternative(Parameters& para, int generation, float* values, const char* filename);
   void get_save_potential_label(Parameters& para, const int generation, std::string& filename);
   int select_batch(int generation) const;
+  int get_num_batches() const { return num_batches; }
   void read_device_best(const Parameters& para, int best, double& total);
   bool uses_device_fitness() const { return device_fitness; }
   double* device_fitness_total() { return gpu_fitness_total->data(); }

@@ -55,6 +55,8 @@ public:
   virtual bool configure_device_loss(bool requested) { return false; }
   virtual void accumulate_device_fitness(double* fitness_total) {}
   virtual void set_generation(int generation, int batch) {}
+  virtual int frozen_descriptor_start_index() const { return -1; }
+  virtual void set_frozen_descriptor_step(bool frozen, unsigned long long descriptor_version) {}
   virtual bool comparison_selected() const { return false; }
   virtual void compare_fitness(int batch, const float* population, const float* gpu_population, const double* gpu_total,
     const double* base, std::vector<int>& reference_index) {}

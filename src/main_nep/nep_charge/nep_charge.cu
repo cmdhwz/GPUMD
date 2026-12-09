@@ -4184,6 +4184,16 @@ void NEP_Charge::set_generation(int generation, int batch)
   }
 }
 
+int NEP_Charge::frozen_descriptor_start_index() const
+{
+  return fast_engine_.is_initialized() ? model_parameters->number_of_variables_ann : -1;
+}
+
+void NEP_Charge::set_frozen_descriptor_step(bool frozen, unsigned long long descriptor_version)
+{
+  fast_engine_.set_frozen_c_step(frozen, descriptor_version);
+}
+
 void NEP_Charge::compare_fitness(int batch, const float* population, const float* gpu_population, const double* gpu_total,
   const double* base, std::vector<int>& reference_index)
 {

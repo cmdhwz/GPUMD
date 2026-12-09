@@ -67,9 +67,9 @@ protected:
 
   void initialize_rng(const int seed);
   void calculate_utility();
-  void create_population();
+  void create_population(int active_vars = -1);
   void sort_population(Parameters& para);
-  void update_mu_and_sigma(bool device_index = false);
-  void compare_update(const std::vector<int>& reference_index, int generation);
+  void update_mu_and_sigma(bool device_index = false, int active_vars = -1);
+  void compare_update(const std::vector<int>& reference_index, int generation, int active_vars = -1);
   void output_mu_and_sigma(Parameters& para, const char* filename, bool log_sigma = false);
 };

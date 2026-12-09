@@ -144,7 +144,15 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
   const bool profile_enabled = QnepProfile::instance().is_enabled();
   const int cold_batch = profile_enabled && maximum_generation > 0 ? fitness_function->select_batch(0) : -1;
   bool warm_sampled = false;
+  int frozen_c_interval = (fitness_function->get_num_batches() <= 1) ? 20 : 1;
+  if (const char* env = std::getenv("GPUMD_NEP_FROZEN_C_INTERVAL")) {
+    frozen_c_interval = std::atoi(env);
+  }
+  unsigned long long c_version = 1;
   for (int n = 0; n < maximum_generation; ++n) {
+    const int frozen_c_start = (n > 0) ? potential.frozen_descriptor_start_index() : -1;
+    const bool freeze_c = (frozen_c_start > 0 && frozen_c_interval > 1 && (n % frozen_c_interval != 0));
+    const int active_vars = freeze_c ? frozen_c_start : number_of_variables;
     const bool sample = profile_enabled &&
       (n == 0 || (!warm_sampled && fitness_function->select_batch(n) == cold_batch && potential.profile_batch_ready(cold_batch)));
     if (sample) {
@@ -152,8 +160,9 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
       if (n > 0) warm_sampled = true;
     }
     if (sample) CHECK(gpuSetDevice(0));
-    { QnepProfileScope profile_population("population"); create_population(); }
+    { QnepProfileScope profile_population("population"); create_population(active_vars); }
     potential.set_population_mean(gpu_mu.data());
+    potential.set_frozen_descriptor_step(freeze_c, c_version);
     fitness_function->compute(
       n,
       para,
@@ -220,11 +229,12 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
     if (QnepProfile::instance().is_active()) CHECK(gpuSetDevice(0));
     {
       QnepProfileScope profile_update("snes_update");
-      update_mu_and_sigma(fitness_function->uses_device_fitness());
+      update_mu_and_sigma(fitness_function->uses_device_fitness(), active_vars);
     }
+    if (!freeze_c) ++c_version;
     if (compare_update_requested) {
       if (sample) QnepProfile::instance().pause();
-      compare_update(fitness_function->comparison_index(), n + 1);
+      compare_update(fitness_function->comparison_index(), n + 1, active_vars);
       if (sample) QnepProfile::instance().resume();
     }
     if (sample) QnepProfile::instance().finish(n == 0 ? "cold" : "warm", n + 1, cold_batch);
@@ -245,6 +255,7 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
 static __global__ void gpu_create_population(
   const int N,
   const int number_of_variables,
+  const int active_vars,
   const float* g_mu,
   const float* g_sigma,
   gpurandState* g_state,
@@ -254,6 +265,11 @@ static __global__ void gpu_create_population(
   int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n < N) {
     int v = n % number_of_variables;
+    if (v >= active_vars) {
+      g_s[n] = 0.0f;
+      g_population[n] = g_mu[v];
+      return;
+    }
     gpurandState state = g_state[n];
     float s = gpurand_normal(&state);
     g_s[n] = s;
@@ -263,7 +279,7 @@ static __global__ void gpu_create_population(
 }
 
 static __global__ void gpu_create_antithetic_population(
-  int variables, int paired, int population_size, const float* mu, const float* sigma,
+  int variables, int active_vars, int paired, int population_size, const float* mu, const float* sigma,
   gpurandState* states, float* samples, float* population)
 {
   int n = blockIdx.x * blockDim.x + threadIdx.x;
@@ -271,6 +287,15 @@ static __global__ void gpu_create_antithetic_population(
   int candidate = n / variables;
   if (candidate < paired && (candidate & 1)) return;
   int v = n % variables;
+  if (v >= active_vars) {
+    samples[n] = 0.0f;
+    population[n] = mu[v];
+    if (candidate < paired) {
+      samples[n + variables] = 0.0f;
+      population[n + variables] = mu[v];
+    }
+    return;
+  }
   gpurandState state = states[n];
   float s = gpurand_normal(&state);
   states[n] = state;
@@ -282,14 +307,17 @@ static __global__ void gpu_create_antithetic_population(
   }
 }
 
-void SNES::create_population()
+void SNES::create_population(int active_vars)
 {
   gpuSetDevice(0); // normally use GPU-0
+  const int eff_active = (active_vars >= 0 && active_vars <= number_of_variables)
+    ? active_vars : number_of_variables;
   const int N = population_size * number_of_variables;
   if (antithetic == 0) {
     gpu_create_population<<<(N - 1) / 128 + 1, 128>>>(
       N,
       number_of_variables,
+      eff_active,
       gpu_mu.data(),
       gpu_sigma.data(),
       curand_states.data(),
@@ -298,7 +326,7 @@ void SNES::create_population()
   } else {
     const int paired = antithetic == 2 ? (population_size / 2) * 2 : (population_size / 4) * 2;
     gpu_create_antithetic_population<<<(N - 1) / 128 + 1, 128>>>(
-      number_of_variables, paired, population_size, gpu_mu.data(), gpu_sigma.data(),
+      number_of_variables, eff_active, paired, population_size, gpu_mu.data(), gpu_sigma.data(),
       curand_states.data(), gpu_s.data(), gpu_population.data());
   }
   GPU_CHECK_KERNEL
@@ -337,6 +365,7 @@ void SNES::sort_population(Parameters& para)
 static __global__ void gpu_update_mu_and_sigma(
   const int population_size,
   const int number_of_variables,
+  const int active_vars,
   const float eta_sigma,
   const float eta_mu,
   const int* g_type_of_variable,
@@ -347,7 +376,7 @@ static __global__ void gpu_update_mu_and_sigma(
   float* g_sigma)
 {
   const int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v < number_of_variables) {
+  if (v < active_vars) {
     const int type = g_type_of_variable[v];
     float gradient_mu = 0.0f, gradient_sigma = 0.0f;
     for (int p = 0; p < population_size; ++p) {
@@ -373,22 +402,27 @@ static __global__ void gpu_update_ema(int n, float beta, const float* mu, float*
   if (i < n) ema[i] = beta * ema[i] + (1.0f - beta) * mu[i];
 }
 
-void SNES::update_mu_and_sigma(bool device_index)
+void SNES::update_mu_and_sigma(bool device_index, int active_vars)
 {
   gpuSetDevice(0); // normally use GPU-0
+  const int eff_active = (active_vars >= 0 && active_vars <= number_of_variables)
+    ? active_vars : number_of_variables;
   if (!device_index) gpu_index.copy_from_host(index.data());
-  gpu_update_mu_and_sigma<<<(number_of_variables - 1) / 128 + 1, 128>>>(
-    population_size,
-    number_of_variables,
-    eta_sigma,
-    eta_mu,
-    gpu_type_of_variable.data(),
-    gpu_index.data(),
-    gpu_utility.data(),
-    gpu_s.data(),
-    gpu_mu.data(),
-    gpu_sigma.data());
-  GPU_CHECK_KERNEL;
+  if (eff_active > 0) {
+    gpu_update_mu_and_sigma<<<(eff_active - 1) / 128 + 1, 128>>>(
+      population_size,
+      number_of_variables,
+      eff_active,
+      eta_sigma,
+      eta_mu,
+      gpu_type_of_variable.data(),
+      gpu_index.data(),
+      gpu_utility.data(),
+      gpu_s.data(),
+      gpu_mu.data(),
+      gpu_sigma.data());
+    GPU_CHECK_KERNEL;
+  }
   if (output_mean_ema) {
     gpu_update_ema<<<(number_of_variables - 1) / 128 + 1, 128>>>(
       number_of_variables, ema_beta, gpu_mu.data(), gpu_ema_mu.data());
@@ -396,8 +430,10 @@ void SNES::update_mu_and_sigma(bool device_index)
   }
 }
 
-void SNES::compare_update(const std::vector<int>& reference_index, int generation)
+void SNES::compare_update(const std::vector<int>& reference_index, int generation, int active_vars)
 {
+  const int eff_active = (active_vars >= 0 && active_vars <= number_of_variables)
+    ? active_vars : number_of_variables;
   std::vector<int> actual(reference_index.size());
   gpu_index.copy_to_host(actual.data(), actual.size());
   printf("qNEP actual ranking compare: generation=%d\n", generation);
@@ -408,10 +444,12 @@ void SNES::compare_update(const std::vector<int>& reference_index, int generatio
     printf("  group=%d ranking_changed=%d best_optimized=%d best_legacy=%d\n",
       group, changed, actual[start], reference_index[start]);
   }
-  gpu_update_mu_and_sigma<<<(number_of_variables - 1) / 128 + 1, 128>>>(
-    population_size, number_of_variables, eta_sigma, eta_mu, gpu_type_of_variable.data(),
-    gpu_compare_index.data(), gpu_utility.data(), gpu_s.data(), gpu_compare_mu.data(), gpu_compare_sigma.data());
-  GPU_CHECK_KERNEL
+  if (eff_active > 0) {
+    gpu_update_mu_and_sigma<<<(eff_active - 1) / 128 + 1, 128>>>(
+      population_size, number_of_variables, eff_active, eta_sigma, eta_mu, gpu_type_of_variable.data(),
+      gpu_compare_index.data(), gpu_utility.data(), gpu_s.data(), gpu_compare_mu.data(), gpu_compare_sigma.data());
+    GPU_CHECK_KERNEL
+  }
   std::vector<float> mu_actual(number_of_variables), mu_reference(number_of_variables),
     sigma_actual(number_of_variables), sigma_reference(number_of_variables);
   gpu_mu.copy_to_host(mu_actual.data()); gpu_sigma.copy_to_host(sigma_actual.data());

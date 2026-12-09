@@ -142,6 +142,8 @@ public:
   bool configure_device_loss(bool requested) override;
   void accumulate_device_fitness(double* fitness_total) override;
   void set_generation(int generation, int batch) override;
+  int frozen_descriptor_start_index() const override;
+  void set_frozen_descriptor_step(bool frozen, unsigned long long descriptor_version) override;
   bool comparison_selected() const override { return compare_selected; }
   void compare_fitness(int batch, const float* population, const float* gpu_population, const double* gpu_total,
     const double* base, std::vector<int>& reference_index) override;

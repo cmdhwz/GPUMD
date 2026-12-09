@@ -95,6 +95,11 @@ public:
   bool is_initialized() const { return initialized_; }
   int active_batch_width() const { return batch_width_; }
 
+  void set_frozen_c_step(bool frozen, unsigned long long version) {
+    frozen_c_active_ = frozen;
+    frozen_c_version_ = version;
+  }
+
   void evaluate_batch(
     Dataset& dataset,
     NEP_Charge_Dataset* charge_dataset,
@@ -172,6 +177,9 @@ private:
     int total_kpoints = 0;
     GPU_Vector<float> real_erfc_r, real_f2_coeff;
     bool has_real_coeff = false;
+
+    // LRU timestamp for cache eviction
+    unsigned long long last_used_step = 0;
   };
 
   NEP_Fast_Model_Spec spec_{};
@@ -203,6 +211,18 @@ private:
     }
   } graph_key_{};
   bool graph_valid_ = false;
+  cudaGraph_t frozen_graph_ = nullptr;
+  cudaGraphExec_t frozen_graph_exec_ = nullptr;
+  GraphKey frozen_graph_key_{};
+  bool frozen_graph_valid_ = false;
+  bool frozen_c_active_ = false;
+  unsigned long long frozen_c_version_ = 0;
+  unsigned long long cache_access_counter_ = 0;
+  const Dataset* frozen_c_dataset_ = nullptr;
+  bool frozen_c_cache_valid_ = false;
+  bool frozen_c_cache_has_vir_ = false;
+  unsigned long long frozen_c_cache_version_ = 0;
+  GPU_Vector<float> Q_frozen_cm_, J_own_, J_vir_, J_edge_rad_, J_edge_ang_;
   std::vector<std::unique_ptr<BatchCache>> caches_;
 
   // Packed candidate parameters (size B)
@@ -258,6 +278,15 @@ private:
 
   BatchCache* get_or_build_cache(Dataset& dataset, const float* q_scaler_gpu);
   void build_greens_cache(BatchCache& cache, Dataset& dataset);
+  bool build_frozen_c_cache(
+    BatchCache& cache,
+    Dataset& dataset,
+    const float* temperature_gpu,
+    const float* q_scaler_gpu,
+    const float* gpu_population,
+    bool need_vir);
   bool allocate_workspace(int B);
+  void invalidate_graphs_for(const Dataset* ds);
+  bool ensure_vram_for(size_t needed, size_t extra_reserve, const BatchCache* pinned = nullptr);
 #endif
 };
