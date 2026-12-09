@@ -41,6 +41,9 @@ public:
     Box& box,
     Force& force);
 
+  void setup_force(double time_step, Integrate& integrate, std::vector<Group>& group,
+    Atom& atom, Box& box, Force& force) override;
+
   void post_force(
     const int step,
     const double time_step,
@@ -78,4 +81,5 @@ public:
 
 private:
   GPU_Vector<double> force_sum_;
+  GPU_Vector<double> heat_blocks_;
 };

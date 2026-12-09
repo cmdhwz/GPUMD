@@ -78,6 +78,38 @@ static bool qnep_sample_interval_matches(
     std::fabs(actual_dt_fs - reference_dt_fs) <= tolerance;
 }
 
+static __global__ void
+gpu_sum_heat_lanes(const int N, const int lanes, const int Nd, const int nd, const double* g_heat, double* g_heat_all)
+{
+  const int tid = threadIdx.x;
+  const int lane_size = N / lanes;
+  const int lane = blockIdx.y;
+  const int number_of_batches = (lane_size - 1) / 1024 + 1;
+
+  __shared__ double s_data[1024];
+  s_data[tid] = 0.0;
+
+  for (int batch = 0; batch < number_of_batches; ++batch) {
+    const size_t n = size_t(tid) + size_t(batch) * 1024;
+    if (n < size_t(lane_size)) {
+      s_data[tid] += g_heat[n + size_t(lane) * lane_size + size_t(N) * blockIdx.x];
+    }
+  }
+
+  __syncthreads();
+
+  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+    if (tid < offset) {
+      s_data[tid] += s_data[tid + offset];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const size_t component = size_t(lane) * NUM_OF_HEAT_COMPONENTS + blockIdx.x;
+    g_heat_all[component * Nd + nd] = s_data[0];
+  }
+}
+
 // Allocate memory for recording heat current data
 void HAC::pre_run(
   const int number_of_steps,
@@ -89,6 +121,15 @@ void HAC::pre_run(
   Force& force)
 {
   if (compute) {
+    if (box.transport_batch) {
+      const int frames = number_of_steps / sample_interval;
+      if (frames < Nc || output_interval > Nc || atom.number_of_atoms % box.batch_count != 0 ||
+          qnep_full_a_ || use_centroid_heat_flux_ || split_qnep_heat_by_type_)
+        PRINT_INPUT_ERROR("Invalid batch HAC settings or sample count.");
+      heat_all.resize(size_t(box.batch_count) * NUM_OF_HEAT_COMPONENTS * frames);
+      atom.heat_per_atom.resize(size_t(atom.number_of_atoms) * NUM_OF_HEAT_COMPONENTS);
+      return;
+    }
     const EnsembleType integrate_type = integrate.get_type();
     force_ = &force;
     deferred_centroid_enabled_ = false;
@@ -670,6 +711,16 @@ void HAC::end_of_step(
 {
   if (!compute)
     return;
+  if (box.transport_batch) {
+    if ((step + 1) % sample_interval != 0) return;
+    const int nd = (step + 1) / sample_interval - 1;
+    const int frames = number_of_steps / sample_interval;
+    compute_heat(atom.virial_per_atom, atom.velocity_per_atom, atom.heat_per_atom);
+    gpu_sum_heat_lanes<<<dim3(NUM_OF_HEAT_COMPONENTS, box.batch_count), 1024>>>(
+      atom.number_of_atoms, box.batch_count, frames, nd, atom.heat_per_atom.data(), heat_all.data());
+    GPU_CHECK_KERNEL
+    return;
+  }
   if (qnep_full_a_) {
     if ((step + 1) % sample_interval != 0) return;
 
@@ -1079,6 +1130,8 @@ void HAC::end_of_step(
 // Calculate the Heat current Auto-Correlation function (HAC)
 static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_heat, double* g_hac)
 {
+  g_heat += size_t(blockIdx.y) * NUM_OF_HEAT_COMPONENTS * Nd;
+  g_hac += size_t(blockIdx.y) * NUM_OF_HEAT_COMPONENTS * Nc;
   //<<<Nc, 128>>>
 
   __shared__ double s_hac_xi[128];
@@ -1562,6 +1615,70 @@ void HAC::post_run(
 {
   if (!compute)
     return;
+  if (box.transport_batch) {
+    const double normalization_temperature = integrate.get_hac_normalization_temperature();
+    if (!std::isfinite(normalization_temperature) || normalization_temperature <= 0.0)
+      PRINT_INPUT_ERROR("Batch HAC requires a positive normalization temperature.");
+    print_line_1();
+    printf("Start to calculate HAC and related quantities.\n");
+
+    const int Nd = number_of_steps / sample_interval;
+    const double dt = time_step * sample_interval;
+    const double dt_in_ps = dt * TIME_UNIT_CONVERSION / 1000.0; // ps
+
+    const size_t stride = size_t(Nc) * NUM_OF_HEAT_COMPONENTS;
+    GPU_Vector<double> hac_gpu(stride * box.batch_count);
+    std::vector<double> correlations(hac_gpu.size());
+    std::vector<double> rtc(stride, 0.0);
+    gpu_find_hac<<<dim3(Nc, box.batch_count), 128>>>(Nc, Nd, heat_all.data(), hac_gpu.data());
+    GPU_CHECK_KERNEL
+    hac_gpu.copy_to_host(correlations.data());
+
+    const double factor = dt * 0.5 * KAPPA_UNIT_CONVERSION /
+      (K_B * normalization_temperature * normalization_temperature * box.get_volume());
+    for (int lane = 0; lane < box.batch_count; ++lane) {
+      const double* hac_cpu = correlations.data() + lane * stride;
+      find_rtc(Nc, factor, hac_cpu, rtc.data());
+
+      const std::string filename = atom.batch_outputs.empty() ? "hac.out" : atom.batch_outputs[lane];
+      FILE* fid = my_fopen(filename.c_str(), atom.batch_outputs.empty() ? "a" : "w");
+      for (int nc = 0; nc < Nc;) {
+        const int window = (output_interval < Nc - nc) ? output_interval : Nc - nc;
+        double hac_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
+        double rtc_ave[NUM_OF_HEAT_COMPONENTS] = {0.0};
+        for (int k = 0; k < NUM_OF_HEAT_COMPONENTS; k++) {
+          for (int m = 0; m < window; m++) {
+            const size_t count = size_t(Nc) * k + nc + m;
+            hac_ave[k] += hac_cpu[count];
+            rtc_ave[k] += rtc[count];
+          }
+        }
+        for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
+          hac_ave[m] /= window;
+          rtc_ave[m] /= window;
+        }
+        fprintf(fid, "%25.15e", (nc + (window - 1) * 0.5) * dt_in_ps);
+        for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
+          fprintf(fid, "%25.15e", hac_ave[m]);
+        }
+        for (int m = 0; m < NUM_OF_HEAT_COMPONENTS; m++) {
+          fprintf(fid, "%25.15e", rtc_ave[m]);
+        }
+        fprintf(fid, "\n");
+        nc += window;
+      }
+      const bool write_failed = ferror(fid) != 0;
+      if (fclose(fid) != 0 || write_failed) {
+        PRINT_INPUT_ERROR("Failed to write HAC output.");
+      }
+    }
+
+    printf("HAC and related quantities are calculated.\n");
+    print_line_2();
+
+    compute = 0;
+    return;
+  }
   if (qnep_full_a_) {
     const EnsembleType integrate_type = integrate.get_type();
     const double normalization_temperature =

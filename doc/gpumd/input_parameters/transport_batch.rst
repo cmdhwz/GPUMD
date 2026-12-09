@@ -1,0 +1,69 @@
+.. _kw_transport_batch:
+
+Classical DeePMD transport batches
+=================================
+
+These commands run independent fixed-cell trajectories on one GPU. They require
+a DeePMD build and ``potential <DP settings> <model>``. The batched backend is
+on by default and requires a compatible GPU canonical-graph model without
+long-range, spin, frame or atomic parameters, or a halo requirement. An
+unsupported request fails; it does not silently switch backend. ``dp_batch off``
+selects the per-frame reference path for comparisons.
+
+NVE and HAC
+-----------
+
+For example::
+
+  nve_batch 4 restarts 300 native
+  potential dp_settings.txt frozen_model.pt2
+  time_step 0.5
+  ensemble nve
+  compute_hac 10 1000 1
+  run 100000
+
+The first command supplies the maximum number of simultaneous trajectories,
+restart directory, and HAC reference temperature in kelvin. The final
+``native`` is optional. Every regular ``.xyz`` restart in the directory must
+contain velocities; all restarts must have the same atom count, species,
+masses, charges, group labels, cell and periodicity. The files are processed in
+sorted order, with numbered ``restart_step_*.xyz`` files sorted numerically.
+``restart_step_0000000001.xyz`` produces ``hac_step_0000000001.out``; other
+names produce ``hac_file_<name>.out``. The final wave can be smaller than the
+requested width. ``batch_diagnostics.out`` reports each lane's initial center
+of mass velocity and NVE energy drift.
+
+HNEMD
+-----
+
+A restart can be used directly::
+
+  hnemd_batch restart.xyz native
+  potential dp_settings.txt frozen_model.pt2
+  time_step 0.5
+  ensemble nvt_nhc 300 300 100
+  compute_hnemd 1000 0.00001 0 0
+  compute_shc 2 250 0 1000 400.0
+  run 100000
+
+Alternatively, run one ordinary field-free NVT warmup before the batch. The
+potential and time step are inherited by the production run::
+
+  potential dp_settings.txt frozen_model.pt2
+  time_step 0.5
+  ensemble nvt_nhc 300 300 100
+  run 10000
+  hnemd_batch current
+  ensemble nvt_nhc 300 300 100
+  compute_hnemd 1000 0.00001 0 0
+  run 100000
+
+The warmup starts from ``model.xyz``. Its final positions and velocities are
+cloned into three independent trajectories, driven along positive x, y and z.
+Production requires a constant-temperature ``nvt_nhc`` ensemble and a positive
+x field in the command; optional ``compute_shc`` uses direction 0 and records
+each driven direction. Results are appended to ``kappa_x.out``, ``kappa_y.out``,
+``kappa_z.out`` and, if requested, ``shc_x.out``, ``shc_y.out``, ``shc_z.out``.
+The production command set is intentionally limited to the commands shown,
+plus ``dp_batch on|off``. WPE, NEP and other force models are not supported by
+these batch drivers. Ordinary GPUMD runs retain their existing behavior.

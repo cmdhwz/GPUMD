@@ -15,6 +15,7 @@
 
 #include "deposition.cuh"
 #include "pimd_batch.cuh"
+#include "transport_batch.cuh"
 #include "run.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
@@ -43,7 +44,7 @@ int main(int argc, char* argv[])
 
   RunInput run_input("run.in");
   Deposition deposition;
-  if (!execute_pimd_batch(run_input)) {
+  if (!execute_pimd_batch(run_input) && !execute_transport_batch(run_input)) {
     if (!deposition.has_deposition(run_input)) {
       Run run(run_input);
     } else {

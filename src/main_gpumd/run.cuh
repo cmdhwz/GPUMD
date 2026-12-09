@@ -36,6 +36,7 @@ class Run
 {
 public:
   Run(const RunInput& run_input);
+  void snapshot(Atom& output, Box& output_box);
 
 private:
   void execute_run_in(const RunInput& run_input);

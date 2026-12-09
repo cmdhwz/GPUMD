@@ -44,9 +44,27 @@ void HNEMD::pre_run(
 {
   if (!compute)
     return;
-  heat_all.resize(NUM_OF_HEAT_COMPONENTS * output_interval);
-  atom.heat_per_atom.resize(atom.number_of_atoms * 5);
-  force_sum_.resize(3);
+  if (box.hnemd_batch) {
+    if (box.batch_count != 3 || atom.number_of_atoms % 3 != 0 || fe_x <= 0.0 || fe_y != 0.0 || fe_z != 0.0)
+      PRINT_INPUT_ERROR("HNEMD batch requires three equal lanes and a positive x drive magnitude.");
+    fe = fe_x; // The batch input supplies one positive magnitude for all three axes.
+    const int blocks = (atom.number_of_atoms / 3 + 127) / 128;
+    heat_all.resize(3 * NUM_OF_HEAT_COMPONENTS);
+    heat_blocks_.resize(3 * NUM_OF_HEAT_COMPONENTS * blocks);
+    force_sum_.resize(9 * (1 + blocks));
+    printf("HNEMD drives +x, +y, +z at %g /A; appending to kappa_x.out, kappa_y.out, kappa_z.out.\n", fe);
+  } else {
+    heat_all.resize(NUM_OF_HEAT_COMPONENTS * output_interval);
+    atom.heat_per_atom.resize(atom.number_of_atoms * 5);
+    force_sum_.resize(3);
+  }
+}
+
+void HNEMD::setup_force(double time_step, Integrate& integrate, std::vector<Group>& group,
+  Atom& atom, Box& box, Force& force)
+{
+  if (box.hnemd_batch)
+    post_force(0, time_step, 0.0, integrate, group, atom, box, force);
 }
 
 void HNEMD::post_force(
@@ -69,7 +87,7 @@ void HNEMD::post_force(
     fe_z,
     atom.virial_per_atom,
     atom.force_per_atom,
-    force_sum_);
+    force_sum_, box.hnemd_batch ? box.batch_count : 1);
 }
 
 static __global__ void
@@ -102,6 +120,55 @@ gpu_sum_heat(const int N, const int step, const double* g_heat, double* g_heat_s
   }
 }
 
+static __global__ void gpu_batch_heat_blocks(
+  int N, int lane_atoms, int blocks, bool first_sample,
+  const double* virial, const double* velocity, double* partial)
+{
+  int lane = blockIdx.y;
+  int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  int i = lane * lane_atoms + atom;
+  __shared__ double values[5][128];
+  double j[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+  if (atom < lane_atoms) {
+    double vx = velocity[i], vy = velocity[N + i], vz = velocity[2 * N + i];
+    j[0] = virial[i] * vx + virial[3 * N + i] * vy;
+    j[1] = virial[4 * N + i] * vz;
+    j[2] = virial[6 * N + i] * vx + virial[N + i] * vy;
+    j[3] = virial[5 * N + i] * vz;
+    j[4] = virial[7 * N + i] * vx + virial[8 * N + i] * vy + virial[2 * N + i] * vz;
+  }
+  for (int c = 0; c < 5; ++c) values[c][threadIdx.x] = j[c];
+  __syncthreads();
+  for (int offset = 64; offset > 0; offset /= 2) {
+    if (threadIdx.x < offset) {
+      for (int c = 0; c < 5; ++c) values[c][threadIdx.x] += values[c][threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    // Each block owns its window sums; the first step replaces the preceding window.
+    for (int c = 0; c < 5; ++c) {
+      const int index = (lane * 5 + c) * blocks + blockIdx.x;
+      partial[index] = first_sample ? values[c][0] : partial[index] + values[c][0];
+    }
+  }
+}
+
+static __global__ void gpu_sum_batch_heat_window(int blocks, const double* partial, double* sums)
+{
+  int index = blockIdx.x;
+  __shared__ double values[128];
+  double value = 0.0;
+  for (int i = threadIdx.x; i < blocks; i += blockDim.x) value += partial[index * blocks + i];
+  values[threadIdx.x] = value;
+  __syncthreads();
+  for (int offset = 64; offset > 0; offset /= 2) {
+    if (threadIdx.x < offset) values[threadIdx.x] += values[threadIdx.x + offset];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) sums[index] = values[0];
+}
+
 void HNEMD::end_of_step(
   const int number_of_steps,
   int step,
@@ -122,6 +189,33 @@ void HNEMD::end_of_step(
   step %= output_interval;
 
   const int N = atom.number_of_atoms;
+
+  if (box.hnemd_batch) {
+    const int lane_atoms = N / 3;
+    const int blocks = (lane_atoms + 127) / 128;
+    gpu_batch_heat_blocks<<<dim3(blocks, 3), 128>>>(
+      N, lane_atoms, blocks, step == 0, atom.virial_per_atom.data(), atom.velocity_per_atom.data(), heat_blocks_.data());
+    GPU_CHECK_KERNEL
+    if (output_flag) {
+      gpu_sum_batch_heat_window<<<15, 128>>>(blocks, heat_blocks_.data(), heat_all.data());
+      GPU_CHECK_KERNEL
+      double heat_cpu[3 * NUM_OF_HEAT_COMPONENTS];
+      heat_all.copy_to_host(heat_cpu);
+      double factor = KAPPA_UNIT_CONVERSION / output_interval;
+      factor /= (box.get_volume() * temperature * fe);
+      const char* names[] = {"kappa_x.out", "kappa_y.out", "kappa_z.out"};
+      for (int lane = 0; lane < box.batch_count; ++lane) {
+        FILE* fid = my_fopen(names[lane], "a");
+        for (int n = 0; n < NUM_OF_HEAT_COMPONENTS; ++n) {
+          fprintf(fid, "%25.15f", heat_cpu[lane * NUM_OF_HEAT_COMPONENTS + n] * factor);
+        }
+        fprintf(fid, "\n");
+        int write_error = ferror(fid);
+        if (fclose(fid) != 0 || write_error) PRINT_INPUT_ERROR("Cannot write HNEMD output file.\n");
+      }
+    }
+    return;
+  }
 
   compute_heat(atom.virial_per_atom, atom.velocity_per_atom, atom.heat_per_atom);
 

@@ -38,6 +38,7 @@ Below you can find a listing of keywords for the ``run.in`` input file.
    ensemble_nphug
    pimd_controls
    pimd_batch
+   transport_batch
    read_pimd_restart
    add_force
    add_efield

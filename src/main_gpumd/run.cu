@@ -221,6 +221,21 @@ Run::Run(const RunInput& run_input)
   execute_run_in(run_input);
 }
 
+void Run::snapshot(Atom& output, Box& output_box)
+{
+  output.number_of_atoms = atom.number_of_atoms;
+  output.cpu_atom_symbol = atom.cpu_atom_symbol;
+  output.cpu_type = atom.cpu_type;
+  output.cpu_type_size = atom.cpu_type_size;
+  output.cpu_mass = atom.cpu_mass;
+  output.cpu_charge = atom.cpu_charge;
+  output.cpu_position_per_atom.resize(3 * atom.number_of_atoms);
+  output.cpu_velocity_per_atom.resize(3 * atom.number_of_atoms);
+  atom.position_per_atom.copy_to_host(output.cpu_position_per_atom.data());
+  atom.velocity_per_atom.copy_to_host(output.cpu_velocity_per_atom.data());
+  output_box = box;
+}
+
 void Run::execute_run_in(const RunInput& run_input)
 {
   print_line_1();

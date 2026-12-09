@@ -96,7 +96,7 @@ void Ensemble_NVE::compute2(
     atom.velocity_per_atom);
 #endif
 
-  find_thermo(
+  if (!box.transport_batch) find_thermo(
     box.get_volume(),
     group,
     atom.mass,

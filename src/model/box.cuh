@@ -18,6 +18,9 @@
 class Box
 {
 public:
+  int batch_count = 1;
+  bool hnemd_batch = false;
+  bool transport_batch = false;
   int pbc_x = 1;                      // pbc_x = 1 means periodic in the x-direction
   int pbc_y = 1;                      // pbc_y = 1 means periodic in the y-direction
   int pbc_z = 1;                      // pbc_z = 1 means periodic in the z-direction
