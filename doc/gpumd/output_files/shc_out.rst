@@ -71,6 +71,14 @@ accepts one NVT ensemble and one run, plus ``velocity``, ``dump_thermo`` and
 ``dump_restart``. The original single-stage ``hnemd_batch restart.xyz`` form
 continues to read its specified restart file.
 
+With the WPE backend, put ``wpe_batch_check_interval 100000`` before the
+production ``run`` to set the interval in batch force evaluations. The
+default is 100,000. A positive value checks the first evaluation and each
+multiple of the interval. Set ``wpe_batch_check_interval 0`` to skip all
+single-trajectory reference evaluations, including the startup check. The
+keyword overrides ``GPUMD_WPE_BATCH_CHECK_INTERVAL``. Production forces and
+SHC sampling are independent of this setting.
+
 In batch mode the direction argument is 0. Each trajectory measures the
 response parallel to its own applied field. At the end of the run the x, y
 and z trajectories append their respective blocks to ``shc_x.out``,

@@ -88,6 +88,11 @@ public:
     const std::vector<std::string>& tokens,
     int current_number_of_atoms, const Box& box);
   void set_nve_batch_native(bool enabled) { use_native_batch_ = enabled; }
+  void set_wpe_batch_check_interval(unsigned long long interval)
+  {
+    wpe_batch_check_interval_ = interval;
+    wpe_batch_check_interval_explicit_ = true;
+  }
   bool set_nvt_batch_info(const std::vector<Box>& boxes, bool wpe_queue_compatible) {
     nvt_batch_boxes_ = boxes;
     use_native_batch_ =
@@ -115,6 +120,7 @@ private:
   int wpe_batch_request_count_ = 0;
   unsigned long long wpe_batch_evaluations_ = 0;
   unsigned long long wpe_batch_check_interval_ = 10000;
+  bool wpe_batch_check_interval_explicit_ = false;
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
     Box box;

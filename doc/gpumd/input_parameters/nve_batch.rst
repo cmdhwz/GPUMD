@@ -40,6 +40,7 @@ Other commands and DFT-D3 are unsupported. WPE batch execution is experimental.
 For multi-trajectory WPE batches, every real trajectory is checked against a fresh independent
 single-cell WPE evaluation on force evaluations 1, 2, 11 and 101, and every
 ``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations thereafter (default 10000).
+Set the environment variable to 0 to skip all reference evaluations.
 Force, per-atom potential and atomic virial errors are compared in parallel on
 the GPU. The working directory's ``batch_diagnostics.out`` records these
 comparisons, initial center-of-mass velocities and per-trajectory energy

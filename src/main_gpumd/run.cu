@@ -608,6 +608,10 @@ void Run::parse_one_keyword(
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");
 
 #ifdef GPUMD_WPE_ENABLED
+  if (box.hnemd_batch && tokens[0] == "wpe_batch_check_interval") {
+    force.set_wpe_batch_check_interval(get_int_from_token(tokens[1], __FILE__, __LINE__));
+    return;
+  }
   force.wpe_process_command(tokens, atom.number_of_atoms, box);
 #endif
 

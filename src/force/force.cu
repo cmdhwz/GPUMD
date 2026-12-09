@@ -784,20 +784,33 @@ void Force::compute_wpe_batch(
     return;
   }
   if (wpe_batch_evaluations_ == 0) {
-    const char* interval = std::getenv("GPUMD_WPE_BATCH_CHECK_INTERVAL");
-    if (interval) {
-      char* end = nullptr;
-      errno = 0;
-      const unsigned long long value = std::strtoull(interval, &end, 10);
-      if (*interval < '0' || *interval > '9' || *end != '\0' || errno == ERANGE || value == 0)
-        PRINT_INPUT_ERROR("GPUMD_WPE_BATCH_CHECK_INTERVAL must be a positive integer.");
-      wpe_batch_check_interval_ = value;
+    if (!wpe_batch_check_interval_explicit_) {
+      if (box.hnemd_batch) wpe_batch_check_interval_ = 100000;
+      const char* interval = std::getenv("GPUMD_WPE_BATCH_CHECK_INTERVAL");
+      if (interval) {
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long long value = std::strtoull(interval, &end, 10);
+        if (*interval < '0' || *interval > '9' || *end != '\0' || errno == ERANGE)
+          PRINT_INPUT_ERROR("GPUMD_WPE_BATCH_CHECK_INTERVAL must be a nonnegative integer.");
+        wpe_batch_check_interval_ = value;
+      }
+    }
+    if (box.hnemd_batch) {
+      if (wpe_batch_check_interval_ == 0) {
+        printf("HNEMD WPE batch cross-checks disabled.\n");
+      } else {
+        printf("HNEMD WPE batch cross-checks: first evaluation and every %llu evaluations.\n",
+          wpe_batch_check_interval_);
+      }
     }
   }
   ++wpe_batch_evaluations_;
-  const bool compare_batch = wpe_batch_evaluations_ == 1 || wpe_batch_evaluations_ == 2 ||
-    wpe_batch_evaluations_ == 11 || wpe_batch_evaluations_ == 101 ||
-    wpe_batch_evaluations_ % wpe_batch_check_interval_ == 0;
+  const bool compare_batch = wpe_batch_check_interval_ != 0 &&
+    (wpe_batch_evaluations_ == 1 ||
+     (!box.hnemd_batch && (wpe_batch_evaluations_ == 2 ||
+                         wpe_batch_evaluations_ == 11 || wpe_batch_evaluations_ == 101)) ||
+     wpe_batch_evaluations_ % wpe_batch_check_interval_ == 0);
   auto& buffers = wpe_queue_buffers_;
   if (buffers.lanes.empty()) {
     std::vector<WpeBatchPointers> pointers;

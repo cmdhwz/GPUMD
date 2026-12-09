@@ -683,7 +683,7 @@ static bool execute_hnemd_batch(const RunInput& input)
   if (!warmup && command->tokens[1] == "current")
     PRINT_INPUT_ERROR("hnemd_batch current requires a preceding warmup run.");
   int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
-  bool has_shc = false;
+  bool has_shc = false, has_wpe_check_interval = false;
   double temperature = 0;
   RunInput batch_input(lines);
   for (const auto& line : batch_input.lines()) {
@@ -732,6 +732,12 @@ static bool execute_hnemd_batch(const RunInput& input)
     } else if (t[0] == "dp_batch") {
       if (++dp_batches != 1 || !native_backend || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
         PRINT_INPUT_ERROR("dp_batch requires native backend and one on or off value.");
+    } else if (t[0] == "wpe_batch_check_interval") {
+      int interval = 0;
+      if (native_backend || has_wpe_check_interval || t.size() != 2 ||
+          !is_valid_int(t[1], &interval) || interval < 0)
+        PRINT_INPUT_ERROR("Use wpe_batch_check_interval <nonnegative integer> once with the WPE HNEMD backend.");
+      has_wpe_check_interval = true;
     } else if (t[0] == "kspace") {
       ++kspaces;
       double spacing = 0;
