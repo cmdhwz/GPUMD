@@ -51,12 +51,30 @@
 void print_welcome_information();
 
 #if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
-// WPE writes its mesh announcement directly to libc stdout and has no logging callback.
+// WPE writes mesh and model information directly to libc stdout.
 class BatchMeshLog {
   FILE* destination = stdout;
   FILE* filter = nullptr;
   std::set<std::string> meshes;
+  std::set<std::string> summaries;
+  std::string summary;
+  bool filter_summaries = false;
   bool line_start = true;
+
+  static bool summary_line(const std::string& line)
+  {
+    const char* prefixes[] = {
+      "    type ", "    has the ", "    radial cutoff = ", "    angular cutoff = ",
+      "    cutoff = ", "    (", "    MN_radial = ", "    enlarged MN_radial = ",
+      "    enlarged MN_angular = ", "    n_max_radial = ", "    n_max_angular = ",
+      "    basis_size_radial = ", "    basis_size_angular = ", "    l_max_3body = ",
+      "    has_q_", "    ANN = ", "    number of neural network parameters = ",
+      "    number of descriptor parameters = ", "    total number of parameters = "
+    };
+    for (const char* prefix : prefixes)
+      if (line.compare(0, std::strlen(prefix), prefix) == 0) return true;
+    return false;
+  }
 
   static ssize_t write(void* cookie, const char* data, size_t size)
   {
@@ -65,6 +83,33 @@ class BatchMeshLog {
     while (data < end) {
       const char* newline = static_cast<const char*>(std::memchr(data, '\n', end - data));
       size_t length = newline ? size_t(newline + 1 - data) : size_t(end - data);
+      if (log.filter_summaries && log.line_start && newline) {
+        constexpr char nep_header[] = "Use the NEP4 potential with ";
+        constexpr char charge_header[] = "Use the NEP4-Charge";
+        constexpr char summary_end[] = "    total number of parameters = ";
+        const std::string line(data, length);
+        const bool start = line.compare(0, sizeof(nep_header) - 1, nep_header) == 0 ||
+          line.compare(0, sizeof(charge_header) - 1, charge_header) == 0;
+        if (log.summary.empty() && start) {
+          log.summary = line;
+          data += length;
+          continue;
+        }
+        if (!log.summary.empty() && summary_line(line)) {
+          log.summary += line;
+          if (line.compare(0, sizeof(summary_end) - 1, summary_end) == 0) {
+            if (log.summaries.insert(log.summary).second &&
+                std::fwrite(log.summary.data(), 1, log.summary.size(), log.destination) != log.summary.size()) return 0;
+            log.summary.clear();
+          }
+          data += length;
+          continue;
+        }
+      }
+      if (!log.summary.empty()) {
+        if (std::fwrite(log.summary.data(), 1, log.summary.size(), log.destination) != log.summary.size()) return 0;
+        log.summary.clear();
+      }
       constexpr char prefix[] = "PPPM mesh: ";
       bool duplicate = log.line_start && newline && length >= sizeof(prefix) &&
         std::memcmp(data, prefix, sizeof(prefix) - 1) == 0 &&
@@ -77,7 +122,7 @@ class BatchMeshLog {
   }
 
 public:
-  explicit BatchMeshLog(bool enabled)
+  explicit BatchMeshLog(bool enabled, bool hnemd) : filter_summaries(hnemd)
   {
     if (!enabled) return;
     cookie_io_functions_t io{};
@@ -92,6 +137,8 @@ public:
   ~BatchMeshLog()
   {
     if (filter) {
+      std::fflush(filter);
+      if (!summary.empty()) std::fwrite(summary.data(), 1, summary.size(), destination);
       stdout = destination;
       std::fclose(filter);
     }
@@ -728,7 +775,9 @@ int main(int argc, char* argv[])
 
   RunInput run_input("run.in");
 #if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
-  BatchMeshLog mesh_log(run_input.contains("nve_batch") || run_input.contains("nvt_batch") || run_input.contains("npt_batch") || run_input.contains("hnemd_batch"));
+  const bool hnemd_batch = run_input.contains("hnemd_batch");
+  BatchMeshLog mesh_log(hnemd_batch || run_input.contains("nve_batch") ||
+    run_input.contains("nvt_batch") || run_input.contains("npt_batch"), hnemd_batch);
 #endif
   Deposition deposition;
   if (execute_pimd_batch(run_input) || execute_hnemd_batch(run_input) || execute_structure_batch(run_input) || execute_nve_batch(run_input)) {
