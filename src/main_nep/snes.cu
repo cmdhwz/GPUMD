@@ -33,6 +33,7 @@ https://doi.org/10.1145/2001576.2001692
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 static __global__ void initialize_curand_states(gpurandState* state, int N, int seed)
 {
@@ -141,13 +142,21 @@ void SNES::run(Parameters& para, Fitness* fitness_function)
   fitness_function->print_training_header();
   potential.prepare_training();
 
-  const bool profile_enabled = QnepProfile::instance().is_enabled();
-  const int cold_batch = profile_enabled && maximum_generation > 0 ? fitness_function->select_batch(0) : -1;
-  bool warm_sampled = false;
-  int frozen_c_interval = (fitness_function->get_num_batches() <= 1) ? 20 : 1;
+  const char* cmp_nep = std::getenv("GPUMD_NEP_COMPARE");
+  const char* cmp_qnep = std::getenv("GPUMD_QNEP_COMPARE");
+  const bool compare_mode = (cmp_nep && std::strcmp(cmp_nep, "1") == 0) ||
+                            (cmp_qnep && std::strcmp(cmp_qnep, "1") == 0);
+  const int num_batches = fitness_function->get_num_batches();
+  int frozen_c_interval = (num_batches <= 1) ? 20 : (compare_mode ? 1 : 10);
   if (const char* env = std::getenv("GPUMD_NEP_FROZEN_C_INTERVAL")) {
     frozen_c_interval = std::atoi(env);
   }
+  if (num_batches > 1 && frozen_c_interval > 1 && !compare_mode) {
+    fitness_function->set_batch_dwell(frozen_c_interval);
+  }
+  const bool profile_enabled = QnepProfile::instance().is_enabled();
+  const int cold_batch = profile_enabled && maximum_generation > 0 ? fitness_function->select_batch(0) : -1;
+  bool warm_sampled = false;
   unsigned long long c_version = 1;
   for (int n = 0; n < maximum_generation; ++n) {
     const int frozen_c_start = (n > 0) ? potential.frozen_descriptor_start_index() : -1;

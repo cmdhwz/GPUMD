@@ -23,6 +23,9 @@
 #include "utilities/gpu_vector.cuh"
 #include <memory>
 #include <vector>
+#if !defined(USE_HIP) && !defined(USE_CJ)
+#include <cuda_fp16.h>
+#endif
 
 #if !defined(USE_HIP) && !defined(USE_CJ)
 #include <cublas_v2.h>
@@ -124,6 +127,24 @@ public:
 
 private:
 #if !defined(USE_HIP) && !defined(USE_CJ)
+  struct GraphKey {
+    const Dataset* dataset = nullptr;
+    const NEP_Charge_Dataset* charge_dataset = nullptr;
+    const EnergyDifference* ediff = nullptr;
+    const float* temp = nullptr;
+    const float* q_scaler = nullptr;
+    const float* pop = nullptr;
+    const double* energy_shift = nullptr;
+    int B = 0;
+    bool has_f_edge = false;
+    bool operator==(const GraphKey& o) const {
+      return dataset == o.dataset && charge_dataset == o.charge_dataset &&
+             ediff == o.ediff && temp == o.temp && q_scaler == o.q_scaler &&
+             pop == o.pop && energy_shift == o.energy_shift && B == o.B &&
+             has_f_edge == o.has_f_edge;
+    }
+  };
+
   struct BatchCache {
     const Dataset* dataset = nullptr;
     int N = 0;
@@ -178,8 +199,25 @@ private:
     GPU_Vector<float> real_erfc_r, real_f2_coeff;
     bool has_real_coeff = false;
 
+    // Per-batch CUDA Graphs
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    GraphKey graph_key{};
+    bool graph_valid = false;
+    cudaGraph_t frozen_graph = nullptr;
+    cudaGraphExec_t frozen_graph_exec = nullptr;
+    GraphKey frozen_graph_key{};
+    bool frozen_graph_valid = false;
+
     // LRU timestamp for cache eviction
     unsigned long long last_used_step = 0;
+
+    ~BatchCache() {
+      if (graph_exec) cudaGraphExecDestroy(graph_exec);
+      if (graph) cudaGraphDestroy(graph);
+      if (frozen_graph_exec) cudaGraphExecDestroy(frozen_graph_exec);
+      if (frozen_graph) cudaGraphDestroy(frozen_graph);
+    }
   };
 
   NEP_Fast_Model_Spec spec_{};
@@ -191,31 +229,8 @@ private:
   cudaStream_t stream_ = nullptr;
   cudaEvent_t start_event_ = nullptr;
   cudaEvent_t done_event_ = nullptr;
-  cudaGraph_t graph_ = nullptr;
-  cudaGraphExec_t graph_exec_ = nullptr;
-  struct GraphKey {
-    const Dataset* dataset = nullptr;
-    const NEP_Charge_Dataset* charge_dataset = nullptr;
-    const EnergyDifference* ediff = nullptr;
-    const float* temp = nullptr;
-    const float* q_scaler = nullptr;
-    const float* pop = nullptr;
-    const double* energy_shift = nullptr;
-    int B = 0;
-    bool has_f_edge = false;
-    bool operator==(const GraphKey& o) const {
-      return dataset == o.dataset && charge_dataset == o.charge_dataset &&
-             ediff == o.ediff && temp == o.temp && q_scaler == o.q_scaler &&
-             pop == o.pop && energy_shift == o.energy_shift && B == o.B &&
-             has_f_edge == o.has_f_edge;
-    }
-  } graph_key_{};
-  bool graph_valid_ = false;
-  cudaGraph_t frozen_graph_ = nullptr;
-  cudaGraphExec_t frozen_graph_exec_ = nullptr;
-  GraphKey frozen_graph_key_{};
-  bool frozen_graph_valid_ = false;
   bool frozen_c_active_ = false;
+  bool use_frozen_fp16_ = false;
   unsigned long long frozen_c_version_ = 0;
   unsigned long long cache_access_counter_ = 0;
   const Dataset* frozen_c_dataset_ = nullptr;
@@ -223,6 +238,7 @@ private:
   bool frozen_c_cache_has_vir_ = false;
   unsigned long long frozen_c_cache_version_ = 0;
   GPU_Vector<float> Q_frozen_cm_, J_own_, J_vir_, J_edge_rad_, J_edge_ang_;
+  GPU_Vector<__half> J_edge_ang_h_;
   std::vector<std::unique_ptr<BatchCache>> caches_;
 
   // Packed candidate parameters (size B)

@@ -64,11 +64,12 @@ void Fitness::print_training_header()
 
 int Fitness::select_batch(int generation) const
 {
-  if (batch_phase_count == 1) return generation % num_batches;
+  const int step = (batch_dwell > 1) ? (generation / batch_dwell) : generation;
+  if (batch_phase_count == 1) return step % num_batches;
   // The LCM spans whole epochs and report periods; shifting its phase changes
   // reported residue classes while preserving each epoch's batch coverage.
-  const long long phase = (generation / batch_phase_span) % batch_phase_count;
-  return (generation % num_batches + phase) % num_batches;
+  const long long phase = (step / batch_phase_span) % batch_phase_count;
+  return (step % num_batches + phase) % num_batches;
 }
 
 static __global__ void gpu_find_L1_L2_all(int variables, int types, int population,

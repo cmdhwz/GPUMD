@@ -1736,13 +1736,18 @@ static __device__ __forceinline__ void compute_angular_D_for_l(
   }
 }
 
-template <int L>
+__device__ __forceinline__ void store_j_val(float* p, size_t idx, float v) { p[idx] = v; }
+__device__ __forceinline__ void store_j_val(__half* p, size_t idx, float v) { p[idx] = __float2half(v); }
+__device__ __forceinline__ float load_j_val(const float* p, size_t idx) { return __ldg(&p[idx]); }
+__device__ __forceinline__ float load_j_val(const __half* p, size_t idx) { return __half2float(__ldg(&p[idx])); }
+
+template <int L, typename JAngT>
 static __global__ void build_frozen_angular_jacobian_kernel(
   int N, int dim_nt, int dim_ang, FastKernelSpec p, bool need_vir,
   const int* inv_type_order, const int* NN_sum, const int* NN, const int* NL, const int* type,
   const float* x12, const float* y12, const float* z12,
   const float* edges_cache, const float* edge_geom, const float* C_ang_cm, const float* S_ang,
-  float* J_own, float* J_vir, float* J_edge_ang)
+  float* J_own, float* J_vir, JAngT* J_edge_ang)
 {
   constexpr int A = (L + 1) * (L + 1) - 1;
   const int atom = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1818,9 +1823,9 @@ static __global__ void build_frozen_angular_jacobian_kernel(
     const float f1 = fmaf(gnp * p_val, uy, gn * qy);
     const float f2 = fmaf(gnp * p_val, uz, gn * qz);
     const size_t je = (size_t(e) * dim_ang + m) * 3;
-    J_edge_ang[je + 0] = f0;
-    J_edge_ang[je + 1] = f1;
-    J_edge_ang[je + 2] = f2;
+    store_j_val(J_edge_ang, je + 0, f0);
+    store_j_val(J_edge_ang, je + 1, f1);
+    store_j_val(J_edge_ang, je + 2, f2);
 
     if (other != atom) {
       ox += f0; oy += f1; oz += f2;
@@ -1862,7 +1867,7 @@ static __global__ void combine_fp_qderiv_kernel(
   }
 }
 
-template <bool NeedVirial>
+template <bool NeedVirial, typename JAngT>
 static __global__ void frozen_c_force_kernel(
   int N, int B, int dim_nt, int N_R, int dim_ang, FastKernelSpec p,
   const int* inv_type_order,
@@ -1870,7 +1875,7 @@ static __global__ void frozen_c_force_kernel(
   const float* x12_rad, const float* y12_rad, const float* z12_rad,
   const int* NN_ang_sum, const int* NN_ang, const int* NL_ang, const int* ang_sym,
   const float* Fp,
-  const float* J_own, const float* J_vir, const float* J_edge_rad, const float* J_edge_ang,
+  const float* J_own, const float* J_vir, const float* J_edge_rad, const JAngT* J_edge_ang,
   float* f_edge, float* force, float* virial)
 {
   const int lane = threadIdx.x & 31;
@@ -1879,6 +1884,7 @@ static __global__ void frozen_c_force_kernel(
   const int cand = blockIdx.y * 32 + lane;
   if (atom >= N || cand >= B) return;
 
+  __shared__ float sh_fp[4][32][32];
   const int g = inv_type_order[atom];
   float fx = 0.0f, fy = 0.0f, fz = 0.0f;
   float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
@@ -1929,16 +1935,29 @@ static __global__ void frozen_c_force_kernel(
   const bool fast_ang = ang_sym && ang_sym[atom];
   const int a_start = NN_ang_sum[atom];
   const int a_count = NN_ang[atom];
+  const int cached_ang = (dim_ang < 32) ? dim_ang : 32;
+  if (a_count > 0 && cached_ang > 0) {
+    for (int m = 0; m < cached_ang; ++m) {
+      sh_fp[warp][m][lane] = Fp[(size_t(g) * p.dim + N_R + m) * B + cand];
+    }
+  }
   for (int j = 0; j < a_count; ++j) {
     const int e = a_start + j;
     const int other = NL_ang[e];
     float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-    for (int m = 0; m < dim_ang; ++m) {
+    for (int m = 0; m < cached_ang; ++m) {
+      const float fp = sh_fp[warp][m][lane];
+      const size_t je = (size_t(e) * dim_ang + m) * 3;
+      ox = fmaf(fp, load_j_val(J_edge_ang, je + 0), ox);
+      oy = fmaf(fp, load_j_val(J_edge_ang, je + 1), oy);
+      oz = fmaf(fp, load_j_val(J_edge_ang, je + 2), oz);
+    }
+    for (int m = cached_ang; m < dim_ang; ++m) {
       const float fp = Fp[(size_t(g) * p.dim + N_R + m) * B + cand];
       const size_t je = (size_t(e) * dim_ang + m) * 3;
-      ox = fmaf(fp, __ldg(&J_edge_ang[je + 0]), ox);
-      oy = fmaf(fp, __ldg(&J_edge_ang[je + 1]), oy);
-      oz = fmaf(fp, __ldg(&J_edge_ang[je + 2]), oz);
+      ox = fmaf(fp, load_j_val(J_edge_ang, je + 0), ox);
+      oy = fmaf(fp, load_j_val(J_edge_ang, je + 1), oy);
+      oz = fmaf(fp, load_j_val(J_edge_ang, je + 2), oz);
     }
     if (f_edge && fast_ang) {
       f_edge[(size_t(e) * 3 + 0) * B + cand] = ox;
@@ -2737,30 +2756,14 @@ void NEP_Fast_Engine::release()
   free_vec(S_real_); free_vec(S_imag_); free_vec(rec_energy_); free_vec(rec_virial_);
   free_vec(struct_err_); free_vec(struct_etot_); free_vec(loss_tmp_); free_vec(model_loss_);
   free_vec(Q_frozen_cm_); free_vec(J_own_); free_vec(J_vir_); free_vec(J_edge_rad_); free_vec(J_edge_ang_);
+  free_vec(J_edge_ang_h_);
   frozen_c_dataset_ = nullptr;
   frozen_c_cache_valid_ = false;
   frozen_c_cache_has_vir_ = false;
   frozen_c_cache_version_ = 0;
-  if (frozen_graph_exec_) {
-    cudaGraphExecDestroy(frozen_graph_exec_);
-    frozen_graph_exec_ = nullptr;
-  }
-  if (frozen_graph_) {
-    cudaGraphDestroy(frozen_graph_);
-    frozen_graph_ = nullptr;
-  }
-  frozen_graph_valid_ = false;
   frozen_c_active_ = false;
   frozen_c_version_ = 0;
-  if (graph_exec_) {
-    cudaGraphExecDestroy(graph_exec_);
-    graph_exec_ = nullptr;
-  }
-  if (graph_) {
-    cudaGraphDestroy(graph_);
-    graph_ = nullptr;
-  }
-  graph_valid_ = false;
+  use_frozen_fp16_ = false;
   if (done_event_) {
     cudaEventDestroy(done_event_);
     done_event_ = nullptr;
@@ -2804,15 +2807,14 @@ bool NEP_Fast_Engine::cache_fits(size_t needed, size_t extra_reserve, int device
 #if !defined(USE_HIP) && !defined(USE_CJ)
 void NEP_Fast_Engine::invalidate_graphs_for(const Dataset* ds)
 {
-  if (graph_valid_ && graph_key_.dataset == ds) {
-    if (graph_exec_) { cudaGraphExecDestroy(graph_exec_); graph_exec_ = nullptr; }
-    if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
-    graph_valid_ = false;
-  }
-  if (frozen_graph_valid_ && frozen_graph_key_.dataset == ds) {
-    if (frozen_graph_exec_) { cudaGraphExecDestroy(frozen_graph_exec_); frozen_graph_exec_ = nullptr; }
-    if (frozen_graph_) { cudaGraphDestroy(frozen_graph_); frozen_graph_ = nullptr; }
-    frozen_graph_valid_ = false;
+  for (auto& c : caches_) {
+    if (c->dataset != ds) continue;
+    if (c->graph_exec) { cudaGraphExecDestroy(c->graph_exec); c->graph_exec = nullptr; }
+    if (c->graph) { cudaGraphDestroy(c->graph); c->graph = nullptr; }
+    c->graph_valid = false;
+    if (c->frozen_graph_exec) { cudaGraphExecDestroy(c->frozen_graph_exec); c->frozen_graph_exec = nullptr; }
+    if (c->frozen_graph) { cudaGraphDestroy(c->frozen_graph); c->frozen_graph = nullptr; }
+    c->frozen_graph_valid = false;
   }
   if (frozen_c_cache_valid_ && frozen_c_dataset_ == ds) {
     frozen_c_cache_valid_ = false;
@@ -2879,11 +2881,29 @@ bool NEP_Fast_Engine::initialize(const NEP_Fast_Model_Spec& spec, int max_atoms,
     cublas_ = nullptr;
     return false;
   }
+  const char* cmp_nep = std::getenv("GPUMD_NEP_COMPARE");
+  const char* cmp_qnep = std::getenv("GPUMD_QNEP_COMPARE");
+  const bool compare_mode = (cmp_nep && std::strcmp(cmp_nep, "1") == 0) ||
+                            (cmp_qnep && std::strcmp(cmp_qnep, "1") == 0);
+  int cc_major = 0;
+  cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+
   const char* tf32_env = std::getenv("GPUMD_NEP_TF32");
-  if (tf32_env && std::strcmp(tf32_env, "1") == 0) {
+  if (tf32_env && std::strcmp(tf32_env, "0") == 0) {
+    cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
+  } else if ((tf32_env && std::strcmp(tf32_env, "1") == 0) || (!compare_mode && cc_major >= 8)) {
     cublasSetMathMode(cublas_, CUBLAS_TF32_TENSOR_OP_MATH);
   } else {
     cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
+  }
+
+  const char* fp16_env = std::getenv("GPUMD_NEP_FROZEN_FP16");
+  if (compare_mode || (fp16_env && std::strcmp(fp16_env, "0") == 0)) {
+    use_frozen_fp16_ = false;
+  } else if (fp16_env && std::strcmp(fp16_env, "1") == 0) {
+    use_frozen_fp16_ = true;
+  } else {
+    use_frozen_fp16_ = (cc_major >= 7);
   }
   CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   CHECK(cudaEventCreateWithFlags(&start_event_, cudaEventDisableTiming));
@@ -3396,20 +3416,22 @@ bool NEP_Fast_Engine::build_frozen_c_cache(
   const size_t j_rad_floats = std::max(size_t(1), size_t(dataset.total_NN_radial)) * N_R;
   const size_t j_ang_floats = std::max(size_t(1), size_t(dataset.total_NN_angular)) * dim_ang * 3;
 
-  const size_t need_floats =
-    (Q_frozen_cm_.size() < q_floats ? q_floats : 0) +
-    (J_own_.size() < j_own_floats ? j_own_floats : 0) +
-    (need_vir && J_vir_.size() < j_vir_floats ? j_vir_floats : 0) +
-    (J_edge_rad_.size() < j_rad_floats ? j_rad_floats : 0) +
-    (J_edge_ang_.size() < j_ang_floats ? j_ang_floats : 0);
-  if (need_floats > 0 && !cache_fits(need_floats * sizeof(float), 64ULL * 1024ULL * 1024ULL, 0)) {
+  const size_t need_bytes =
+    (Q_frozen_cm_.size() < q_floats ? q_floats * sizeof(float) : 0) +
+    (J_own_.size() < j_own_floats ? j_own_floats * sizeof(float) : 0) +
+    (need_vir && J_vir_.size() < j_vir_floats ? j_vir_floats * sizeof(float) : 0) +
+    (J_edge_rad_.size() < j_rad_floats ? j_rad_floats * sizeof(float) : 0) +
+    (use_frozen_fp16_
+      ? (J_edge_ang_h_.size() < j_ang_floats ? j_ang_floats * sizeof(__half) : 0)
+      : (J_edge_ang_.size() < j_ang_floats ? j_ang_floats * sizeof(float) : 0));
+  if (need_bytes > 0 && !cache_fits(need_bytes, 64ULL * 1024ULL * 1024ULL, 0)) {
     return false;
   }
   if (!Q_frozen_cm_.try_allocate(q_floats) ||
       !J_own_.try_allocate(j_own_floats) ||
       (need_vir && !J_vir_.try_allocate(j_vir_floats)) ||
       !J_edge_rad_.try_allocate(j_rad_floats) ||
-      !J_edge_ang_.try_allocate(j_ang_floats)) {
+      (use_frozen_fp16_ ? !J_edge_ang_h_.try_allocate(j_ang_floats) : !J_edge_ang_.try_allocate(j_ang_floats))) {
     return false;
   }
 
@@ -3463,18 +3485,25 @@ bool NEP_Fast_Engine::build_frozen_c_cache(
 
   if (dataset.total_NN_angular > 0) {
     const float* ecache = cache.has_angular_edges ? cache.angular_edges.data() : nullptr;
-#define FROZEN_ANG_JAC(L) build_frozen_angular_jacobian_kernel<L><<<dim3(ngrid, dim_ang), 128>>>( \
+#define FROZEN_ANG_JAC_T(L, JTYPE, JPTR) build_frozen_angular_jacobian_kernel<L, JTYPE><<<dim3(ngrid, dim_ang), 128>>>( \
       N, dim_nt, dim_ang, kspec, need_vir, \
       cache.inv_type_order.data(), dataset.NN_angular_sum.data(), dataset.NN_angular.data(), \
       cache.neighbor->NL_angular.data(), dataset.type.data(), \
       cache.neighbor->x12_angular.data(), cache.neighbor->y12_angular.data(), cache.neighbor->z12_angular.data(), \
       ecache, cache.angular_edge_geom.data(), C_ang_cm_.data(), S_ang_.data(), \
-      J_own_.data(), need_vir ? J_vir_.data() : nullptr, J_edge_ang_.data())
-    if (spec_.L_max == 1) FROZEN_ANG_JAC(1);
-    else if (spec_.L_max == 2) FROZEN_ANG_JAC(2);
-    else if (spec_.L_max == 3) FROZEN_ANG_JAC(3);
-    else FROZEN_ANG_JAC(4);
-#undef FROZEN_ANG_JAC
+      J_own_.data(), need_vir ? J_vir_.data() : nullptr, JPTR)
+    if (use_frozen_fp16_) {
+      if (spec_.L_max == 1) FROZEN_ANG_JAC_T(1, __half, J_edge_ang_h_.data());
+      else if (spec_.L_max == 2) FROZEN_ANG_JAC_T(2, __half, J_edge_ang_h_.data());
+      else if (spec_.L_max == 3) FROZEN_ANG_JAC_T(3, __half, J_edge_ang_h_.data());
+      else FROZEN_ANG_JAC_T(4, __half, J_edge_ang_h_.data());
+    } else {
+      if (spec_.L_max == 1) FROZEN_ANG_JAC_T(1, float, J_edge_ang_.data());
+      else if (spec_.L_max == 2) FROZEN_ANG_JAC_T(2, float, J_edge_ang_.data());
+      else if (spec_.L_max == 3) FROZEN_ANG_JAC_T(3, float, J_edge_ang_.data());
+      else FROZEN_ANG_JAC_T(4, float, J_edge_ang_.data());
+    }
+#undef FROZEN_ANG_JAC_T
     GPU_CHECK_KERNEL
   }
 
@@ -3566,10 +3595,10 @@ void NEP_Fast_Engine::evaluate_batch(
     temperature_gpu, q_scaler_gpu, gpu_population, gpu_energy_shift,
     batch_width_, has_f_edge};
 
-  cudaGraph_t* g_ptr = use_frozen ? &frozen_graph_ : &graph_;
-  cudaGraphExec_t* gexec_ptr = use_frozen ? &frozen_graph_exec_ : &graph_exec_;
-  GraphKey* gkey_ptr = use_frozen ? &frozen_graph_key_ : &graph_key_;
-  bool* gvalid_ptr = use_frozen ? &frozen_graph_valid_ : &graph_valid_;
+  cudaGraph_t* g_ptr = use_frozen ? &cache->frozen_graph : &cache->graph;
+  cudaGraphExec_t* gexec_ptr = use_frozen ? &cache->frozen_graph_exec : &cache->graph_exec;
+  GraphKey* gkey_ptr = use_frozen ? &cache->frozen_graph_key : &cache->graph_key;
+  bool* gvalid_ptr = use_frozen ? &cache->frozen_graph_valid : &cache->graph_valid;
 
   if (use_graph) {
     CHECK(cudaEventRecord(start_event_, 0));
@@ -3955,23 +3984,22 @@ void NEP_Fast_Engine::evaluate_batch(
       {
         QnepProfileScope prof("force_frozen_c");
         float* f_edge_ptr = has_f_edge ? f_edge_.data() : nullptr;
-        if (need_vir) {
-          frozen_c_force_kernel<true><<<grid, 128, 0, active_stream>>>(
-            N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(),
-            dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(),
-            cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(),
-            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(),
-            Fp_.data(), J_own_.data(), J_vir_.data(), J_edge_rad_.data(), J_edge_ang_.data(),
-            f_edge_ptr, force_.data(), virial_.data());
+#define FROZEN_FORCE_LAUNCH(NV, JTYPE, JPTR) \
+        frozen_c_force_kernel<NV, JTYPE><<<grid, 128, 0, active_stream>>>( \
+          N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(), \
+          dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(), \
+          cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(), \
+          dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(), \
+          Fp_.data(), J_own_.data(), NV ? J_vir_.data() : nullptr, J_edge_rad_.data(), JPTR, \
+          f_edge_ptr, force_.data(), virial_.data())
+        if (use_frozen_fp16_) {
+          if (need_vir) FROZEN_FORCE_LAUNCH(true, __half, J_edge_ang_h_.data());
+          else FROZEN_FORCE_LAUNCH(false, __half, J_edge_ang_h_.data());
         } else {
-          frozen_c_force_kernel<false><<<grid, 128, 0, active_stream>>>(
-            N, B, dim_nt, N_R, dim_ang, kspec, cache->inv_type_order.data(),
-            dataset.NN_radial_sum.data(), dataset.NN_radial.data(), cache->neighbor->NL_radial.data(), cache->radial_symmetric_atom.data(),
-            cache->neighbor->x12_radial.data(), cache->neighbor->y12_radial.data(), cache->neighbor->z12_radial.data(),
-            dataset.NN_angular_sum.data(), dataset.NN_angular.data(), cache->neighbor->NL_angular.data(), cache->angular_symmetric_atom.data(),
-            Fp_.data(), J_own_.data(), nullptr, J_edge_rad_.data(), J_edge_ang_.data(),
-            f_edge_ptr, force_.data(), virial_.data());
+          if (need_vir) FROZEN_FORCE_LAUNCH(true, float, J_edge_ang_.data());
+          else FROZEN_FORCE_LAUNCH(false, float, J_edge_ang_.data());
         }
+#undef FROZEN_FORCE_LAUNCH
         GPU_CHECK_KERNEL
         if (dataset.total_NN_angular > 0 && f_edge_ptr) {
           gather_angular_reaction_kernel<<<grid, 128, 0, active_stream>>>(
