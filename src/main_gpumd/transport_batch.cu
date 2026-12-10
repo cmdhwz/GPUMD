@@ -63,7 +63,9 @@ __global__ void transport_batch_energy(int n, int total, const double* mass,
 void run_wave(const Settings& s, const RunInput& input, DP& dp,
               const std::vector<std::string>& files, const std::vector<std::string>& outputs,
               const Atom& reference, const Box& reference_box,
-              const std::vector<Group>& reference_groups, const std::string& reference_file)
+              const std::vector<Group>& reference_groups, const std::string& reference_file,
+              int wave_index, int total_waves, size_t completed_files, size_t total_files,
+              const std::chrono::steady_clock::time_point& batch_begin)
 {
   const int count = static_cast<int>(files.size());
   std::vector<std::unique_ptr<Atom>> source;
@@ -139,6 +141,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   GPU_Vector<Box> device_boxes(count);
   device_boxes.copy_from_host(boxes.data());
   dp.reset_frame_geometry_cache();
+  dp.reset_frame_geometry_cache();
   std::vector<Group> groups;
   GPU_Vector<double> thermo;
   allocate_memory_gpu(groups, atom, thermo);
@@ -162,12 +165,15 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   auto compute = [&](bool atomic_virial) {
     ++calls;
     bool ok = s.batch ? dp.compute_frame_batch(boxes, offsets, atom.type, atom.position_per_atom,
-      atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom, device_boxes.data(), 1, atomic_virial, s.hnemd)
+      atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom, device_boxes.data(), 1, atomic_virial, true)
       : dp.compute_frame_reference(boxes, offsets, atom.type, atom.position_per_atom,
       atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom);
     if (!ok) PRINT_INPUT_ERROR("DeePMD cannot evaluate the requested transport batch backend.");
   };
-  compute(s.hnemd);
+  // Keep atomic_virial stable across steps for batched HAC so DeePMD's CUDA
+  // GraphReplay does not release and re-capture on every sample_interval.
+  const bool keep_virial = s.hnemd || (s.batch && sample_interval > 0);
+  compute(keep_virial);
   measure.setup_force(s.dt, integrate, groups, atom, box, force);
   static bool diagnostics_started = false;
   FILE* diagnostics = nullptr;
@@ -211,21 +217,44 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
     std::fflush(diagnostics);
   };
   if (report_nve_energy) report_energy(0);
+  const char* mode_name = s.hnemd ? "hnemd_batch" : "nve_batch";
+  printf("%s wave %d/%d (lanes %zu-%zu / %zu): running %d steps...\n",
+    mode_name, wave_index, total_waves, completed_files + 1, completed_files + count,
+    total_files, s.steps);
+  std::fflush(stdout);
   CHECK(gpuDeviceSynchronize());
   const auto loop_begin = std::chrono::steady_clock::now();
+  const long long total_traj_steps = static_cast<long long>(total_files) * s.steps;
   for (int step = 0; step < s.steps; ++step) {
     integrate.compute1(s.dt, step, s.steps, groups, box, atom, thermo);
     measure.post_integrate1(step, s.dt, integrate, groups, atom, box, force);
     measure.pre_force(step, s.dt, integrate, groups, atom, box, force);
-    compute(s.hnemd || (sample_interval && (step + 1) % sample_interval == 0));
+    compute(keep_virial || (sample_interval && (step + 1) % sample_interval == 0));
     measure.post_force(step, s.dt, (step + 1) * s.dt, integrate, groups, atom, box, force);
     integrate.compute2(s.dt, step, s.steps, groups, box, atom, thermo, force);
     measure.end_of_step(s.steps, step, integrate.get_fixed_group(), integrate.get_move_group(),
       (step + 1) * s.dt, s.hnemd ? integrate.get_temperature2() : s.temperature,
       integrate, box, groups, thermo, atom, force);
+    const bool tenth_milestone = 10LL * (step + 1) / s.steps > 10LL * step / s.steps;
     if (report_nve_energy && (s.diagnostics_interval < 0
-        ? 10LL*(step+1)/s.steps > 10LL*step/s.steps
-        : (step+1) % s.diagnostics_interval == 0)) report_energy(step+1);
+        ? tenth_milestone
+        : (step + 1) % s.diagnostics_interval == 0)) report_energy(step + 1);
+    if (tenth_milestone) {
+      const double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - batch_begin).count();
+      const long long done_traj_steps =
+        static_cast<long long>(completed_files) * s.steps +
+        static_cast<long long>(count) * (step + 1);
+      const double wave_pct = 100.0 * (step + 1) / s.steps;
+      const double total_pct = total_traj_steps > 0 ? 100.0 * done_traj_steps / total_traj_steps : 100.0;
+      const double eta = done_traj_steps > 0 && done_traj_steps < total_traj_steps
+        ? elapsed * static_cast<double>(total_traj_steps - done_traj_steps) / done_traj_steps
+        : 0.0;
+      printf("%s progress: wave %d/%d step %d/%d (%.0f%%) | total %.1f%% (%.2f/%zu traj) | elapsed %.1f s, ETA %.1f s\n",
+        mode_name, wave_index, total_waves, step + 1, s.steps, wave_pct,
+        total_pct, static_cast<double>(done_traj_steps) / s.steps, total_files, elapsed, eta);
+      std::fflush(stdout);
+    }
   }
   CHECK(gpuDeviceSynchronize());
   const double loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-loop_begin).count();
@@ -463,11 +492,16 @@ bool execute_transport_batch(const RunInput& input)
   reference_box.set_is_orthogonal();
   std::string settings_name = s.potential[1];
   DP dp(s.potential[2].c_str(), largest, get_atom_symbols(settings_name));
+  const int total_waves = static_cast<int>((files.size() + static_cast<size_t>(s.width) - 1) / static_cast<size_t>(s.width));
+  const auto batch_begin = std::chrono::steady_clock::now();
+  int wave_index = 0;
   for (size_t first = 0; first < files.size(); first += s.width) {
+    ++wave_index;
     const size_t last = std::min(first + static_cast<size_t>(s.width), files.size());
     run_wave(s, input, dp, {files.begin()+first, files.begin()+last},
       {outputs.begin()+first, outputs.begin()+last},
-      reference, reference_box, reference_groups, files.front());
+      reference, reference_box, reference_groups, files.front(),
+      wave_index, total_waves, first, files.size(), batch_begin);
   }
   return true;
 #endif

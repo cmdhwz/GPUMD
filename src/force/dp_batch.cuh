@@ -948,6 +948,9 @@ bool DP::compute_frame_batch(
    }
    batch_cand_valid_ = false;
    batch_cand_cells_ready_ = false;
+   batch_cand_storage_ = 0;
+   batch_guards_init_ = false;
+   batch_guards_has_src_order_ = false;
    batch_model_type_src_ = nullptr;
  }
  if(batch_excluded.size()==0) {
