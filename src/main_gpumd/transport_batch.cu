@@ -138,6 +138,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   for (int i = 0; i <= count; ++i) offsets[i] = i * n;
   GPU_Vector<Box> device_boxes(count);
   device_boxes.copy_from_host(boxes.data());
+  dp.reset_frame_geometry_cache();
   std::vector<Group> groups;
   GPU_Vector<double> thermo;
   allocate_memory_gpu(groups, atom, thermo);
@@ -161,7 +162,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   auto compute = [&](bool atomic_virial) {
     ++calls;
     bool ok = s.batch ? dp.compute_frame_batch(boxes, offsets, atom.type, atom.position_per_atom,
-      atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom, device_boxes.data(), 1, atomic_virial)
+      atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom, device_boxes.data(), 1, atomic_virial, s.hnemd)
       : dp.compute_frame_reference(boxes, offsets, atom.type, atom.position_per_atom,
       atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom);
     if (!ok) PRINT_INPUT_ERROR("DeePMD cannot evaluate the requested transport batch backend.");

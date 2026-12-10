@@ -199,6 +199,7 @@ bool DP::can_compute_pimd_batch(
 
 void DP::initialize_dp(const char* filename_dp, const std::vector<std::string>& settings_types)
 {
+  reset_frame_geometry_cache();
   int num_gpus;
   CHECK(gpuGetDeviceCount(&num_gpus));
   printf("\nInitialize deep potential by the file: %s and %d gpu(s).\n\n", filename_dp, num_gpus);
@@ -254,6 +255,14 @@ DP::~DP(void)
     CHECK(gpuEventDestroy(canonical_inputs_ready_));
     CHECK(gpuEventDestroy(canonical_outputs_ready_));
     CHECK(gpuStreamDestroy(canonical_stream_));
+  }
+  if (batch_rebuild_host_) {
+#ifdef USE_HIP
+    CHECK(hipHostFree(batch_rebuild_host_));
+#else
+    CHECK(cudaFreeHost(batch_rebuild_host_));
+#endif
+    batch_rebuild_host_ = nullptr;
   }
 }
 
@@ -1189,11 +1198,13 @@ void DP::begin_canonical_graph()
   if (!canonical_stream_) {
 #ifdef USE_HIP
     CHECK(hipStreamCreateWithFlags(&canonical_stream_, hipStreamNonBlocking));
+    CHECK(hipEventCreateWithFlags(&canonical_inputs_ready_, hipEventDisableTiming));
+    CHECK(hipEventCreateWithFlags(&canonical_outputs_ready_, hipEventDisableTiming));
 #else
     CHECK(cudaStreamCreateWithFlags(&canonical_stream_, cudaStreamNonBlocking));
+    CHECK(cudaEventCreateWithFlags(&canonical_inputs_ready_, cudaEventDisableTiming));
+    CHECK(cudaEventCreateWithFlags(&canonical_outputs_ready_, cudaEventDisableTiming));
 #endif
-    CHECK(gpuEventCreate(&canonical_inputs_ready_));
-    CHECK(gpuEventCreate(&canonical_outputs_ready_));
   }
   CHECK(gpuEventRecord(canonical_inputs_ready_, 0));
 #ifdef USE_HIP
@@ -2401,7 +2412,7 @@ bool DP::compute_frame_reference(
 #ifndef USE_HIP
 #include "dp_batch.cuh"
 #else
-bool DP::compute_frame_batch(const std::vector<Box>&, const std::vector<int>&, const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&, const Box*, int, bool) { return false; }
+bool DP::compute_frame_batch(const std::vector<Box>&, const std::vector<int>&, const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&, const Box*, int, bool, bool) { return false; }
 #endif
 
 #endif

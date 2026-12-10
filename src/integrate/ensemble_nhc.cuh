@@ -118,6 +118,7 @@ private:
   GPU_Vector<double> batch_mas_nhc_;
   GPU_Vector<double> batch_kinetic_parts_;
   GPU_Vector<double> batch_factors_;
+  template <bool kick, bool drift>
   void thermostat_batch(const double time_step, Atom& atom);
 
   void parse(

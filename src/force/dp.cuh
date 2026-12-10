@@ -24,7 +24,7 @@
 #include <cstddef>
 
 namespace deepmd_compat = deepmd;
-struct DPFrameCells { int nx, ny, nz, base; };
+struct DPFrameCells { int nx, ny, nz, base; double reach[3]; };
 
 // DP neighbor list, which is the same as lammps neighbor list
 struct DP_NL {
@@ -75,9 +75,11 @@ public:
   void reset_pimd_batch_timing() override;
   void print_pimd_batch_timing() const;
   void initialize_dp(const char* filename_dp, const std::vector<std::string>& settings_types);
+  void reset_frame_geometry_cache() { batch_fixed_input = nullptr; }
+  // fixed_geometry requires immutable device boxes until the cache is reset.
   bool compute_frame_batch(const std::vector<Box>&, const std::vector<int>&,
     const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,
-    GPU_Vector<double>&, GPU_Vector<double>&, const Box*, int, bool = true);
+    GPU_Vector<double>&, GPU_Vector<double>&, const Box*, int, bool = true, bool = false);
   bool compute_frame_reference(const std::vector<Box>&, const std::vector<int>&,
     const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,
     GPU_Vector<double>&, GPU_Vector<double>&);
@@ -99,6 +101,32 @@ protected:
   GPU_Vector<double> batch_energy, batch_force_rm, batch_virial_rm;
   GPU_Vector<Box> batch_boxes;
   GPU_Vector<DPFrameCells> batch_cells;
+  const Box* batch_fixed_input = nullptr;
+  // Skin-cached candidate CSR for fixed-geometry transport batches
+  GPU_Vector<DPFrameCells> batch_cand_cells;
+  GPU_Vector<double> batch_pos_ref;
+  GPU_Vector<int> batch_cand_counts, batch_cand_offsets, batch_cand_j;
+  GPU_Vector<std::int64_t> batch_cand_abc;
+  GPU_Vector<int> batch_counts32, batch_edge_offsets32;
+  GPU_Vector<int> batch_need_rebuild, batch_cand_total, batch_prev_ne;
+  // Thick-box contiguous cell-sorted buffers & AoS double4 wrapped positions
+  GPU_Vector<double> batch_pos4;           // 4 * n doubles (aligned double4)
+  GPU_Vector<double> batch_sorted_pos4;    // 4 * n doubles (aligned double4)
+  GPU_Vector<int> batch_sorted_id, batch_sorted_type;
+  GPU_Vector<int> batch_atom_cell, batch_cell_counts, batch_cell_offsets, batch_cell_cursor;
+  int batch_cell_scan_n_ = 0;
+  size_t batch_cell_scan_bytes_ = 0;
+  int* batch_rebuild_host_ = nullptr;
+  bool batch_cand_valid_ = false;
+  bool batch_excluded_symmetric_ = true;
+  bool batch_cand_cells_ready_ = false;
+  bool batch_guards_init_ = false;
+  bool batch_guards_has_src_order_ = false;
+  Box batch_cand_box_{};
+  const int* batch_model_type_src_ = nullptr;
+  int batch_cand_storage_ = 0;
+  size_t batch_scan32_bytes_ = 0;
+  int batch_scan32_n_ = 0;
   GPU_Vector<unsigned char> batch_cub_scratch;
   std::vector<int> batch_excluded_host, batch_offsets_host;
   std::vector<Box> batch_boxes_host_cache;
