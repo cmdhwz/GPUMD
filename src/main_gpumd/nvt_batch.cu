@@ -37,14 +37,20 @@
 namespace {
 #ifdef USE_DEEPMD
 using Tokens = std::vector<std::string>;
+struct Segment {
+  int steps = 0;
+  double dt = 1.0 / TIME_UNIT_CONVERSION, t1 = 0, t2 = 0, tau = 0;
+  Tokens ensemble;
+  std::vector<Tokens> outputs;
+};
 struct Settings {
-  int width = 128, steps = 0;
-  double dt = 1.0 / TIME_UNIT_CONVERSION, initial = 300, t1 = 0, t2 = 0, tau = 0;
+  int width = 128;
+  double initial = 300;
   unsigned long long seed = static_cast<unsigned long long>(std::time(nullptr));
   bool batch = true;
   std::string source;
-  Tokens potential, ensemble;
-  std::vector<Tokens> outputs;
+  Tokens potential;
+  std::vector<Segment> segments;
 };
 struct Lane {
   Atom atom;
@@ -186,32 +192,17 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   GPU_Vector<Box> device_boxes(boxes.size());
   device_boxes.copy_from_host(boxes.data());
   dp.reset_frame_geometry_cache();
-  Ensemble_LAN lan(s.ensemble, empty_groups);
+  Ensemble_LAN lan(s.segments.front().ensemble, empty_groups);
   lan.initialize_batch(offsets, s.seed, first);
-  Integrate integrate;
   Box dummy_box = boxes.front();
-  integrate.parse_ensemble(s.ensemble, packed, dummy_box, empty_groups);
   Force force;
-  for (size_t j = 0; j < lanes.size(); ++j) {
-    Lane& l = *lanes[j];
-    if (!s.outputs.empty()) allocate_memory_gpu(l.groups, l.atom, l.thermo);
-    for (auto tokens : s.outputs) {
-      int field = 0;
-      std::unique_ptr<Action> action;
-      if (tokens[0] == "dump_thermo") {
-        auto* d = new Dump_Thermo(tokens); d->set_output_directory(inputs[first+j].output_dir + "/");
-        action.reset(d); field = THERMO;
-      } else if (tokens[0] == "dump_restart") {
-        auto* d = new Dump_Restart(tokens); d->set_output_directory(inputs[first+j].output_dir + "/");
-        action.reset(d); field = POSITION;
-      } else {
-        tokens[2] = inputs[first+j].output_dir + "/" + tokens[2];
-        action.reset(new Dump_XYZ(tokens, l.groups, l.atom, false)); field = POSITION | THERMO;
-        if (std::find(tokens.begin()+3, tokens.end(), "force") != tokens.end()) field |= FORCE;
-      }
-      l.intervals.push_back(positive_int(tokens[1])); l.fields.push_back(field);
-      l.actions.push_back(std::move(action));
-      l.actions.back()->pre_run(s.steps, s.dt, integrate, l.groups, l.atom, l.box, force);
+  bool any_outputs = false;
+  for (const auto& seg : s.segments)
+    if (!seg.outputs.empty()) { any_outputs = true; break; }
+  if (any_outputs) {
+    for (size_t j = 0; j < lanes.size(); ++j) {
+      Lane& l = *lanes[j];
+      allocate_memory_gpu(l.groups, l.atom, l.thermo);
     }
   }
   auto compute = [&](bool virial) {
@@ -224,45 +215,80 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   compute(false);
   CHECK(gpuDeviceSynchronize());
   const auto begin = std::chrono::steady_clock::now();
-  for (int step = 0; step < s.steps; ++step) {
-    int fields = 0;
-    for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
-      if ((step+1) % lanes.front()->intervals[k] == 0) fields |= lanes.front()->fields[k];
-    const double target = s.t1 + (s.t2-s.t1) * static_cast<double>(step) / s.steps;
-    integrate.get_ensemble()->temperature = target;
-    lan.advance_batch(true, s.dt, target, packed);
-    compute((fields & THERMO) != 0);
-    lan.advance_batch(false, s.dt, target, packed);
-    if (!fields) continue;
+  long long total_steps = 0;
+  double elapsed_time = 0.0;
+  for (size_t seg_idx = 0; seg_idx < s.segments.size(); ++seg_idx) {
+    const Segment& seg = s.segments[seg_idx];
+    lan.set_batch_coupling(seg.tau);
+    Integrate integrate;
+    integrate.parse_ensemble(seg.ensemble, packed, dummy_box, empty_groups);
     for (size_t j = 0; j < lanes.size(); ++j) {
-      Lane& l = *lanes[j]; const int n = l.atom.number_of_atoms, off = offsets[j];
-      if (fields & POSITION) {
-        copy_lane(packed.position_per_atom, l.atom.position_per_atom, total, off, n, 3);
-        wrap_snapshot<<<(n-1)/128+1, 128>>>(n, l.box, l.atom.position_per_atom.data());
-        GPU_CHECK_KERNEL
+      Lane& l = *lanes[j];
+      l.actions.clear(); l.intervals.clear(); l.fields.clear();
+      for (auto tokens : seg.outputs) {
+        int field = 0;
+        std::unique_ptr<Action> action;
+        if (tokens[0] == "dump_thermo") {
+          auto* d = new Dump_Thermo(tokens); d->set_output_directory(inputs[first+j].output_dir + "/");
+          action.reset(d); field = THERMO;
+        } else if (tokens[0] == "dump_restart") {
+          auto* d = new Dump_Restart(tokens); d->set_output_directory(inputs[first+j].output_dir + "/");
+          action.reset(d); field = POSITION;
+        } else {
+          tokens[2] = inputs[first+j].output_dir + "/" + tokens[2];
+          action.reset(new Dump_XYZ(tokens, l.groups, l.atom, false)); field = POSITION | THERMO;
+          if (std::find(tokens.begin()+3, tokens.end(), "force") != tokens.end()) field |= FORCE;
+        }
+        l.intervals.push_back(positive_int(tokens[1])); l.fields.push_back(field);
+        l.actions.push_back(std::move(action));
+        l.actions.back()->pre_run(seg.steps, seg.dt, integrate, l.groups, l.atom, l.box, force);
       }
-      copy_lane(packed.velocity_per_atom, l.atom.velocity_per_atom, total, off, n, 3);
-      if (fields & FORCE) copy_lane(packed.force_per_atom, l.atom.force_per_atom, total, off, n, 3);
-      if (fields & THERMO) {
-        copy_lane(packed.potential_per_atom, l.atom.potential_per_atom, total, off, n, 1);
-        copy_lane(packed.virial_per_atom, l.atom.virial_per_atom, total, off, n, 9);
-        lan.find_thermo(l.box.get_volume(), l.groups, l.atom.mass, l.atom.potential_per_atom,
-                        l.atom.velocity_per_atom, l.atom.virial_per_atom, l.thermo);
-      }
-      for (size_t k = 0; k < l.actions.size(); ++k)
-        if ((step+1) % l.intervals[k] == 0)
-          l.actions[k]->end_of_step(s.steps, step, -1, -1, (step+1)*s.dt, target,
-                                    integrate, l.box, l.groups, l.thermo, l.atom, force);
     }
+    for (int step = 0; step < seg.steps; ++step) {
+      int fields = 0;
+      for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
+        if ((step+1) % lanes.front()->intervals[k] == 0) fields |= lanes.front()->fields[k];
+      const double target = seg.t1 + (seg.t2-seg.t1) * static_cast<double>(step) / seg.steps;
+      integrate.get_ensemble()->temperature = target;
+      lan.advance_batch(true, seg.dt, target, packed);
+      compute((fields & THERMO) != 0);
+      lan.advance_batch(false, seg.dt, target, packed);
+      elapsed_time += seg.dt;
+      if (!fields) continue;
+      for (size_t j = 0; j < lanes.size(); ++j) {
+        Lane& l = *lanes[j]; const int n = l.atom.number_of_atoms, off = offsets[j];
+        if (fields & POSITION) {
+          copy_lane(packed.position_per_atom, l.atom.position_per_atom, total, off, n, 3);
+          wrap_snapshot<<<(n-1)/128+1, 128>>>(n, l.box, l.atom.position_per_atom.data());
+          GPU_CHECK_KERNEL
+        }
+        copy_lane(packed.velocity_per_atom, l.atom.velocity_per_atom, total, off, n, 3);
+        if (fields & FORCE) copy_lane(packed.force_per_atom, l.atom.force_per_atom, total, off, n, 3);
+        if (fields & THERMO) {
+          copy_lane(packed.potential_per_atom, l.atom.potential_per_atom, total, off, n, 1);
+          copy_lane(packed.virial_per_atom, l.atom.virial_per_atom, total, off, n, 9);
+          lan.find_thermo(l.box.get_volume(), l.groups, l.atom.mass, l.atom.potential_per_atom,
+                          l.atom.velocity_per_atom, l.atom.virial_per_atom, l.thermo);
+        }
+        for (size_t k = 0; k < l.actions.size(); ++k)
+          if ((step+1) % l.intervals[k] == 0)
+            l.actions[k]->end_of_step(seg.steps, step, -1, -1, elapsed_time, target,
+                                      integrate, l.box, l.groups, l.thermo, l.atom, force);
+      }
+    }
+    for (auto& l : lanes) {
+      for (auto& a : l->actions)
+        a->post_run(l->atom, l->box, integrate, seg.steps, seg.dt, seg.t2);
+      l->actions.clear(); l->intervals.clear(); l->fields.clear();
+    }
+    total_steps += seg.steps;
   }
   CHECK(gpuDeviceSynchronize());
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
-  const long long dispatches = static_cast<long long>(s.steps) + 1;
-  std::printf("nvt_batch: %s, %zu lanes, %lld dispatches, %lld model calls, step loop %.6g s.\n",
-    s.batch ? "DP batch" : "DP reference", lanes.size(), dispatches,
+  const long long dispatches = total_steps + 1;
+  std::printf("nvt_batch: %s, %zu lanes, %zu segment(s), %lld dispatches, %lld model calls, step loop %.6g s.\n",
+    s.batch ? "DP batch" : "DP reference", lanes.size(), s.segments.size(), dispatches,
     s.batch ? dispatches : dispatches*static_cast<long long>(lanes.size()), seconds);
-  for (auto& l : lanes) for (auto& a : l->actions)
-    a->post_run(l->atom, l->box, integrate, s.steps, s.dt, s.t2);
 }
 #endif
 } // namespace
@@ -279,22 +305,22 @@ bool execute_nvt_batch(const RunInput& input) {
   else if (command->tokens.size() != 2) PRINT_INPUT_ERROR("Use nvt_batch [width] <directory|multiframe.xyz>.");
   if (s.width > 65535) PRINT_INPUT_ERROR("nvt_batch width exceeds 65535.");
   s.source = command->tokens.back();
-  bool seen = false, ran = false, velocity = false, timestep = false, dp_seen = false;
-  std::set<std::string> names{"model.xyz", "restart.xyz", "thermo.out"};
+  bool seen = false, velocity = false, dp_seen = false;
+  Segment cur;
+  bool seg_has_cmd = false, seg_ensemble = false, seg_timestep = false;
+  std::set<std::string> seg_names{"model.xyz", "restart.xyz", "thermo.out"};
+  std::set<std::string> all_output_names;
   for (const auto& line : input.lines()) {
     const auto& t = line.tokens; if (t.empty()) continue;
     if (&line == command) { if (seen) PRINT_INPUT_ERROR("Duplicate nvt_batch."); seen = true; continue; }
-    if (!seen || ran) PRINT_INPUT_ERROR("nvt_batch must be first and supports one run segment.");
+    if (!seen) PRINT_INPUT_ERROR("nvt_batch must be the first command.");
     if (t[0] == "potential") {
-      if (!s.potential.empty() || t.size() != 3) PRINT_INPUT_ERROR("Use potential <dp settings> <model> once.");
+      if (!s.segments.empty() || !s.potential.empty() || t.size() != 3)
+        PRINT_INPUT_ERROR("Use potential <dp settings> <model> once before the first run.");
       s.potential = t;
-    } else if (t[0] == "ensemble") {
-      if (!s.ensemble.empty() || t.size() != 5 || t[1] != "nvt_lan") PRINT_INPUT_ERROR("Use ensemble nvt_lan T_start T_stop tau once.");
-      s.t1 = positive(t[2]); s.t2 = positive(t[3]); s.tau = positive(t[4]);
-      if (s.tau < 1) PRINT_INPUT_ERROR("nvt_lan tau must be at least 1.");
-      s.ensemble = t;
     } else if (t[0] == "velocity") {
-      if (velocity || (t.size() != 2 && t.size() != 4)) PRINT_INPUT_ERROR("Use velocity T [seed N] once.");
+      if (!s.segments.empty() || velocity || (t.size() != 2 && t.size() != 4))
+        PRINT_INPUT_ERROR("Use velocity T [seed N] once before the first run.");
       velocity = true; s.initial = positive(t[1]);
       if (t.size() == 4) {
         char* end = nullptr; errno = 0; const long seed = std::strtol(t[3].c_str(), &end, 10);
@@ -302,30 +328,54 @@ bool execute_nvt_batch(const RunInput& input) {
           PRINT_INPUT_ERROR("Invalid velocity seed.");
         s.seed = static_cast<unsigned long long>(seed);
       }
-    } else if (t[0] == "time_step") {
-      if (timestep || t.size() != 2) PRINT_INPUT_ERROR("Use a fixed time_step once.");
-      timestep = true; s.dt = positive(t[1]) / TIME_UNIT_CONVERSION;
     } else if (t[0] == "dp_batch") {
-      if (dp_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off")) PRINT_INPUT_ERROR("Use dp_batch on|off once.");
+      if (!s.segments.empty() || dp_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use dp_batch on|off once before the first run.");
       dp_seen = true; s.batch = t[1] == "on";
+    } else if (t[0] == "ensemble") {
+      if (seg_ensemble || t.size() != 5 || t[1] != "nvt_lan")
+        PRINT_INPUT_ERROR("Use ensemble nvt_lan T_start T_stop tau at most once per run segment.");
+      cur.t1 = positive(t[2]); cur.t2 = positive(t[3]); cur.tau = positive(t[4]);
+      if (cur.tau < 1) PRINT_INPUT_ERROR("nvt_lan tau must be at least 1.");
+      cur.ensemble = t;
+      seg_ensemble = true; seg_has_cmd = true;
+    } else if (t[0] == "time_step") {
+      if (seg_timestep || t.size() != 2)
+        PRINT_INPUT_ERROR("Use time_step at most once per run segment.");
+      cur.dt = positive(t[1]) / TIME_UNIT_CONVERSION;
+      seg_timestep = true; seg_has_cmd = true;
     } else if (t[0] == "dump_thermo" || t[0] == "dump_restart" || t[0] == "dump_xyz") {
-      if ((t[0] != "dump_xyz" && t.size() != 2) || (t[0] == "dump_xyz" && t.size() < 3)) PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
+      if ((t[0] != "dump_xyz" && t.size() != 2) || (t[0] == "dump_xyz" && t.size() < 3))
+        PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
       positive_int(t[1]);
       if (t[0] == "dump_xyz") {
         if (!valid_filename(t[2])) PRINT_INPUT_ERROR("nvt_batch dump_xyz requires a plain filename.");
         std::string name = t[2]; std::transform(name.begin(), name.end(), name.begin(),
           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (!names.insert(name).second) PRINT_INPUT_ERROR("nvt_batch output filenames collide.");
+        if (!seg_names.insert(name).second) PRINT_INPUT_ERROR("nvt_batch output filenames collide within a run segment.");
         for (size_t i = 3; i < t.size(); ++i)
-          if (t[i] == "charge" || t[i] == "bec" || t[i] == "unwrapped_position") PRINT_INPUT_ERROR("Unsupported nvt_batch XYZ quantity.");
-      } else for (const auto& old : s.outputs) if (old[0] == t[0]) PRINT_INPUT_ERROR("Duplicate nvt_batch output.");
-      s.outputs.push_back(t);
+          if (t[i] == "charge" || t[i] == "bec" || t[i] == "unwrapped_position")
+            PRINT_INPUT_ERROR("Unsupported nvt_batch XYZ quantity.");
+        all_output_names.insert(t[2]);
+      } else {
+        for (const auto& old : cur.outputs) if (old[0] == t[0]) PRINT_INPUT_ERROR("Duplicate nvt_batch output in a run segment.");
+        all_output_names.insert(t[0] == "dump_thermo" ? "thermo.out" : "restart.xyz");
+      }
+      cur.outputs.push_back(t);
+      seg_has_cmd = true;
     } else if (t[0] == "run") {
       if (t.size() != 2) PRINT_INPUT_ERROR("Use run <steps>.");
-      s.steps = positive_int(t[1]); ran = true;
+      if (cur.ensemble.empty()) PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan before run.");
+      cur.steps = positive_int(t[1]);
+      s.segments.push_back(cur);
+      cur.steps = 0;
+      cur.outputs.clear();
+      seg_has_cmd = false; seg_ensemble = false; seg_timestep = false;
+      seg_names = {"model.xyz", "restart.xyz", "thermo.out"};
     } else PRINT_INPUT_ERROR("Unsupported nvt_batch command.");
   }
-  if (!ran || s.potential.empty() || s.ensemble.empty()) PRINT_INPUT_ERROR("nvt_batch requires potential, ensemble and run.");
+  if (s.segments.empty() || s.potential.empty() || seg_has_cmd)
+    PRINT_INPUT_ERROR("nvt_batch requires potential, ensemble, and run (with no trailing commands after the last run).");
   std::ifstream settings(s.potential[1]); auto header = get_tokens(settings);
   if (header.empty() || header[0] != "dp") PRINT_INPUT_ERROR("nvt_batch requires DeePMD settings.");
   const auto inputs = discover_batch_inputs(s.source);
@@ -339,9 +389,7 @@ bool execute_nvt_batch(const RunInput& input) {
   for (const auto& path : {s.potential[1], s.potential[2], std::string("run.in")})
     if (file_id(path, id)) input_ids.insert(id);
   for (const auto& source : inputs) if (file_id(source.xyz_path, id)) input_ids.insert(id);
-  for (const auto& item : inputs) for (const auto& output : s.outputs) {
-    const std::string name = output[0] == "dump_thermo" ? "thermo.out" :
-      output[0] == "dump_restart" ? "restart.xyz" : output[2];
+  for (const auto& item : inputs) for (const auto& name : all_output_names) {
     const std::string path = item.output_dir + "/" + name;
     if (check_output_file(path)) {
       if (!file_id(path, id)) PRINT_INPUT_ERROR("Cannot inspect nvt_batch output file identity.");

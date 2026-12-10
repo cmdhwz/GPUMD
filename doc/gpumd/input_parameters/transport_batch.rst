@@ -107,8 +107,11 @@ optional seed initializes both velocities and thermostat streams. Restart files
 save coordinates and velocities but not random-generator state, so restarting
 does not reproduce an uninterrupted trajectory step by step.
 
-This driver accepts one fixed-cell ``run`` segment, one ``nvt_lan`` ensemble,
-and the three output commands shown. XYZ output requires a plain filename;
+This driver accepts one or more fixed-cell ``run`` segments, each using an
+``nvt_lan`` ensemble (subsequent segments inherit ``time_step`` and
+``ensemble`` from the previous segment unless overridden) and its own optional
+``dump_thermo``, ``dump_xyz``, and ``dump_restart`` commands. XYZ output
+requires a plain filename;
 charge, BEC, unwrapped positions, wildcard filenames, and restart backup
 directories are unsupported. ``dp_batch off`` selects the per-frame DeePMD
 reference backend using the same integrator. Ordinary non-batch NVT runs are
