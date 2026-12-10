@@ -226,6 +226,14 @@ __global__ void dp_fill_model_type_once(int n, const int* __restrict__ type, int
   if (i < n) model_type[i] = static_cast<int64_t>(type[i]);
 }
 
+__global__ void dp_fill_atom_frame(const int* __restrict__ frame_offsets, int* atom_frame)
+{
+  const int frame = blockIdx.y;
+  const int begin = frame_offsets[frame], end = frame_offsets[frame + 1];
+  const int i = begin + blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < end) atom_frame[i] = frame;
+}
+
 __global__ void dp_check_drift(
   int n, double half_skin_sq, const double* __restrict__ pos, const double* __restrict__ pos_ref,
   int* need_rebuild)
@@ -369,7 +377,8 @@ __global__ void dp_finish_cand_count(
 // Cooperative 16-thread sub-warp (half-warp) candidate filtering: count edges within rc
 template<bool IsOrtho>
 __global__ void dp_filter_cand_count(
-  int n, double rc2, Box box, const double* __restrict__ pos,
+  int n, double rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const double* __restrict__ pos,
   const int* __restrict__ cand_offsets, const int* __restrict__ cand_j,
   const int64_t* __restrict__ cand_abc, int* counts)
 {
@@ -382,7 +391,7 @@ __global__ void dp_filter_cand_count(
   const double xi = pos[atom], yi = pos[atom + n], zi = pos[atom + 2 * n];
   const int begin = cand_offsets[atom];
   const int end = cand_offsets[atom + 1];
-  const double* h = box.cpu_h;
+  const double* h = boxes[atom_frame[atom]].cpu_h;
   int count = 0;
   for (int c = begin + sub_lane; c < end; c += 16) {
     const int j = cand_j[c];
@@ -439,7 +448,8 @@ __global__ void dp_frame_rows_device(
 // Cooperative 16-thread sub-warp (half-warp) edge fill + optional direct symmetric source_order
 template<bool IsOrtho, bool DirectSourceOrder, bool CountSource>
 __global__ void dp_filter_cand_fill(
-  int n, int storage, double rc2, Box box, const double* __restrict__ pos,
+  int n, int storage, double rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const double* __restrict__ pos,
   const int* __restrict__ cand_offsets, const int* __restrict__ cand_j,
   const int64_t* __restrict__ cand_abc, const int* __restrict__ edge_offsets,
   int* source, float* vec, int* source_cursor_or_count, int64_t* source_order)
@@ -454,7 +464,7 @@ __global__ void dp_filter_cand_fill(
   const int begin = cand_offsets[atom];
   const int end = cand_offsets[atom + 1];
   const int row_base = edge_offsets[atom];
-  const double* h = box.cpu_h;
+  const double* h = boxes[atom_frame[atom]].cpu_h;
   int written = 0;
 #ifdef USE_HIP
   __shared__ int s_keep[BLOCK_SIZE_FORCE];
@@ -567,12 +577,6 @@ __global__ void dp_fill_canonical_guards_device(
 // - Aligned double4 wrapped positions (1 cache line per neighbor)
 // - cand_j-only candidate CSR (4 bytes/cand, zero cand_abc storage/bandwidth)
 // ============================================================================
-struct DPThickGrid {
-  int nx, ny, nz;
-  int sx, sy, sz; // stencil half-width (1 or 2)
-  double wx, wy, wz; // cell width (for orthogonal corner pruning)
-};
-
 __device__ __forceinline__ double4 dp_wrap_atom(
   const double* __restrict__ pos, int n, int i, const Box& box, bool is_ortho)
 {
@@ -599,11 +603,13 @@ __device__ __forceinline__ double4 dp_wrap_atom(
 
 template<bool IsOrtho>
 __global__ void dp_wrap_pos4_and_check_drift(
-  int n, double half_skin_sq, Box box, const double* __restrict__ pos,
+  int n, double half_skin_sq, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const double* __restrict__ pos,
   const double* __restrict__ pos_ref, double4* pos4, int* need_rebuild)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
+  const Box box = boxes[atom_frame[i]];
   const double x = pos[i], y = pos[i + n], z = pos[i + 2 * n];
   const double dx = x - pos_ref[i];
   const double dy = y - pos_ref[i + n];
@@ -618,7 +624,8 @@ __global__ void dp_wrap_pos4_and_check_drift(
 
 template<bool IsOrtho>
 __global__ void dp_thick_count_cells(
-  int total, const int* __restrict__ frame_offsets, Box box, DPThickGrid tg,
+  int total, const int* __restrict__ frame_offsets, const Box* __restrict__ boxes,
+  const DPThickGrid* __restrict__ grids,
   const double* __restrict__ pos, const int* __restrict__ types, int nt,
   int* invalid, double* pos_ref, double4* pos4, int* atom_cell, int* cell_counts)
 {
@@ -626,6 +633,8 @@ __global__ void dp_thick_count_cells(
   const int begin = frame_offsets[frame], end = frame_offsets[frame + 1];
   const int i = begin + blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= end) return;
+  const Box box = boxes[frame];
+  const DPThickGrid tg = grids[frame];
   const double x = pos[i], y = pos[i + total], z = pos[i + 2 * total];
   pos_ref[i] = x;
   pos_ref[i + total] = y;
@@ -656,8 +665,7 @@ __global__ void dp_thick_count_cells(
   const int bx = dp_bin(sx, tg.nx, box.pbc_x);
   const int by = dp_bin(sy, tg.ny, box.pbc_y);
   const int bz = dp_bin(sz, tg.nz, box.pbc_z);
-  const int cells_per_frame = tg.nx * tg.ny * tg.nz;
-  const int cell = frame * cells_per_frame + (bx * tg.ny + by) * tg.nz + bz;
+  const int cell = tg.cell_base + (bx * tg.ny + by) * tg.nz + bz;
   atom_cell[i] = cell;
   atomicAdd(cell_counts + cell, 1);
 }
@@ -691,7 +699,8 @@ __global__ void dp_thick_scatter_cells(
 
 template<bool Fill, bool IsOrtho, bool HasExclude>
 __global__ void dp_thick_cand_edges(
-  const int* __restrict__ frame_offsets, Box box, DPThickGrid tg, double rc_cand_sq,
+  const int* __restrict__ frame_offsets, const Box* __restrict__ boxes,
+  const DPThickGrid* __restrict__ grids, double rc_cand_sq,
   const int* __restrict__ types, const int* __restrict__ excluded, int nt,
   const double4* __restrict__ pos4, const int* __restrict__ atom_cell,
   const int* __restrict__ cell_offsets, const double4* __restrict__ sorted_pos4,
@@ -707,8 +716,9 @@ __global__ void dp_thick_cand_edges(
     if (!Fill) cand_counts[i] = 0;
     return;
   }
-  const int cells_per_frame = tg.nx * tg.ny * tg.nz;
-  const int frame_cell_base = frame * cells_per_frame;
+  const Box box = boxes[frame];
+  const DPThickGrid tg = grids[frame];
+  const int frame_cell_base = tg.cell_base;
   const int local_cell = raw_cell - frame_cell_base;
   const int bz = local_cell % tg.nz;
   const int tmp = local_cell / tg.nz;
@@ -774,7 +784,8 @@ __global__ void dp_thick_cand_edges(
 
 template<bool IsOrtho>
 __global__ void dp_filter_thick_count(
-  int n, double rc2, Box box, const double4* __restrict__ pos4,
+  int n, double rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const double4* __restrict__ pos4,
   const int* __restrict__ cand_offsets, const int* __restrict__ cand_j, int* counts)
 {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -783,6 +794,7 @@ __global__ void dp_filter_thick_count(
   const int half_warp = lane >> 4;
   const int sub_lane = lane & 15;
   if (atom >= n) return;
+  const Box box = boxes[atom_frame[atom]];
   const double4 pi = pos4[atom];
   const int begin = cand_offsets[atom];
   const int end = cand_offsets[atom + 1];
@@ -823,7 +835,8 @@ __global__ void dp_filter_thick_count(
 
 template<bool IsOrtho, bool DirectSourceOrder, bool CountSource>
 __global__ void dp_filter_thick_fill(
-  int n, int storage, double rc2, Box box, const double4* __restrict__ pos4,
+  int n, int storage, double rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const double4* __restrict__ pos4,
   const int* __restrict__ cand_offsets, const int* __restrict__ cand_j,
   const int* __restrict__ edge_offsets, int* source, float* vec,
   int* source_cursor_or_count, int64_t* source_order)
@@ -834,6 +847,7 @@ __global__ void dp_filter_thick_fill(
   const int half_warp = lane >> 4;
   const int sub_lane = lane & 15;
   if (atom >= n) return;
+  const Box box = boxes[atom_frame[atom]];
   const double4 pi = pos4[atom];
   const int begin = cand_offsets[atom];
   const int end = cand_offsets[atom + 1];
@@ -970,20 +984,11 @@ bool DP::compute_frame_batch(
    batch_max_frame_atoms = max_frame_atoms;
  }
 
- // Fast path for fixed-geometry uniform-box transport batches (HNEMD / NVE):
- // Uses skin-cached candidate CSR + cooperative 16-thread sub-warp filtering +
- // direct symmetric source_order + zero per-step edge-count D2H sync.
- bool use_cand_fast_path = fixed_geometry && device_replica_boxes && beads_per_replica == 1;
- if (use_cand_fast_path) {
-   const Box& b0 = boxes[0];
-   for (int b = 1; b < nf && use_cand_fast_path; ++b) {
-     const Box& bx = boxes[b];
-     if (bx.pbc_x != b0.pbc_x || bx.pbc_y != b0.pbc_y || bx.pbc_z != b0.pbc_z ||
-         std::memcmp(bx.cpu_h, b0.cpu_h, sizeof(b0.cpu_h)) != 0) {
-       use_cand_fast_path = false;
-     }
-   }
- }
+ // Fast path for fixed-geometry transport/NVT batches (supports both uniform
+ // and heterogeneous per-frame fixed boxes): skin-cached candidate CSR +
+ // cooperative 16-thread sub-warp filtering + direct symmetric source_order +
+ // zero per-step edge-count D2H sync.
+ const bool use_cand_fast_path = fixed_geometry && device_replica_boxes && beads_per_replica == 1;
  if (use_cand_fast_path) {
    const double skin = rc < 2.4 ? 0.25 * rc : 0.8;
    const double rc_cand = rc + skin;
@@ -998,6 +1003,8 @@ bool DP::compute_frame_batch(
    dp_grow(batch_cand_counts, n); dp_grow(batch_cand_offsets, n + 1);
    dp_grow(batch_counts32, n); dp_grow(batch_edge_offsets32, n);
    dp_grow(batch_need_rebuild, 1); dp_grow(batch_cand_total, 1); dp_grow(batch_prev_ne, 1);
+   dp_grow(batch_atom_frame, n);
+   dp_grow(batch_thick_grids, nf);
    if (!batch_rebuild_host_) {
 #ifdef USE_HIP
      CHECK(hipHostMalloc(&batch_rebuild_host_, sizeof(int)));
@@ -1012,33 +1019,45 @@ bool DP::compute_frame_batch(
      batch_scan32_n_ = n;
      dp_grow(batch_cub_scratch, batch_scan32_bytes_);
    }
-   if (batch_model_type_src_ != type.data()) {
+   if (batch_model_type_src_ != type.data() || offsets_changed) {
      dp_fill_model_type_once<<<grid, BLOCK_SIZE_FORCE>>>(n, type.data(), batch_model_type.data());
+     dp_fill_atom_frame<<<frame_grid, BLOCK_SIZE_FORCE>>>(batch_frame_offsets.data(), batch_atom_frame.data());
      GPU_CHECK_KERNEL
      batch_model_type_src_ = type.data();
    }
-   const Box& b0_ref = boxes[0];
-   const bool box_changed = !batch_cand_cells_ready_ ||
-     batch_cand_box_.pbc_x != b0_ref.pbc_x || batch_cand_box_.pbc_y != b0_ref.pbc_y ||
-     batch_cand_box_.pbc_z != b0_ref.pbc_z ||
-     std::memcmp(batch_cand_box_.cpu_h, b0_ref.cpu_h, sizeof(b0_ref.cpu_h)) != 0;
+   bool box_changed = !batch_cand_cells_ready_ || batch_cand_boxes_cache_.size() != boxes.size();
+   for (int b = 0; !box_changed && b < nf; ++b) {
+     const Box& bx = boxes[b];
+     const Box& old = batch_cand_boxes_cache_[b];
+     box_changed = bx.pbc_x != old.pbc_x || bx.pbc_y != old.pbc_y || bx.pbc_z != old.pbc_z ||
+       std::memcmp(bx.cpu_h, old.cpu_h, sizeof(bx.cpu_h)) != 0;
+   }
    if (batch_fixed_input != device_replica_boxes || box_changed) {
      batch_cand_valid_ = false;
      batch_cand_cells_ready_ = false;
    }
-   const Box b0 = b0_ref;
-   const bool is_ortho =
-     b0.cpu_h[1] == 0.0 && b0.cpu_h[2] == 0.0 && b0.cpu_h[3] == 0.0 &&
-     b0.cpu_h[5] == 0.0 && b0.cpu_h[6] == 0.0 && b0.cpu_h[7] == 0.0;
-   const double vol0 = b0.get_volume();
-   const double thick_x = vol0 > 0.0 ? vol0 / b0.get_area(0) : 0.0;
-   const double thick_y = vol0 > 0.0 ? vol0 / b0.get_area(1) : 0.0;
-   const double thick_z = vol0 > 0.0 ? vol0 / b0.get_area(2) : 0.0;
-   const bool is_thick =
-     std::isfinite(vol0) && vol0 > 0.0 &&
-     (!b0.pbc_x || thick_x > 2.0 * rc_cand + 1e-6) &&
-     (!b0.pbc_y || thick_y > 2.0 * rc_cand + 1e-6) &&
-     (!b0.pbc_z || thick_z > 2.0 * rc_cand + 1e-6);
+   bool is_ortho = true;
+   bool is_thick = true;
+   for (int b = 0; b < nf; ++b) {
+     const Box& bx = boxes[b];
+     if (bx.cpu_h[1] != 0.0 || bx.cpu_h[2] != 0.0 || bx.cpu_h[3] != 0.0 ||
+         bx.cpu_h[5] != 0.0 || bx.cpu_h[6] != 0.0 || bx.cpu_h[7] != 0.0) {
+       is_ortho = false;
+     }
+     const double vol = bx.get_volume();
+     if (!std::isfinite(vol) || vol <= 0.0) {
+       is_thick = false;
+     } else {
+       const double tx = vol / bx.get_area(0);
+       const double ty = vol / bx.get_area(1);
+       const double tz = vol / bx.get_area(2);
+       if ((bx.pbc_x && !(tx > 2.0 * rc_cand + 1e-6)) ||
+           (bx.pbc_y && !(ty > 2.0 * rc_cand + 1e-6)) ||
+           (bx.pbc_z && !(tz > 2.0 * rc_cand + 1e-6))) {
+         is_thick = false;
+       }
+     }
+   }
    if (is_thick) {
      dp_grow(batch_pos4, size_t(n) * 4);
    }
@@ -1048,10 +1067,12 @@ bool DP::compute_frame_batch(
        auto* pos4 = reinterpret_cast<double4*>(batch_pos4.data());
        if (is_ortho) {
          dp_wrap_pos4_and_check_drift<true><<<grid, BLOCK_SIZE_FORCE>>>(
-           n, half_skin_sq, b0, position.data(), batch_pos_ref.data(), pos4, batch_need_rebuild.data());
+           n, half_skin_sq, device_replica_boxes, batch_atom_frame.data(),
+           position.data(), batch_pos_ref.data(), pos4, batch_need_rebuild.data());
        } else {
          dp_wrap_pos4_and_check_drift<false><<<grid, BLOCK_SIZE_FORCE>>>(
-           n, half_skin_sq, b0, position.data(), batch_pos_ref.data(), pos4, batch_need_rebuild.data());
+           n, half_skin_sq, device_replica_boxes, batch_atom_frame.data(),
+           position.data(), batch_pos_ref.data(), pos4, batch_need_rebuild.data());
        }
      } else {
        dp_check_drift<<<grid, BLOCK_SIZE_FORCE>>>(
@@ -1069,33 +1090,43 @@ bool DP::compute_frame_batch(
    }
    bool cand_ok = true;
    if (need_rebuild && is_thick) {
-     // Build contiguous cell-sorted half-width grid for thick boxes
-     const double th[3] = {thick_x, thick_y, thick_z};
-     int bins[3] = {1, 1, 1}, st[3] = {1, 1, 1};
-     for (int d = 0; d < 3; ++d) {
-       const int n2 = static_cast<int>(std::nextafter(2.0 * th[d] / rc_cand, 0.0));
-       if (n2 >= 5) {
-         bins[d] = std::min(n2, 64);
-         st[d] = 2;
-       } else {
-         const int n1 = std::max(1, static_cast<int>(std::nextafter(th[d] / rc_cand, 0.0)));
-         bins[d] = std::min(n1, 64);
-         st[d] = 1;
+     // Build contiguous cell-sorted half-width grids per frame
+     std::vector<DPThickGrid> host_grids(nf);
+     int total_cells = 0;
+     const int max_cells_per_frame = std::max(1, 262144 / nf);
+     for (int b = 0; b < nf; ++b) {
+       const Box& bx = boxes[b];
+       const double vol = bx.get_volume();
+       const double th[3] = {vol / bx.get_area(0), vol / bx.get_area(1), vol / bx.get_area(2)};
+       int bins[3] = {1, 1, 1}, st[3] = {1, 1, 1};
+       for (int d = 0; d < 3; ++d) {
+         const int n2 = static_cast<int>(std::nextafter(2.0 * th[d] / rc_cand, 0.0));
+         if (n2 >= 5) {
+           bins[d] = std::min(n2, 64);
+           st[d] = 2;
+         } else {
+           const int n1 = std::max(1, static_cast<int>(std::nextafter(th[d] / rc_cand, 0.0)));
+           bins[d] = std::min(n1, 64);
+           st[d] = 1;
+         }
        }
-     }
-     while (double(bins[0]) * bins[1] * bins[2] * nf > 262144.0) {
-       int d = bins[1] > bins[0] ? 1 : 0;
-       if (bins[2] > bins[d]) d = 2;
-       bins[d] = std::max(1, bins[d] / 2);
-       if (bins[d] < 5) {
-         const int n1 = std::max(1, static_cast<int>(std::nextafter(th[d] / rc_cand, 0.0)));
-         bins[d] = std::min(bins[d], n1);
-         st[d] = 1;
+       while (double(bins[0]) * bins[1] * bins[2] > double(max_cells_per_frame)) {
+         int d = bins[1] > bins[0] ? 1 : 0;
+         if (bins[2] > bins[d]) d = 2;
+         bins[d] = std::max(1, bins[d] / 2);
+         if (bins[d] < 5) {
+           const int n1 = std::max(1, static_cast<int>(std::nextafter(th[d] / rc_cand, 0.0)));
+           bins[d] = std::min(bins[d], n1);
+           st[d] = 1;
+         }
        }
+       host_grids[b] = {bins[0], bins[1], bins[2], st[0], st[1], st[2], total_cells,
+                        bx.cpu_h[0] / bins[0], bx.cpu_h[4] / bins[1], bx.cpu_h[8] / bins[2]};
+       total_cells += bins[0] * bins[1] * bins[2];
      }
-     DPThickGrid tg{bins[0], bins[1], bins[2], st[0], st[1], st[2],
-                    b0.cpu_h[0] / bins[0], b0.cpu_h[4] / bins[1], b0.cpu_h[8] / bins[2]};
-     const int total_cells = nf * bins[0] * bins[1] * bins[2];
+     if (!batch_cand_cells_ready_) {
+       batch_thick_grids.copy_from_host(host_grids.data(), nf);
+     }
      dp_grow(batch_sorted_pos4, size_t(n) * 4);
      dp_grow(batch_sorted_id, n);
      dp_grow(batch_sorted_type, n);
@@ -1117,11 +1148,13 @@ bool DP::compute_frame_batch(
      auto* sorted_pos4 = reinterpret_cast<double4*>(batch_sorted_pos4.data());
      if (is_ortho) {
        dp_thick_count_cells<true><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-         n, batch_frame_offsets.data(), b0, tg, position.data(), type.data(), nt,
+         n, batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(),
+         position.data(), type.data(), nt,
          batch_invalid.data(), batch_pos_ref.data(), pos4, batch_atom_cell.data(), batch_cell_counts.data());
      } else {
        dp_thick_count_cells<false><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-         n, batch_frame_offsets.data(), b0, tg, position.data(), type.data(), nt,
+         n, batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(),
+         position.data(), type.data(), nt,
          batch_invalid.data(), batch_pos_ref.data(), pos4, batch_atom_cell.data(), batch_cell_counts.data());
      }
      GPU_CHECK_KERNEL
@@ -1142,50 +1175,50 @@ bool DP::compute_frame_batch(
        if (fill) {
          if (is_ortho && !has_exclude)
            dp_thick_cand_edges<true, true, false><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              batch_cand_offsets.data(), batch_cand_j.data());
          else if (is_ortho)
            dp_thick_cand_edges<true, true, true><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              batch_cand_offsets.data(), batch_cand_j.data());
          else if (!has_exclude)
            dp_thick_cand_edges<true, false, false><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              batch_cand_offsets.data(), batch_cand_j.data());
          else
            dp_thick_cand_edges<true, false, true><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              batch_cand_offsets.data(), batch_cand_j.data());
        } else {
          if (is_ortho && !has_exclude)
            dp_thick_cand_edges<false, true, false><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              nullptr, nullptr);
          else if (is_ortho)
            dp_thick_cand_edges<false, true, true><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              nullptr, nullptr);
          else if (!has_exclude)
            dp_thick_cand_edges<false, false, false><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              nullptr, nullptr);
          else
            dp_thick_cand_edges<false, false, true><<<frame_grid, BLOCK_SIZE_FORCE>>>(
-             batch_frame_offsets.data(), b0, tg, rc_cand_sq, type.data(), batch_excluded.data(), nt,
+             batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(), rc_cand_sq, type.data(), batch_excluded.data(), nt,
              pos4, batch_atom_cell.data(), batch_cell_offsets.data(), sorted_pos4,
              batch_sorted_id.data(), batch_sorted_type.data(), batch_cand_counts.data(),
              nullptr, nullptr);
@@ -1220,7 +1253,7 @@ bool DP::compute_frame_batch(
        }
        batch_cand_valid_ = true;
        batch_cand_cells_ready_ = true;
-       batch_cand_box_ = b0_ref;
+       batch_cand_boxes_cache_ = boxes;
        batch_fixed_input = device_replica_boxes;
      }
    } else if (need_rebuild) {
@@ -1273,7 +1306,7 @@ bool DP::compute_frame_batch(
          batch_guards_init_ = false;
        }
        batch_cand_valid_ = true;
-       batch_cand_box_ = b0_ref;
+       batch_cand_boxes_cache_ = boxes;
        batch_fixed_input = device_replica_boxes;
      }
    }
@@ -1294,18 +1327,18 @@ bool DP::compute_frame_batch(
        const auto* pos4 = reinterpret_cast<const double4*>(batch_pos4.data());
        if (is_ortho) {
          dp_filter_thick_count<true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
+           n, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
        } else {
          dp_filter_thick_count<false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
+           n, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
        }
      } else if (is_ortho) {
        dp_filter_cand_count<true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-         n, rc2, b0, position.data(), batch_cand_offsets.data(),
+         n, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
          batch_cand_j.data(), batch_cand_abc.data(), batch_counts32.data());
      } else {
        dp_filter_cand_count<false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-         n, rc2, b0, position.data(), batch_cand_offsets.data(),
+         n, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
          batch_cand_j.data(), batch_cand_abc.data(), batch_counts32.data());
      }
      GPU_CHECK_KERNEL
@@ -1326,34 +1359,34 @@ bool DP::compute_frame_batch(
        if (is_ortho) {
          if (direct_src_order) {
            dp_filter_thick_fill<true, true, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_source_cursor.data(), canonical_source_order_.data());
          } else if (need_source_csr) {
            dp_filter_thick_fill<true, false, true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_src_count.data(), nullptr);
          } else {
            dp_filter_thick_fill<true, false, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              nullptr, nullptr);
          }
        } else {
          if (direct_src_order) {
            dp_filter_thick_fill<false, true, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_source_cursor.data(), canonical_source_order_.data());
          } else if (need_source_csr) {
            dp_filter_thick_fill<false, false, true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_src_count.data(), nullptr);
          } else {
            dp_filter_thick_fill<false, false, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, b0, pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              nullptr, nullptr);
          }
@@ -1361,36 +1394,36 @@ bool DP::compute_frame_batch(
      } else if (is_ortho) {
        if (direct_src_order) {
          dp_filter_cand_fill<true, true, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, storage, rc2, b0, position.data(), batch_cand_offsets.data(),
+           n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
            batch_cand_j.data(), batch_cand_abc.data(), batch_edge_offsets32.data(),
            batch_source.data(), batch_edge_vec.data(), batch_source_cursor.data(),
            canonical_source_order_.data());
        } else if (need_source_csr) {
          dp_filter_cand_fill<true, false, true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, storage, rc2, b0, position.data(), batch_cand_offsets.data(),
+           n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
            batch_cand_j.data(), batch_cand_abc.data(), batch_edge_offsets32.data(),
            batch_source.data(), batch_edge_vec.data(), batch_src_count.data(), nullptr);
        } else {
          dp_filter_cand_fill<true, false, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, storage, rc2, b0, position.data(), batch_cand_offsets.data(),
+           n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
            batch_cand_j.data(), batch_cand_abc.data(), batch_edge_offsets32.data(),
            batch_source.data(), batch_edge_vec.data(), nullptr, nullptr);
        }
      } else {
        if (direct_src_order) {
          dp_filter_cand_fill<false, true, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, storage, rc2, b0, position.data(), batch_cand_offsets.data(),
+           n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
            batch_cand_j.data(), batch_cand_abc.data(), batch_edge_offsets32.data(),
            batch_source.data(), batch_edge_vec.data(), batch_source_cursor.data(),
            canonical_source_order_.data());
        } else if (need_source_csr) {
          dp_filter_cand_fill<false, false, true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, storage, rc2, b0, position.data(), batch_cand_offsets.data(),
+           n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
            batch_cand_j.data(), batch_cand_abc.data(), batch_edge_offsets32.data(),
            batch_source.data(), batch_edge_vec.data(), batch_src_count.data(), nullptr);
        } else {
          dp_filter_cand_fill<false, false, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, storage, rc2, b0, position.data(), batch_cand_offsets.data(),
+           n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
            batch_cand_j.data(), batch_cand_abc.data(), batch_edge_offsets32.data(),
            batch_source.data(), batch_edge_vec.data(), nullptr, nullptr);
        }

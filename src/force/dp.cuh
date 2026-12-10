@@ -25,6 +25,7 @@
 
 namespace deepmd_compat = deepmd;
 struct DPFrameCells { int nx, ny, nz, base; double reach[3]; };
+struct DPThickGrid { int nx, ny, nz, sx, sy, sz, cell_base; double wx, wy, wz; };
 
 // DP neighbor list, which is the same as lammps neighbor list
 struct DP_NL {
@@ -83,6 +84,7 @@ public:
     batch_cand_storage_ = 0;
     batch_guards_init_ = false;
     batch_guards_has_src_order_ = false;
+    batch_cand_boxes_cache_.clear();
   }
   // fixed_geometry requires immutable device boxes until the cache is reset.
   bool compute_frame_batch(const std::vector<Box>&, const std::vector<int>&,
@@ -122,6 +124,8 @@ protected:
   GPU_Vector<double> batch_sorted_pos4;    // 4 * n doubles (aligned double4)
   GPU_Vector<int> batch_sorted_id, batch_sorted_type;
   GPU_Vector<int> batch_atom_cell, batch_cell_counts, batch_cell_offsets, batch_cell_cursor;
+  GPU_Vector<int> batch_atom_frame;
+  GPU_Vector<DPThickGrid> batch_thick_grids;
   int batch_cell_scan_n_ = 0;
   size_t batch_cell_scan_bytes_ = 0;
   int* batch_rebuild_host_ = nullptr;
@@ -130,7 +134,7 @@ protected:
   bool batch_cand_cells_ready_ = false;
   bool batch_guards_init_ = false;
   bool batch_guards_has_src_order_ = false;
-  Box batch_cand_box_{};
+  std::vector<Box> batch_cand_boxes_cache_;
   const int* batch_model_type_src_ = nullptr;
   int batch_cand_storage_ = 0;
   size_t batch_scan32_bytes_ = 0;

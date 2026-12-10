@@ -244,6 +244,11 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
         l.actions.back()->pre_run(seg.steps, seg.dt, integrate, l.groups, l.atom, l.box, force);
       }
     }
+    int min_thermo_interval = INT_MAX;
+    for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
+      if (lanes.front()->fields[k] & THERMO)
+        min_thermo_interval = std::min(min_thermo_interval, lanes.front()->intervals[k]);
+    const bool keep_virial = s.batch && min_thermo_interval <= 200;
     for (int step = 0; step < seg.steps; ++step) {
       int fields = 0;
       for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
@@ -251,7 +256,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
       const double target = seg.t1 + (seg.t2-seg.t1) * static_cast<double>(step) / seg.steps;
       integrate.get_ensemble()->temperature = target;
       lan.advance_batch(true, seg.dt, target, packed);
-      compute((fields & THERMO) != 0);
+      compute(keep_virial || (fields & THERMO) != 0);
       lan.advance_batch(false, seg.dt, target, packed);
       elapsed_time += seg.dt;
       if (!fields) continue;
