@@ -13,6 +13,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <regex>
@@ -30,7 +31,7 @@ namespace {
 using Tokens = std::vector<std::string>;
 struct Settings {
   bool hnemd = false, batch = true;
-  int width = 1, steps = 0;
+  int width = 1, steps = 0, diagnostics_interval = -1;
   double temperature = 0, dt = 1.0 / TIME_UNIT_CONVERSION;
   std::string source, temperature_text;
   Tokens potential, ensemble;
@@ -168,10 +169,13 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   compute(s.hnemd);
   measure.setup_force(s.dt, integrate, groups, atom, box, force);
   static bool diagnostics_started = false;
-  FILE* diagnostics = std::fopen("batch_diagnostics.out", diagnostics_started ? "a" : "w");
-  if (!diagnostics) PRINT_INPUT_ERROR("Cannot open batch_diagnostics.out.");
-  diagnostics_started = true;
-  for (int lane = 0; lane < count; ++lane) {
+  FILE* diagnostics = nullptr;
+  if (s.diagnostics_interval != 0) {
+    diagnostics = std::fopen("batch_diagnostics.out", diagnostics_started ? "a" : "w");
+    if (!diagnostics) PRINT_INPUT_ERROR("Cannot open batch_diagnostics.out.");
+    diagnostics_started = true;
+  }
+  for (int lane = 0; diagnostics && lane < count; ++lane) {
     double mass = 0, momentum[3] = {};
     for (int i = lane*n; i < (lane+1)*n; ++i) {
       mass += atom.cpu_mass[i];
@@ -183,9 +187,11 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
       momentum[0]/mass/TIME_UNIT_CONVERSION, momentum[1]/mass/TIME_UNIT_CONVERSION,
       momentum[2]/mass/TIME_UNIT_CONVERSION);
   }
-  std::vector<double> initial_energy(s.hnemd ? 0 : count), energies(s.hnemd ? 0 : 2*count);
+  const bool report_nve_energy = diagnostics && !s.hnemd;
+  std::vector<double> initial_energy(report_nve_energy ? count : 0),
+    energies(report_nve_energy ? 2*count : 0);
   GPU_Vector<double> device_energy;
-  if (!s.hnemd) device_energy.resize(2*count);
+  if (report_nve_energy) device_energy.resize(2*count);
   auto report_energy = [&](int step) {
     transport_batch_energy<<<count, 256>>>(n, total, atom.mass.data(),
       atom.velocity_per_atom.data(), atom.potential_per_atom.data(), device_energy.data());
@@ -203,7 +209,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
     }
     std::fflush(diagnostics);
   };
-  if (!s.hnemd) report_energy(0);
+  if (report_nve_energy) report_energy(0);
   CHECK(gpuDeviceSynchronize());
   const auto loop_begin = std::chrono::steady_clock::now();
   for (int step = 0; step < s.steps; ++step) {
@@ -216,13 +222,15 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
     measure.end_of_step(s.steps, step, integrate.get_fixed_group(), integrate.get_move_group(),
       (step + 1) * s.dt, s.hnemd ? integrate.get_temperature2() : s.temperature,
       integrate, box, groups, thermo, atom, force);
-    if (!s.hnemd && 10LL*(step+1)/s.steps > 10LL*step/s.steps) report_energy(step+1);
+    if (report_nve_energy && (s.diagnostics_interval < 0
+        ? 10LL*(step+1)/s.steps > 10LL*step/s.steps
+        : (step+1) % s.diagnostics_interval == 0)) report_energy(step+1);
   }
   CHECK(gpuDeviceSynchronize());
   const double loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-loop_begin).count();
   measure.post_run(atom, box, integrate, s.steps, s.dt, s.temperature);
   integrate.finalize(atom, box);
-  std::fclose(diagnostics);
+  if (diagnostics) std::fclose(diagnostics);
   printf("transport batch: %s, %d lanes, %lld dispatches, %lld model calls, step loop %.6g s.\n",
     s.batch ? "DP batch" : "DP reference", count, calls, s.batch ? calls : calls*count, loop_seconds);
 }
@@ -293,6 +301,15 @@ bool execute_transport_batch(const RunInput& input)
         PRINT_INPUT_ERROR("Use dp_batch on|off once.");
       dp_seen = true;
       s.batch = t[1] == "on";
+    } else if (t[0] == "batch_diagnostics_interval") {
+      if (s.diagnostics_interval >= 0 || t.size() != 2)
+        PRINT_INPUT_ERROR("Use batch_diagnostics_interval <nonnegative integer> once.");
+      char* end = nullptr;
+      errno = 0;
+      const long interval = std::strtol(t[1].c_str(), &end, 0);
+      if (errno || end == t[1].c_str() || *end || interval < 0 || interval > INT_MAX)
+        PRINT_INPUT_ERROR("Use batch_diagnostics_interval <nonnegative integer> once.");
+      s.diagnostics_interval = static_cast<int>(interval);
     } else if (t[0] == "ensemble") {
       if (!s.ensemble.empty()) PRINT_INPUT_ERROR("Transport batch requires one ensemble.");
       s.ensemble = t;

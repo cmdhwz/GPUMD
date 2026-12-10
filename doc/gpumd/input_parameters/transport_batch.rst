@@ -33,6 +33,18 @@ names produce ``hac_file_<name>.out``. The final wave can be smaller than the
 requested width. ``batch_diagnostics.out`` reports each lane's initial center
 of mass velocity and NVE energy drift.
 
+The optional ``batch_diagnostics_interval <nonnegative integer>`` command may
+appear once in the production block, before ``run``. If omitted, NVE reports
+energy at step 0 and at up to 10 progress milestones per wave. For example,
+``batch_diagnostics_interval 1000`` selects an interval of 1000 steps. A
+positive value reports step 0 and every exact multiple of that interval,
+counting integration steps from 1 separately for each wave. Zero disables
+diagnostics entirely and does not open or modify an existing
+``batch_diagnostics.out``. When enabled,
+all waves contribute to the same file. HNEMD reports only initial center of
+mass velocities, with no periodic energy reports, regardless of the positive
+interval. The filename is fixed.
+
 HNEMD
 -----
 
@@ -65,5 +77,6 @@ x field in the command; optional ``compute_shc`` uses direction 0 and records
 each driven direction. Results are appended to ``kappa_x.out``, ``kappa_y.out``,
 ``kappa_z.out`` and, if requested, ``shc_x.out``, ``shc_y.out``, ``shc_z.out``.
 The production command set is intentionally limited to the commands shown,
-plus ``dp_batch on|off``. WPE, NEP and other force models are not supported by
-these batch drivers. Ordinary GPUMD runs retain their existing behavior.
+plus ``dp_batch on|off`` and ``batch_diagnostics_interval``. WPE, NEP and other
+force models are not supported by these batch drivers. Ordinary GPUMD runs
+retain their existing behavior.
