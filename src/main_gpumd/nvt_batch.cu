@@ -309,7 +309,7 @@ bool execute_nvt_batch(const RunInput& input) {
   Segment cur;
   bool seg_has_cmd = false, seg_ensemble = false, seg_timestep = false;
   std::set<std::string> seg_names{"model.xyz", "restart.xyz", "thermo.out"};
-  std::set<std::string> all_output_names;
+  std::set<std::string> all_output_names, all_backup_dirs;
   for (const auto& line : input.lines()) {
     const auto& t = line.tokens; if (t.empty()) continue;
     if (&line == command) { if (seen) PRINT_INPUT_ERROR("Duplicate nvt_batch."); seen = true; continue; }
@@ -345,7 +345,9 @@ bool execute_nvt_batch(const RunInput& input) {
       cur.dt = positive(t[1]) / TIME_UNIT_CONVERSION;
       seg_timestep = true; seg_has_cmd = true;
     } else if (t[0] == "dump_thermo" || t[0] == "dump_restart" || t[0] == "dump_xyz") {
-      if ((t[0] != "dump_xyz" && t.size() != 2) || (t[0] == "dump_xyz" && t.size() < 3))
+      if ((t[0] == "dump_thermo" && t.size() != 2) ||
+          (t[0] == "dump_restart" && t.size() != 2 && t.size() != 3) ||
+          (t[0] == "dump_xyz" && t.size() < 3))
         PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
       positive_int(t[1]);
       if (t[0] == "dump_xyz") {
@@ -359,6 +361,13 @@ bool execute_nvt_batch(const RunInput& input) {
         all_output_names.insert(t[2]);
       } else {
         for (const auto& old : cur.outputs) if (old[0] == t[0]) PRINT_INPUT_ERROR("Duplicate nvt_batch output in a run segment.");
+        if (t[0] == "dump_restart" && t.size() == 3) {
+          if (!valid_filename(t[2])) PRINT_INPUT_ERROR("nvt_batch dump_restart backup directory must be a plain directory name.");
+          std::string name = t[2]; std::transform(name.begin(), name.end(), name.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (!seg_names.insert(name).second) PRINT_INPUT_ERROR("nvt_batch backup directory collides with an output filename.");
+          all_backup_dirs.insert(t[2]);
+        }
         all_output_names.insert(t[0] == "dump_thermo" ? "thermo.out" : "restart.xyz");
       }
       cur.outputs.push_back(t);
@@ -395,6 +404,14 @@ bool execute_nvt_batch(const RunInput& input) {
       if (!file_id(path, id)) PRINT_INPUT_ERROR("Cannot inspect nvt_batch output file identity.");
       if (input_ids.count(id)) PRINT_INPUT_ERROR("nvt_batch output collides with an input file.");
       if (!output_ids.insert(id).second) PRINT_INPUT_ERROR("nvt_batch outputs refer to the same file.");
+    }
+  }
+  for (const auto& item : inputs) for (const auto& dir : all_backup_dirs) {
+    const std::string path = item.output_dir + "/" + dir;
+    if (check_output_file(path)) {
+      if (!file_id(path, id)) PRINT_INPUT_ERROR("Cannot inspect nvt_batch backup directory identity.");
+      if (input_ids.count(id)) PRINT_INPUT_ERROR("nvt_batch backup directory collides with an input file.");
+      if (!output_ids.insert(id).second) PRINT_INPUT_ERROR("nvt_batch backup directories refer to the same path.");
     }
   }
   int largest = 0; for (const auto& item : inputs) {
