@@ -80,3 +80,36 @@ The production command set is intentionally limited to the commands shown,
 plus ``dp_batch on|off`` and ``batch_diagnostics_interval``. WPE, NEP and other
 force models are not supported by these batch drivers. Ordinary GPUMD runs
 retain their existing behavior.
+
+NVT
+---
+
+``nvt_batch`` runs independent fixed-cell DeePMD Langevin trajectories in
+GPU batches::
+
+  nvt_batch 128 structures.xyz
+  potential dp_settings.txt frozen_model.pt2
+  velocity 300 seed 12345
+  time_step 0.5
+  ensemble nvt_lan 300 300 100
+  dump_thermo 100
+  dump_xyz 1000 trajectory.xyz velocity force potential
+  dump_restart 10000
+  run 10000
+
+The optional width defaults to 128. The source is a multiframe extended XYZ
+or a directory whose direct children contain ``model.xyz``. Multiframe output
+is written to ``structures.xyz.frames/frame_000001/`` and subsequent frame
+directories; directory inputs write into their respective child directories.
+Cells, atom counts, and species order may differ. Existing input velocities
+are preserved; missing velocities use ``velocity`` (default 300 K). The
+optional seed initializes both velocities and thermostat streams. Restart files
+save coordinates and velocities but not random-generator state, so restarting
+does not reproduce an uninterrupted trajectory step by step.
+
+This driver accepts one fixed-cell ``run`` segment, one ``nvt_lan`` ensemble,
+and the three output commands shown. XYZ output requires a plain filename;
+charge, BEC, unwrapped positions, wildcard filenames, and restart backup
+directories are unsupported. ``dp_batch off`` selects the per-frame DeePMD
+reference backend using the same integrator. Ordinary non-batch NVT runs are
+unchanged.

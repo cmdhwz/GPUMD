@@ -1,0 +1,366 @@
+#include "nvt_batch.cuh"
+#include "pimd_batch.cuh"
+#include "velocity.cuh"
+#include "force/dp.cuh"
+#include "force/force.cuh"
+#include "integrate/ensemble_lan.cuh"
+#include "integrate/integrate.cuh"
+#include "measure/dump_restart.cuh"
+#include "measure/dump_thermo.cuh"
+#include "measure/dump_xyz.cuh"
+#include "model/atom.cuh"
+#include "model/box.cuh"
+#include "model/group.cuh"
+#include "utilities/error.cuh"
+#include "utilities/gpu_macro.cuh"
+#include "utilities/read_file.cuh"
+#include "utilities/run_input.cuh"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+#ifdef USE_DEEPMD
+using Tokens = std::vector<std::string>;
+struct Settings {
+  int width = 128, steps = 0;
+  double dt = 1.0 / TIME_UNIT_CONVERSION, initial = 300, t1 = 0, t2 = 0, tau = 0;
+  unsigned long long seed = static_cast<unsigned long long>(std::time(nullptr));
+  bool batch = true;
+  std::string source;
+  Tokens potential, ensemble;
+  std::vector<Tokens> outputs;
+};
+struct Lane {
+  Atom atom;
+  Box box{};
+  std::vector<Group> groups;
+  GPU_Vector<double> thermo;
+  std::vector<std::unique_ptr<Action>> actions;
+  std::vector<int> intervals, fields;
+};
+enum { POSITION = 1, FORCE = 2, THERMO = 4 };
+
+bool valid_filename(const std::string& s) {
+  if (s.empty() || s == "." || s == ".." || s.back() == '.' || s.back() == ' ' ||
+      s.find_first_of("/\\:*?\"<>|") != std::string::npos) return false;
+  for (unsigned char c : s) if (c < 32) return false;
+  return true;
+}
+double positive(const std::string& s) {
+  double x = 0;
+  if (!is_valid_real(s, &x) || !std::isfinite(x) || x <= 0)
+    PRINT_INPUT_ERROR("nvt_batch requires positive finite parameters.");
+  return x;
+}
+int positive_int(const std::string& s) {
+  char* end = nullptr; errno = 0;
+  long x = std::strtol(s.c_str(), &end, 10);
+  if (errno || end == s.c_str() || *end || x <= 0 || x > INT_MAX)
+    PRINT_INPUT_ERROR("nvt_batch requires a positive integer.");
+  return static_cast<int>(x);
+}
+using FileId = std::pair<unsigned long long, unsigned long long>;
+bool check_output_file(const std::string& path) {
+#ifdef _WIN32
+  HANDLE file = CreateFileA(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    if (GetLastError() != ERROR_FILE_NOT_FOUND)
+      PRINT_INPUT_ERROR("Cannot inspect nvt_batch output path.");
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok = GetFileInformationByHandle(file, &info) != 0;
+  CloseHandle(file);
+  if (!ok) PRINT_INPUT_ERROR("Cannot inspect nvt_batch output path.");
+  if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    PRINT_INPUT_ERROR("nvt_batch output paths cannot be reparse points.");
+  return true;
+#else
+  struct stat info{};
+  if (lstat(path.c_str(), &info) != 0) {
+    if (errno != ENOENT) PRINT_INPUT_ERROR("Cannot inspect nvt_batch output path.");
+    return false;
+  }
+  if (S_ISLNK(info.st_mode)) PRINT_INPUT_ERROR("nvt_batch output paths cannot be symbolic links.");
+  return true;
+#endif
+}
+bool file_id(const std::string& path, FileId& id) {
+#ifdef _WIN32
+  HANDLE file = CreateFileA(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, 0, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok = GetFileInformationByHandle(file, &info) != 0;
+  CloseHandle(file);
+  if (ok) id = {info.dwVolumeSerialNumber,
+    (static_cast<unsigned long long>(info.nFileIndexHigh) << 32) | info.nFileIndexLow};
+  return ok;
+#else
+  struct stat info{};
+  if (stat(path.c_str(), &info) != 0) return false;
+  id = {static_cast<unsigned long long>(info.st_dev), static_cast<unsigned long long>(info.st_ino)};
+  return true;
+#endif
+}
+
+__global__ void wrap_snapshot(int n, Box box, double* p) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || (!box.pbc_x && !box.pbc_y && !box.pbc_z)) return;
+  const double x = p[i], y = p[i+n], z = p[i+2*n];
+  double sx = box.cpu_h[9]*x + box.cpu_h[10]*y + box.cpu_h[11]*z;
+  double sy = box.cpu_h[12]*x + box.cpu_h[13]*y + box.cpu_h[14]*z;
+  double sz = box.cpu_h[15]*x + box.cpu_h[16]*y + box.cpu_h[17]*z;
+  if (box.pbc_x) sx -= floor(sx);
+  if (box.pbc_y) sy -= floor(sy);
+  if (box.pbc_z) sz -= floor(sz);
+  p[i] = box.cpu_h[0]*sx + box.cpu_h[1]*sy + box.cpu_h[2]*sz;
+  p[i+n] = box.cpu_h[3]*sx + box.cpu_h[4]*sy + box.cpu_h[5]*sz;
+  p[i+2*n] = box.cpu_h[6]*sx + box.cpu_h[7]*sy + box.cpu_h[8]*sz;
+}
+void copy_lane(const GPU_Vector<double>& from, GPU_Vector<double>& to, int total, int offset, int n, int components) {
+  for (int d = 0; d < components; ++d)
+    CHECK(gpuMemcpy(to.data() + d*n, from.data() + d*total + offset, n*sizeof(double), gpuMemcpyDeviceToDevice));
+}
+void run_wave(const Settings& s, const RunInput& input, DP& dp,
+              const std::vector<BatchInput>& inputs, size_t first, size_t last) {
+  std::vector<std::unique_ptr<Lane>> lanes;
+  std::vector<Box> boxes;
+  std::vector<int> offsets(1, 0);
+  Atom packed;
+  for (size_t i = first; i < last; ++i) {
+    lanes.emplace_back(new Lane);
+    Lane& lane = *lanes.back();
+    int has_velocity = 0, types = 0;
+    initialize_batch_frame(input, inputs[i], has_velocity, types, lane.box, lane.groups, lane.atom, i == 0);
+    const int n = lane.atom.number_of_atoms;
+    if (n < 2 || n > INT_MAX/9 - offsets.back()) PRINT_INPUT_ERROR("Invalid nvt_batch atom count.");
+    const double volume = lane.box.get_volume();
+    if (!std::isfinite(volume) || volume <= 0)
+      PRINT_INPUT_ERROR("nvt_batch requires a finite positive cell volume.");
+    if (!has_velocity) Velocity{}.initialize_batch_cpu(s.initial, lane.atom, s.seed, static_cast<int>(i));
+    lane.box.set_is_orthogonal();
+    boxes.push_back(lane.box);
+    offsets.push_back(offsets.back()+n);
+    packed.cpu_type.insert(packed.cpu_type.end(), lane.atom.cpu_type.begin(), lane.atom.cpu_type.end());
+    packed.cpu_mass.insert(packed.cpu_mass.end(), lane.atom.cpu_mass.begin(), lane.atom.cpu_mass.end());
+    packed.cpu_charge.insert(packed.cpu_charge.end(), lane.atom.cpu_charge.begin(), lane.atom.cpu_charge.end());
+    packed.cpu_atom_symbol.insert(packed.cpu_atom_symbol.end(), lane.atom.cpu_atom_symbol.begin(), lane.atom.cpu_atom_symbol.end());
+    if (packed.cpu_type_size.empty()) packed.cpu_type_size.assign(types, 0);
+    if (static_cast<int>(packed.cpu_type_size.size()) != types) PRINT_INPUT_ERROR("Inconsistent DeePMD types.");
+    for (int t : lane.atom.cpu_type) ++packed.cpu_type_size[t];
+  }
+  const int total = offsets.back();
+  packed.number_of_atoms = total;
+  packed.cpu_position_per_atom.resize(3*total);
+  packed.cpu_velocity_per_atom.resize(3*total);
+  for (size_t j = 0; j < lanes.size(); ++j) {
+    const Atom& a = lanes[j]->atom;
+    for (int d = 0; d < 3; ++d) {
+      std::copy_n(a.cpu_position_per_atom.begin()+d*a.number_of_atoms, a.number_of_atoms,
+                  packed.cpu_position_per_atom.begin()+d*total+offsets[j]);
+      std::copy_n(a.cpu_velocity_per_atom.begin()+d*a.number_of_atoms, a.number_of_atoms,
+                  packed.cpu_velocity_per_atom.begin()+d*total+offsets[j]);
+    }
+  }
+  std::vector<Group> empty_groups;
+  GPU_Vector<double> unused_thermo;
+  allocate_memory_gpu(empty_groups, packed, unused_thermo);
+  GPU_Vector<Box> device_boxes(boxes.size());
+  device_boxes.copy_from_host(boxes.data());
+  dp.reset_frame_geometry_cache();
+  Ensemble_LAN lan(s.ensemble, empty_groups);
+  lan.initialize_batch(offsets, s.seed, first);
+  Integrate integrate;
+  Box dummy_box = boxes.front();
+  integrate.parse_ensemble(s.ensemble, packed, dummy_box, empty_groups);
+  Force force;
+  for (size_t j = 0; j < lanes.size(); ++j) {
+    Lane& l = *lanes[j];
+    if (!s.outputs.empty()) allocate_memory_gpu(l.groups, l.atom, l.thermo);
+    for (auto tokens : s.outputs) {
+      int field = 0;
+      std::unique_ptr<Action> action;
+      if (tokens[0] == "dump_thermo") {
+        auto* d = new Dump_Thermo(tokens); d->set_output_directory(inputs[first+j].output_dir + "/");
+        action.reset(d); field = THERMO;
+      } else if (tokens[0] == "dump_restart") {
+        auto* d = new Dump_Restart(tokens); d->set_output_directory(inputs[first+j].output_dir + "/");
+        action.reset(d); field = POSITION;
+      } else {
+        tokens[2] = inputs[first+j].output_dir + "/" + tokens[2];
+        action.reset(new Dump_XYZ(tokens, l.groups, l.atom, false)); field = POSITION | THERMO;
+        if (std::find(tokens.begin()+3, tokens.end(), "force") != tokens.end()) field |= FORCE;
+      }
+      l.intervals.push_back(positive_int(tokens[1])); l.fields.push_back(field);
+      l.actions.push_back(std::move(action));
+      l.actions.back()->pre_run(s.steps, s.dt, integrate, l.groups, l.atom, l.box, force);
+    }
+  }
+  auto compute = [&](bool virial) {
+    bool ok = s.batch ? dp.compute_frame_batch(boxes, offsets, packed.type, packed.position_per_atom,
+      packed.potential_per_atom, packed.force_per_atom, packed.virial_per_atom, device_boxes.data(), 1, virial, true)
+      : dp.compute_frame_reference(boxes, offsets, packed.type, packed.position_per_atom,
+      packed.potential_per_atom, packed.force_per_atom, packed.virial_per_atom);
+    if (!ok) PRINT_INPUT_ERROR("DeePMD cannot evaluate nvt_batch.");
+  };
+  compute(false);
+  CHECK(gpuDeviceSynchronize());
+  const auto begin = std::chrono::steady_clock::now();
+  for (int step = 0; step < s.steps; ++step) {
+    int fields = 0;
+    for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
+      if ((step+1) % lanes.front()->intervals[k] == 0) fields |= lanes.front()->fields[k];
+    const double target = s.t1 + (s.t2-s.t1) * static_cast<double>(step) / s.steps;
+    integrate.get_ensemble()->temperature = target;
+    lan.advance_batch(true, s.dt, target, packed);
+    compute((fields & THERMO) != 0);
+    lan.advance_batch(false, s.dt, target, packed);
+    if (!fields) continue;
+    for (size_t j = 0; j < lanes.size(); ++j) {
+      Lane& l = *lanes[j]; const int n = l.atom.number_of_atoms, off = offsets[j];
+      if (fields & POSITION) {
+        copy_lane(packed.position_per_atom, l.atom.position_per_atom, total, off, n, 3);
+        wrap_snapshot<<<(n-1)/128+1, 128>>>(n, l.box, l.atom.position_per_atom.data());
+        GPU_CHECK_KERNEL
+      }
+      copy_lane(packed.velocity_per_atom, l.atom.velocity_per_atom, total, off, n, 3);
+      if (fields & FORCE) copy_lane(packed.force_per_atom, l.atom.force_per_atom, total, off, n, 3);
+      if (fields & THERMO) {
+        copy_lane(packed.potential_per_atom, l.atom.potential_per_atom, total, off, n, 1);
+        copy_lane(packed.virial_per_atom, l.atom.virial_per_atom, total, off, n, 9);
+        lan.find_thermo(l.box.get_volume(), l.groups, l.atom.mass, l.atom.potential_per_atom,
+                        l.atom.velocity_per_atom, l.atom.virial_per_atom, l.thermo);
+      }
+      for (size_t k = 0; k < l.actions.size(); ++k)
+        if ((step+1) % l.intervals[k] == 0)
+          l.actions[k]->end_of_step(s.steps, step, -1, -1, (step+1)*s.dt, target,
+                                    integrate, l.box, l.groups, l.thermo, l.atom, force);
+    }
+  }
+  CHECK(gpuDeviceSynchronize());
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+  const long long dispatches = static_cast<long long>(s.steps) + 1;
+  std::printf("nvt_batch: %s, %zu lanes, %lld dispatches, %lld model calls, step loop %.6g s.\n",
+    s.batch ? "DP batch" : "DP reference", lanes.size(), dispatches,
+    s.batch ? dispatches : dispatches*static_cast<long long>(lanes.size()), seconds);
+  for (auto& l : lanes) for (auto& a : l->actions)
+    a->post_run(l->atom, l->box, integrate, s.steps, s.dt, s.t2);
+}
+#endif
+} // namespace
+
+bool execute_nvt_batch(const RunInput& input) {
+  const auto* command = input.find_first("nvt_batch");
+  if (!command) return false;
+#ifndef USE_DEEPMD
+  PRINT_INPUT_ERROR("nvt_batch requires a DeePMD build.");
+  return true;
+#else
+  Settings s;
+  if (command->tokens.size() == 3) s.width = positive_int(command->tokens[1]);
+  else if (command->tokens.size() != 2) PRINT_INPUT_ERROR("Use nvt_batch [width] <directory|multiframe.xyz>.");
+  if (s.width > 65535) PRINT_INPUT_ERROR("nvt_batch width exceeds 65535.");
+  s.source = command->tokens.back();
+  bool seen = false, ran = false, velocity = false, timestep = false, dp_seen = false;
+  std::set<std::string> names{"model.xyz", "restart.xyz", "thermo.out"};
+  for (const auto& line : input.lines()) {
+    const auto& t = line.tokens; if (t.empty()) continue;
+    if (&line == command) { if (seen) PRINT_INPUT_ERROR("Duplicate nvt_batch."); seen = true; continue; }
+    if (!seen || ran) PRINT_INPUT_ERROR("nvt_batch must be first and supports one run segment.");
+    if (t[0] == "potential") {
+      if (!s.potential.empty() || t.size() != 3) PRINT_INPUT_ERROR("Use potential <dp settings> <model> once.");
+      s.potential = t;
+    } else if (t[0] == "ensemble") {
+      if (!s.ensemble.empty() || t.size() != 5 || t[1] != "nvt_lan") PRINT_INPUT_ERROR("Use ensemble nvt_lan T_start T_stop tau once.");
+      s.t1 = positive(t[2]); s.t2 = positive(t[3]); s.tau = positive(t[4]);
+      if (s.tau < 1) PRINT_INPUT_ERROR("nvt_lan tau must be at least 1.");
+      s.ensemble = t;
+    } else if (t[0] == "velocity") {
+      if (velocity || (t.size() != 2 && t.size() != 4)) PRINT_INPUT_ERROR("Use velocity T [seed N] once.");
+      velocity = true; s.initial = positive(t[1]);
+      if (t.size() == 4) {
+        char* end = nullptr; errno = 0; const long seed = std::strtol(t[3].c_str(), &end, 10);
+        if (t[2] != "seed" || errno || end == t[3].c_str() || *end || seed < 0 || seed > INT_MAX)
+          PRINT_INPUT_ERROR("Invalid velocity seed.");
+        s.seed = static_cast<unsigned long long>(seed);
+      }
+    } else if (t[0] == "time_step") {
+      if (timestep || t.size() != 2) PRINT_INPUT_ERROR("Use a fixed time_step once.");
+      timestep = true; s.dt = positive(t[1]) / TIME_UNIT_CONVERSION;
+    } else if (t[0] == "dp_batch") {
+      if (dp_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off")) PRINT_INPUT_ERROR("Use dp_batch on|off once.");
+      dp_seen = true; s.batch = t[1] == "on";
+    } else if (t[0] == "dump_thermo" || t[0] == "dump_restart" || t[0] == "dump_xyz") {
+      if ((t[0] != "dump_xyz" && t.size() != 2) || (t[0] == "dump_xyz" && t.size() < 3)) PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
+      positive_int(t[1]);
+      if (t[0] == "dump_xyz") {
+        if (!valid_filename(t[2])) PRINT_INPUT_ERROR("nvt_batch dump_xyz requires a plain filename.");
+        std::string name = t[2]; std::transform(name.begin(), name.end(), name.begin(),
+          [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!names.insert(name).second) PRINT_INPUT_ERROR("nvt_batch output filenames collide.");
+        for (size_t i = 3; i < t.size(); ++i)
+          if (t[i] == "charge" || t[i] == "bec" || t[i] == "unwrapped_position") PRINT_INPUT_ERROR("Unsupported nvt_batch XYZ quantity.");
+      } else for (const auto& old : s.outputs) if (old[0] == t[0]) PRINT_INPUT_ERROR("Duplicate nvt_batch output.");
+      s.outputs.push_back(t);
+    } else if (t[0] == "run") {
+      if (t.size() != 2) PRINT_INPUT_ERROR("Use run <steps>.");
+      s.steps = positive_int(t[1]); ran = true;
+    } else PRINT_INPUT_ERROR("Unsupported nvt_batch command.");
+  }
+  if (!ran || s.potential.empty() || s.ensemble.empty()) PRINT_INPUT_ERROR("nvt_batch requires potential, ensemble and run.");
+  std::ifstream settings(s.potential[1]); auto header = get_tokens(settings);
+  if (header.empty() || header[0] != "dp") PRINT_INPUT_ERROR("nvt_batch requires DeePMD settings.");
+  const auto inputs = discover_batch_inputs(s.source);
+  if (inputs.front().xyz_path == s.source) {
+    ensure_batch_directory(s.source + ".frames");
+    for (const auto& item : inputs) ensure_batch_directory(item.output_dir);
+  }
+  check_batch_output_directories(inputs);
+  std::set<FileId> input_ids, output_ids;
+  FileId id;
+  for (const auto& path : {s.potential[1], s.potential[2], std::string("run.in")})
+    if (file_id(path, id)) input_ids.insert(id);
+  for (const auto& source : inputs) if (file_id(source.xyz_path, id)) input_ids.insert(id);
+  for (const auto& item : inputs) for (const auto& output : s.outputs) {
+    const std::string name = output[0] == "dump_thermo" ? "thermo.out" :
+      output[0] == "dump_restart" ? "restart.xyz" : output[2];
+    const std::string path = item.output_dir + "/" + name;
+    if (check_output_file(path)) {
+      if (!file_id(path, id)) PRINT_INPUT_ERROR("Cannot inspect nvt_batch output file identity.");
+      if (input_ids.count(id)) PRINT_INPUT_ERROR("nvt_batch output collides with an input file.");
+      if (!output_ids.insert(id).second) PRINT_INPUT_ERROR("nvt_batch outputs refer to the same file.");
+    }
+  }
+  int largest = 0; for (const auto& item : inputs) {
+    if (item.number_of_atoms < 2 || item.number_of_atoms > INT_MAX/9) PRINT_INPUT_ERROR("Invalid nvt_batch atom count.");
+    largest = std::max(largest, item.number_of_atoms);
+  }
+  std::string settings_file = s.potential[1];
+  DP dp(s.potential[2].c_str(), largest, get_atom_symbols(settings_file));
+  for (size_t first = 0; first < inputs.size();) {
+    size_t last = first; long long count = 0;
+    while (last < inputs.size() && last-first < static_cast<size_t>(s.width) && count+inputs[last].number_of_atoms <= INT_MAX/9)
+      count += inputs[last++].number_of_atoms;
+    run_wave(s, input, dp, inputs, first, last); first = last;
+  }
+  return true;
+#endif
+}

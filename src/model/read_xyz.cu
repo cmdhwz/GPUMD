@@ -152,7 +152,7 @@ const std::map<std::string, double> MASS_TABLE{
   {"No", 259},
   {"Lr", 262}};
 
-static void read_xyz_line_1(std::ifstream& input, int& N)
+static void read_xyz_line_1(std::ifstream& input, int& N, bool verbose = true)
 {
   std::vector<std::string> tokens = get_tokens(input);
   if (tokens.size() != 1) {
@@ -161,7 +161,7 @@ static void read_xyz_line_1(std::ifstream& input, int& N)
   N = get_int_from_token(tokens[0], __FILE__, __LINE__);
   if (N < 1) {
     PRINT_INPUT_ERROR("Number of atoms should >= 1.");
-  } else {
+  } else if (verbose) {
     printf("Number of atoms is %d.\n", N);
   }
 }
@@ -174,7 +174,8 @@ static void read_xyz_line_2(
   bool& has_charge,
   int& num_columns,
   int* property_offset,
-  std::vector<Group>& group)
+  std::vector<Group>& group,
+  bool verbose = true)
 {
   std::vector<std::string> tokens = get_tokens_without_unwanted_spaces(input);
   for (auto& token : tokens) {
@@ -209,9 +210,9 @@ static void read_xyz_line_2(
       }
     }
   }
-  printf("Use %s boundary conditions along x.\n", (box.pbc_x == 1) ? "periodic" : "free");
-  printf("Use %s boundary conditions along y.\n", (box.pbc_y == 1) ? "periodic" : "free");
-  printf("Use %s boundary conditions along z.\n", (box.pbc_z == 1) ? "periodic" : "free");
+  if (verbose) printf("Use %s boundary conditions along x.\n", (box.pbc_x == 1) ? "periodic" : "free");
+  if (verbose) printf("Use %s boundary conditions along y.\n", (box.pbc_y == 1) ? "periodic" : "free");
+  if (verbose) printf("Use %s boundary conditions along z.\n", (box.pbc_z == 1) ? "periodic" : "free");
 
   // box matrix
   bool has_lattice_in_exyz = false;
@@ -233,8 +234,8 @@ static void read_xyz_line_2(
   if (!has_lattice_in_exyz) {
     PRINT_INPUT_ERROR("'lattice' is missing in the second line of the model file.");
   } else {
-    printf("Box matrix h = [a, b, c] is\n");
-    for (int d1 = 0; d1 < 3; ++d1) {
+    if (verbose) printf("Box matrix h = [a, b, c] is\n");
+    if (verbose) for (int d1 = 0; d1 < 3; ++d1) {
       for (int d2 = 0; d2 < 3; ++d2) {
         printf("%20.10e", box.cpu_h[d1 * 3 + d2]);
       }
@@ -243,8 +244,8 @@ static void read_xyz_line_2(
 
     box.get_inverse();
 
-    printf("Inverse box matrix g = inv(h) is\n");
-    for (int d1 = 0; d1 < 3; ++d1) {
+    if (verbose) printf("Inverse box matrix g = inv(h) is\n");
+    if (verbose) for (int d1 = 0; d1 < 3; ++d1) {
       for (int d2 = 0; d2 < 3; ++d2) {
         printf("%20.10e", box.cpu_h[9 + d1 * 3 + d2]);
       }
@@ -277,20 +278,20 @@ static void read_xyz_line_2(
 
       if (property_position[4] < 0) {
         has_velocity_in_xyz = 0;
-        printf("Do not specify initial velocities here.\n");
+        if (verbose) printf("Do not specify initial velocities here.\n");
       } else {
         has_velocity_in_xyz = 1;
-        printf("Specify initial velocities here.\n");
+        if (verbose) printf("Specify initial velocities here.\n");
       }
 
       if (property_position[5] < 0) {
         group.resize(0);
-        printf("Have no grouping method.\n");
+        if (verbose) printf("Have no grouping method.\n");
       } else {
         int num_of_grouping_methods =
           get_int_from_token(sub_tokens[property_position[5] * 3 + 2], __FILE__, __LINE__);
         group.resize(num_of_grouping_methods);
-        printf("Have %d grouping method(s).\n", num_of_grouping_methods);
+        if (verbose) printf("Have %d grouping method(s).\n", num_of_grouping_methods);
       }
 
       for (int k = 0; k < sub_tokens.size() / 3; ++k) {
@@ -417,13 +418,14 @@ void find_type_size(
   const int N,
   const int number_of_types,
   const std::vector<int>& cpu_type,
-  std::vector<int>& cpu_type_size)
+  std::vector<int>& cpu_type_size,
+  bool verbose = true)
 {
   cpu_type_size.resize(number_of_types);
 
-  if (number_of_types == 1) {
+  if (verbose && number_of_types == 1) {
     printf("There is only one atom type.\n");
-  } else {
+  } else if (verbose) {
     printf("There are %d atom types.\n", number_of_types);
   }
 
@@ -434,7 +436,7 @@ void find_type_size(
     cpu_type_size[cpu_type[n]]++;
   }
   for (int m = 0; m < number_of_types; m++) {
-    printf("    %d atoms of type %d.\n", cpu_type_size[m], m);
+    if (verbose) printf("    %d atoms of type %d.\n", cpu_type_size[m], m);
   }
 }
 
@@ -500,11 +502,11 @@ static void read_one_xyz(const std::string& filename, std::vector<std::string>& 
   }
   input.seekg(offset);
   if (!input) PRINT_INPUT_ERROR("Cannot seek to xyz frame.");
-  read_xyz_line_1(input, atom.number_of_atoms);
+  read_xyz_line_1(input, atom.number_of_atoms, verbose);
   int offsets[6] = {0, 0, 0, 0, 0, 0};
   int columns = 0;
   bool has_mass = true, has_charge = true;
-  read_xyz_line_2(input, box, has_velocity, has_mass, has_charge, columns, offsets, group);
+  read_xyz_line_2(input, box, has_velocity, has_mass, has_charge, columns, offsets, group, verbose);
   read_xyz_in_line_3(input, atom.number_of_atoms, has_velocity, has_mass, has_charge, columns,
     offsets, number_of_types, atom_symbols, atom.cpu_atom_symbol,
     atom.cpu_type, atom.cpu_mass, atom.cpu_charge, atom.cpu_position_per_atom,
@@ -626,16 +628,16 @@ std::vector<BatchInput> discover_batch_inputs(const std::string& path)
 
 void initialize_batch_frame(
   const RunInput& run_input, const BatchInput& input, int& has_velocity, int& number_of_types,
-  Box& box, std::vector<Group>& group, Atom& atom)
+  Box& box, std::vector<Group>& group, Atom& atom, bool verbose)
 {
   std::string potential = get_filename_potential(run_input);
   std::vector<std::string> symbols = get_atom_symbols(potential);
-  read_one_xyz(input.xyz_path, symbols, has_velocity, number_of_types, box, group, atom, input.offset);
+  read_one_xyz(input.xyz_path, symbols, has_velocity, number_of_types, box, group, atom, input.offset, verbose);
   for (int m = 0; m < group.size(); ++m) {
-    group[m].find_size(atom.number_of_atoms, m);
+    group[m].find_size(atom.number_of_atoms, m, verbose);
     group[m].find_contents(atom.number_of_atoms);
   }
-  find_type_size(atom.number_of_atoms, number_of_types, atom.cpu_type, atom.cpu_type_size);
+  find_type_size(atom.number_of_atoms, number_of_types, atom.cpu_type, atom.cpu_type_size, verbose);
 }
 
 void initialize_position(

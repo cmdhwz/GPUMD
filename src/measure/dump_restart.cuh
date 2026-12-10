@@ -26,6 +26,7 @@ class Dump_Restart : public Action
 public:
   Dump_Restart(const std::vector<std::string>& tokens);
   void parse(const std::vector<std::string>& tokens);
+  void set_output_directory(const std::string& prefix) { output_directory_ = prefix; }
   virtual void pre_run(
     const int number_of_steps,
     const double time_step,
@@ -62,4 +63,5 @@ private:
   bool backup_ = false;
   int dump_interval_ = 1;
   std::string backup_directory_;
+  std::string output_directory_;
 };

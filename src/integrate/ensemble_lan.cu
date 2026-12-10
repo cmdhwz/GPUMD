@@ -27,6 +27,16 @@ The Bussi-Parrinello integrator of the Langevin thermostat:
 #include <cstdlib>
 #include <cstring>
 
+static __global__ void initialize_batch_states(
+  gpurandState* states, const int* offsets, unsigned long long seed, unsigned long long first_case)
+{
+  const int lane = blockIdx.y;
+  const int local = blockIdx.x * blockDim.x + threadIdx.x;
+  const int start = offsets[lane];
+  if (local < offsets[lane + 1] - start) {
+    gpurand_init(seed + first_case + lane, local, 0, &states[start + local]);
+  }
+}
 Ensemble_LAN::Ensemble_LAN() {}
 
 Ensemble_LAN::Ensemble_LAN(
@@ -213,6 +223,62 @@ double Ensemble_LAN::get_temperature2() const
   return temperature2_;
 }
 
+void Ensemble_LAN::initialize_batch(
+  const std::vector<int>& offsets, unsigned long long seed, size_t first_case)
+{
+  if (offsets.size() < 2 || offsets.front() != 0) {
+    PRINT_INPUT_ERROR("Invalid nvt_batch Langevin offsets.");
+  }
+  batch_lanes_ = static_cast<int>(offsets.size() - 1);
+  batch_max_atoms_ = 0;
+  for (int i = 0; i < batch_lanes_; ++i) {
+    const int count = offsets[i + 1] - offsets[i];
+    if (count <= 0) PRINT_INPUT_ERROR("Invalid nvt_batch Langevin offsets.");
+    if (count > batch_max_atoms_) batch_max_atoms_ = count;
+  }
+  batch_offsets_.resize(offsets.size());
+  batch_offsets_.copy_from_host(offsets.data());
+  batch_momentum_.resize(4 * batch_lanes_);
+  curand_states.resize(offsets.back());
+  initialize_batch_states<<<dim3((batch_max_atoms_ - 1) / 128 + 1, batch_lanes_), 128>>>(
+    curand_states.data(), batch_offsets_.data(), seed, first_case);
+  GPU_CHECK_KERNEL
+  set_batch_coupling(temperature_coupling);
+}
+
+void Ensemble_LAN::set_batch_coupling(double tau)
+{
+  temperature_coupling = tau;
+  c1 = exp(-0.5 / tau);
+}
+
+void Ensemble_LAN::advance_batch(bool first_half, double dt, double target_temperature, Atom& atom)
+{
+  const int n = atom.number_of_atoms;
+  double* velocity = atom.velocity_per_atom.data();
+  const std::vector<Group> group;
+  if (!first_half) {
+    velocity_verlet(false, dt, group, atom.mass, atom.force_per_atom,
+      atom.position_per_atom, atom.velocity_per_atom);
+  }
+  const double noise = sqrt((1 - c1 * c1) * K_B * target_temperature);
+  gpu_langevin<<<(n - 1) / 128 + 1, 128>>>(
+    curand_states.data(), n, c1, noise, atom.mass.data(),
+    velocity, velocity + n, velocity + 2 * n);
+  GPU_CHECK_KERNEL
+  gpu_find_momentum<<<dim3(4, batch_lanes_), 1024>>>(
+    batch_max_atoms_, atom.mass.data(), velocity, velocity + n, velocity + 2 * n,
+    batch_momentum_.data(), batch_offsets_.data());
+  GPU_CHECK_KERNEL
+  gpu_correct_momentum<<<dim3((batch_max_atoms_ - 1) / 128 + 1, batch_lanes_), 128>>>(
+    batch_max_atoms_, velocity, velocity + n, velocity + 2 * n,
+    batch_momentum_.data(), batch_offsets_.data());
+  GPU_CHECK_KERNEL
+  if (first_half) {
+    velocity_verlet(true, dt, group, atom.mass, atom.force_per_atom,
+      atom.position_per_atom, atom.velocity_per_atom);
+  }
+}
 void Ensemble_LAN::initialize_run(
   const double, Atom& atom, Box&, const std::vector<Group>& group)
 {

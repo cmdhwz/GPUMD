@@ -116,7 +116,7 @@ void Dump_Restart::pre_run(
   Force& force)
 {
   if (dump_) {
-    if (backup_ && !make_restart_backup_directory(backup_directory_)) {
+    if (backup_ && !make_restart_backup_directory(output_directory_ + backup_directory_)) {
       PRINT_INPUT_ERROR("Failed to create the restart backup directory.");
     }
   }
@@ -141,10 +141,10 @@ void Dump_Restart::end_of_step(
   if ((step + 1) % dump_interval_ != 0)
     return;
 
-  std::string filename = "restart.xyz";
+  std::string filename = output_directory_ + "restart.xyz";
   if (backup_) {
     std::ostringstream backup_filename;
-    backup_filename << backup_directory_ << "/restart_step_" << std::setw(10) << std::setfill('0')
+    backup_filename << output_directory_ << backup_directory_ << "/restart_step_" << std::setw(10) << std::setfill('0')
                     << (step + 1) << ".xyz";
     filename = backup_filename.str();
   }
@@ -205,7 +205,7 @@ void Dump_Restart::end_of_step(
   fclose(fid);
 
   if (backup_) {
-    copy_restart_file(filename, "restart.xyz");
+    copy_restart_file(filename, output_directory_ + "restart.xyz");
   }
 }
 

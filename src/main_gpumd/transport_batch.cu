@@ -87,7 +87,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
     } else {
       int has_velocity = 0, types = 0;
       std::vector<Group> groups;
-      initialize_batch_frame(input, {files[lane], "", 0, 0}, has_velocity, types, b, groups, a);
+      initialize_batch_frame(input, {files[lane], "", 0, 0}, has_velocity, types, b, groups, a, false);
       if (!has_velocity) PRINT_INPUT_ERROR("Transport batch restarts require velocities.");
       bool same_groups = groups.size() == reference_groups.size();
       for (size_t g = 0; same_groups && g < groups.size(); ++g)
@@ -449,8 +449,8 @@ bool execute_transport_batch(const RunInput& input)
         output = "hac_index_" + std::to_string(files.size()) + ".out";
       files.push_back(s.source + "/" + name);
       outputs.push_back(output);
-      printf("nve_batch: %s -> %s\n", files.back().c_str(), output.c_str());
     }
+    printf("nve_batch: %zu restart files; HAC outputs use step, filename, or index names.\n", files.size());
   }
   if (s.warmup.empty()) {
     int has_velocity = 0, ntypes = 0;

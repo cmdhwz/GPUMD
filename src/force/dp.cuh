@@ -75,7 +75,7 @@ public:
   void reset_pimd_batch_timing() override;
   void print_pimd_batch_timing() const;
   void initialize_dp(const char* filename_dp, const std::vector<std::string>& settings_types);
-  void reset_frame_geometry_cache() { batch_fixed_input = nullptr; }
+  void reset_frame_geometry_cache() { batch_fixed_input = nullptr; batch_model_type_src_ = nullptr; }
   // fixed_geometry requires immutable device boxes until the cache is reset.
   bool compute_frame_batch(const std::vector<Box>&, const std::vector<int>&,
     const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,

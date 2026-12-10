@@ -34,7 +34,7 @@ struct BatchInput {
 };
 
 std::vector<BatchInput> discover_batch_inputs(const std::string& path);
-void initialize_batch_frame(const RunInput&, const BatchInput&, int&, int&, Box&, std::vector<Group>&, Atom&);
+void initialize_batch_frame(const RunInput&, const BatchInput&, int&, int&, Box&, std::vector<Group>&, Atom&, bool verbose = true);
 
 void initialize_position(
   const RunInput& run_input,

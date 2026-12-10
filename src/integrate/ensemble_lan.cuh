@@ -30,6 +30,10 @@ public:
   Ensemble_LAN(
     const std::vector<std::string>& tokens, const std::vector<Group>& group);
 
+  void initialize_batch(const std::vector<int>& offsets, unsigned long long seed, size_t first_case);
+  void set_batch_coupling(double tau);
+  void advance_batch(bool first_half, double dt, double target_temperature, Atom& atom);
+
   double get_temperature1() const;
   double get_temperature2() const;
 
@@ -93,6 +97,11 @@ private:
   void parse_heat_groups(
     const std::vector<std::string>& tokens, const std::vector<Group>& group);
   void parse_heat_regions(const std::vector<std::string>& tokens);
+
+  GPU_Vector<int> batch_offsets_;
+  GPU_Vector<double> batch_momentum_;
+  int batch_lanes_ = 0;
+  int batch_max_atoms_ = 0;
 
   RunMode run_mode_ = RunMode::NONE;
   double temperature1_ = 0.0;
