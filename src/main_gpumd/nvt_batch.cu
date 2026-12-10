@@ -146,7 +146,8 @@ void copy_lane(const GPU_Vector<double>& from, GPU_Vector<double>& to, int total
     CHECK(gpuMemcpy(to.data() + d*n, from.data() + d*total + offset, n*sizeof(double), gpuMemcpyDeviceToDevice));
 }
 void run_wave(const Settings& s, const RunInput& input, DP& dp,
-              const std::vector<BatchInput>& inputs, size_t first, size_t last) {
+              const std::vector<BatchInput>& inputs, size_t first, size_t last,
+              size_t wave_idx, size_t total_waves) {
   std::vector<std::unique_ptr<Lane>> lanes;
   std::vector<Box> boxes;
   std::vector<int> offsets(1, 0);
@@ -212,11 +213,27 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
       packed.potential_per_atom, packed.force_per_atom, packed.virial_per_atom);
     if (!ok) PRINT_INPUT_ERROR("DeePMD cannot evaluate nvt_batch.");
   };
+  long long wave_total_steps = 0;
+  for (const auto& seg : s.segments) wave_total_steps += seg.steps;
+  auto seg_uses_frame_virial = [&](const Segment& seg) {
+    if (!s.batch) return false;
+    bool has_thermo = false;
+    for (const auto& tok : seg.outputs) {
+      if (tok[0] == "dump_xyz") return false;
+      if (tok[0] == "dump_thermo") has_thermo = true;
+    }
+    return has_thermo;
+  };
+  dp.set_frame_virial_requested(seg_uses_frame_virial(s.segments.front()));
   compute(false);
   CHECK(gpuDeviceSynchronize());
   const auto begin = std::chrono::steady_clock::now();
   long long total_steps = 0;
+  int next_milestone = 1;
   double elapsed_time = 0.0;
+  std::printf("nvt_batch: wave %zu/%zu (trajectories %zu-%zu/%zu, %zu lanes, %lld steps).\n",
+    wave_idx, total_waves, first + 1, last, inputs.size(), lanes.size(), wave_total_steps);
+  std::fflush(stdout);
   for (size_t seg_idx = 0; seg_idx < s.segments.size(); ++seg_idx) {
     const Segment& seg = s.segments[seg_idx];
     lan.set_batch_coupling(seg.tau);
@@ -244,11 +261,13 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
         l.actions.back()->pre_run(seg.steps, seg.dt, integrate, l.groups, l.atom, l.box, force);
       }
     }
+    const bool use_frame_virial = seg_uses_frame_virial(seg);
+    dp.set_frame_virial_requested(use_frame_virial);
     int min_thermo_interval = INT_MAX;
     for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
       if (lanes.front()->fields[k] & THERMO)
         min_thermo_interval = std::min(min_thermo_interval, lanes.front()->intervals[k]);
-    const bool keep_virial = s.batch && min_thermo_interval <= 200;
+    const bool keep_atomic_virial = s.batch && !use_frame_virial && min_thermo_interval <= 200;
     for (int step = 0; step < seg.steps; ++step) {
       int fields = 0;
       for (size_t k = 0; k < lanes.front()->actions.size(); ++k)
@@ -256,10 +275,24 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
       const double target = seg.t1 + (seg.t2-seg.t1) * static_cast<double>(step) / seg.steps;
       integrate.get_ensemble()->temperature = target;
       lan.advance_batch(true, seg.dt, target, packed);
-      compute(keep_virial || (fields & THERMO) != 0);
+      compute(!use_frame_virial && (keep_atomic_virial || (fields & THERMO) != 0));
       lan.advance_batch(false, seg.dt, target, packed);
       elapsed_time += seg.dt;
+      const long long done_steps = total_steps + step + 1;
+      if (wave_total_steps >= 10 && next_milestone <= 10 &&
+          done_steps * 10 >= wave_total_steps * next_milestone) {
+        while (next_milestone <= 10 && done_steps * 10 >= wave_total_steps * next_milestone) {
+          ++next_milestone;
+        }
+        const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        const double eta_s = done_steps > 0 ? elapsed_s * double(wave_total_steps - done_steps) / double(done_steps) : 0.0;
+        const double pct = 100.0 * double(done_steps) / double(wave_total_steps);
+        std::printf("nvt_batch: wave %zu/%zu | %lld/%lld steps (%.0f%%) | elapsed %.1f s | ETA %.1f s\n",
+          wave_idx, total_waves, done_steps, wave_total_steps, pct, elapsed_s, eta_s);
+        std::fflush(stdout);
+      }
       if (!fields) continue;
+      const double* fv = use_frame_virial ? dp.frame_virial(static_cast<int>(lanes.size())) : nullptr;
       for (size_t j = 0; j < lanes.size(); ++j) {
         Lane& l = *lanes[j]; const int n = l.atom.number_of_atoms, off = offsets[j];
         if (fields & POSITION) {
@@ -271,7 +304,12 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
         if (fields & FORCE) copy_lane(packed.force_per_atom, l.atom.force_per_atom, total, off, n, 3);
         if (fields & THERMO) {
           copy_lane(packed.potential_per_atom, l.atom.potential_per_atom, total, off, n, 1);
-          copy_lane(packed.virial_per_atom, l.atom.virial_per_atom, total, off, n, 9);
+          if (fv) {
+            lan.set_dp_frame_virial(fv + j * 9);
+          } else {
+            lan.set_dp_frame_virial(nullptr);
+            copy_lane(packed.virial_per_atom, l.atom.virial_per_atom, total, off, n, 9);
+          }
           lan.find_thermo(l.box.get_volume(), l.groups, l.atom.mass, l.atom.potential_per_atom,
                           l.atom.velocity_per_atom, l.atom.virial_per_atom, l.thermo);
         }
@@ -280,6 +318,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
             l.actions[k]->end_of_step(seg.steps, step, -1, -1, elapsed_time, target,
                                       integrate, l.box, l.groups, l.thermo, l.atom, force);
       }
+      lan.set_dp_frame_virial(nullptr);
     }
     for (auto& l : lanes) {
       for (auto& a : l->actions)
@@ -288,6 +327,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
     }
     total_steps += seg.steps;
   }
+  dp.set_frame_virial_requested(false);
   CHECK(gpuDeviceSynchronize());
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
   const long long dispatches = total_steps + 1;
@@ -425,11 +465,15 @@ bool execute_nvt_batch(const RunInput& input) {
   }
   std::string settings_file = s.potential[1];
   DP dp(s.potential[2].c_str(), largest, get_atom_symbols(settings_file));
+  std::vector<std::pair<size_t, size_t>> waves;
   for (size_t first = 0; first < inputs.size();) {
     size_t last = first; long long count = 0;
     while (last < inputs.size() && last-first < static_cast<size_t>(s.width) && count+inputs[last].number_of_atoms <= INT_MAX/9)
       count += inputs[last++].number_of_atoms;
-    run_wave(s, input, dp, inputs, first, last); first = last;
+    waves.emplace_back(first, last); first = last;
+  }
+  for (size_t w = 0; w < waves.size(); ++w) {
+    run_wave(s, input, dp, inputs, waves[w].first, waves[w].second, w + 1, waves.size());
   }
   return true;
 #endif

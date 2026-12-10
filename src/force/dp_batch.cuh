@@ -428,11 +428,10 @@ __global__ void dp_filter_cand_count(
 }
 
 __global__ void dp_frame_rows_device(
-  int n, const int* __restrict__ offsets, const int* __restrict__ counts,
-  int64_t* dest_rows, int* source_cursor, int64_t* edge_total, int* need_rebuild)
+  int n, int edge_storage, const int* __restrict__ offsets, const int* __restrict__ counts,
+  int64_t* dest_rows, int* source_cursor, int64_t* edge_total, int* sync_flags)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i == 0 && need_rebuild) need_rebuild[0] = 0;
   if (i < n) {
     const int off = offsets[i];
     dest_rows[i] = static_cast<int64_t>(off);
@@ -442,6 +441,11 @@ __global__ void dp_frame_rows_device(
     const int64_t ne = static_cast<int64_t>(offsets[n - 1]) + static_cast<int64_t>(counts[n - 1]);
     dest_rows[n] = ne;
     edge_total[0] = ne;
+    if (sync_flags) {
+      const int req = (ne > edge_storage || edge_storage < 2)
+        ? static_cast<int>(ne > 2 ? ne : 2) : 0;
+      sync_flags[1] = req;
+    }
   }
 }
 
@@ -554,7 +558,7 @@ __global__ void dp_build_source_order_device(
 
 __global__ void dp_fill_canonical_guards_device(
   const int64_t* __restrict__ edge_total, int* prev_ne, int storage, bool full_reset,
-  int* source, float* edge_vec, int64_t* source_order)
+  int* source, float* edge_vec, int64_t* source_order, int* sync_flags)
 {
   const int begin = static_cast<int>(edge_total[0]);
   const int end = full_reset ? storage : (prev_ne[0] < storage ? prev_ne[0] : storage);
@@ -568,44 +572,62 @@ __global__ void dp_fill_canonical_guards_device(
   }
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     prev_ne[0] = begin;
+    if (sync_flags) {
+      sync_flags[0] = 0;
+      sync_flags[1] = 0;
+    }
   }
 }
 
 // ============================================================================
-// Thick-box fast path (thickness > 2 * (rc + skin)):
+// Thick-box fast path (thickness > 2 * (rc + skin), L <= 256 A):
 // - Contiguous cell-sorted half-width grid with corner-sphere pruning
-// - Aligned double4 wrapped positions (1 cache line per neighbor)
-// - cand_j-only candidate CSR (4 bytes/cand, zero cand_abc storage/bandwidth)
+// - Aligned centered float4 wrapped positions (FP32 ALU + 16 B/atom)
+// - Full 32-thread warp filtering + cand_j-only CSR (4 bytes/cand)
 // ============================================================================
-__device__ __forceinline__ double4 dp_wrap_atom(
+__device__ __forceinline__ float4 dp_wrap_atom_f(
   const double* __restrict__ pos, int n, int i, const Box& box, bool is_ortho)
 {
   const double x = pos[i], y = pos[i + n], z = pos[i + 2 * n];
   const double* h = box.cpu_h;
   if (is_ortho) {
-    const double wx = box.pbc_x ? (x - h[0] * floor(x * h[9])) : x;
-    const double wy = box.pbc_y ? (y - h[4] * floor(y * h[13])) : y;
-    const double wz = box.pbc_z ? (z - h[8] * floor(z * h[17])) : z;
-    return make_double4(wx, wy, wz, 0.0);
+    const double wx = box.pbc_x ? (x - h[0] * floor(x * h[9]) - 0.5 * h[0]) : x;
+    const double wy = box.pbc_y ? (y - h[4] * floor(y * h[13]) - 0.5 * h[4]) : y;
+    const double wz = box.pbc_z ? (z - h[8] * floor(z * h[17]) - 0.5 * h[8]) : z;
+    return make_float4(static_cast<float>(wx), static_cast<float>(wy), static_cast<float>(wz), 0.0f);
   }
   double sx = h[9] * x + h[10] * y + h[11] * z;
   double sy = h[12] * x + h[13] * y + h[14] * z;
   double sz = h[15] * x + h[16] * y + h[17] * z;
-  if (box.pbc_x) sx -= floor(sx);
-  if (box.pbc_y) sy -= floor(sy);
-  if (box.pbc_z) sz -= floor(sz);
-  return make_double4(
-    h[0] * sx + h[1] * sy + h[2] * sz,
-    h[3] * sx + h[4] * sy + h[5] * sz,
-    h[6] * sx + h[7] * sy + h[8] * sz,
-    0.0);
+  if (box.pbc_x) sx -= floor(sx) + 0.5;
+  if (box.pbc_y) sy -= floor(sy) + 0.5;
+  if (box.pbc_z) sz -= floor(sz) + 0.5;
+  return make_float4(
+    static_cast<float>(h[0] * sx + h[1] * sy + h[2] * sz),
+    static_cast<float>(h[3] * sx + h[4] * sy + h[5] * sz),
+    static_cast<float>(h[6] * sx + h[7] * sy + h[8] * sz),
+    0.0f);
+}
+
+__device__ __forceinline__ void dp_apply_mic_f(const Box& box, float& x12, float& y12, float& z12)
+{
+  const double* h = box.cpu_h;
+  float sx = static_cast<float>(h[9]) * x12 + static_cast<float>(h[10]) * y12 + static_cast<float>(h[11]) * z12;
+  float sy = static_cast<float>(h[12]) * x12 + static_cast<float>(h[13]) * y12 + static_cast<float>(h[14]) * z12;
+  float sz = static_cast<float>(h[15]) * x12 + static_cast<float>(h[16]) * y12 + static_cast<float>(h[17]) * z12;
+  if (box.pbc_x) sx -= nearbyintf(sx);
+  if (box.pbc_y) sy -= nearbyintf(sy);
+  if (box.pbc_z) sz -= nearbyintf(sz);
+  x12 = static_cast<float>(h[0]) * sx + static_cast<float>(h[1]) * sy + static_cast<float>(h[2]) * sz;
+  y12 = static_cast<float>(h[3]) * sx + static_cast<float>(h[4]) * sy + static_cast<float>(h[5]) * sz;
+  z12 = static_cast<float>(h[6]) * sx + static_cast<float>(h[7]) * sy + static_cast<float>(h[8]) * sz;
 }
 
 template<bool IsOrtho>
 __global__ void dp_wrap_pos4_and_check_drift(
   int n, double half_skin_sq, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
   const double* __restrict__ pos,
-  const double* __restrict__ pos_ref, double4* pos4, int* need_rebuild)
+  const double* __restrict__ pos_ref, float4* pos4, int* need_rebuild)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -615,7 +637,7 @@ __global__ void dp_wrap_pos4_and_check_drift(
   const double dy = y - pos_ref[i + n];
   const double dz = z - pos_ref[i + 2 * n];
   const double d2 = dx * dx + dy * dy + dz * dz;
-  const double4 wp = dp_wrap_atom(pos, n, i, box, IsOrtho);
+  const float4 wp = dp_wrap_atom_f(pos, n, i, box, IsOrtho);
   pos4[i] = wp;
   if (!isfinite(d2) || d2 > half_skin_sq || !isfinite(wp.x) || !isfinite(wp.y) || !isfinite(wp.z)) {
     atomicExch(need_rebuild, 1);
@@ -627,7 +649,7 @@ __global__ void dp_thick_count_cells(
   int total, const int* __restrict__ frame_offsets, const Box* __restrict__ boxes,
   const DPThickGrid* __restrict__ grids,
   const double* __restrict__ pos, const int* __restrict__ types, int nt,
-  int* invalid, double* pos_ref, double4* pos4, int* atom_cell, int* cell_counts)
+  int* invalid, double* pos_ref, float4* pos4, int* atom_cell, int* cell_counts)
 {
   const int frame = blockIdx.y;
   const int begin = frame_offsets[frame], end = frame_offsets[frame + 1];
@@ -644,18 +666,35 @@ __global__ void dp_thick_count_cells(
     atom_cell[i] = -1;
     return;
   }
-  const double4 wp = dp_wrap_atom(pos, total, i, box, IsOrtho);
-  pos4[i] = wp;
   const double* h = box.cpu_h;
   double sx, sy, sz;
   if (IsOrtho) {
-    sx = wp.x * h[9];
-    sy = wp.y * h[13];
-    sz = wp.z * h[17];
+    sx = x * h[9];
+    sy = y * h[13];
+    sz = z * h[17];
+    if (box.pbc_x) sx -= floor(sx);
+    if (box.pbc_y) sy -= floor(sy);
+    if (box.pbc_z) sz -= floor(sz);
+    pos4[i] = make_float4(
+      static_cast<float>(box.pbc_x ? (sx - 0.5) * h[0] : x),
+      static_cast<float>(box.pbc_y ? (sy - 0.5) * h[4] : y),
+      static_cast<float>(box.pbc_z ? (sz - 0.5) * h[8] : z),
+      0.0f);
   } else {
-    sx = h[9] * wp.x + h[10] * wp.y + h[11] * wp.z;
-    sy = h[12] * wp.x + h[13] * wp.y + h[14] * wp.z;
-    sz = h[15] * wp.x + h[16] * wp.y + h[17] * wp.z;
+    sx = h[9] * x + h[10] * y + h[11] * z;
+    sy = h[12] * x + h[13] * y + h[14] * z;
+    sz = h[15] * x + h[16] * y + h[17] * z;
+    if (box.pbc_x) sx -= floor(sx);
+    if (box.pbc_y) sy -= floor(sy);
+    if (box.pbc_z) sz -= floor(sz);
+    const double cx = box.pbc_x ? (sx - 0.5) : sx;
+    const double cy = box.pbc_y ? (sy - 0.5) : sy;
+    const double cz = box.pbc_z ? (sz - 0.5) : sz;
+    pos4[i] = make_float4(
+      static_cast<float>(h[0] * cx + h[1] * cy + h[2] * cz),
+      static_cast<float>(h[3] * cx + h[4] * cy + h[5] * cz),
+      static_cast<float>(h[6] * cx + h[7] * cy + h[8] * cz),
+      0.0f);
   }
   if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz)) {
     atomicExch(invalid, 1);
@@ -683,9 +722,9 @@ __global__ void dp_thick_init_cell_cursor(
 }
 
 __global__ void dp_thick_scatter_cells(
-  int n, const int* __restrict__ atom_cell, const double4* __restrict__ pos4,
+  int n, const int* __restrict__ atom_cell, const float4* __restrict__ pos4,
   const int* __restrict__ types, int* cell_cursor,
-  double4* sorted_pos4, int* sorted_id, int* sorted_type)
+  float4* sorted_pos4, int* sorted_id, int* sorted_type)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -700,10 +739,10 @@ __global__ void dp_thick_scatter_cells(
 template<bool Fill, bool IsOrtho, bool HasExclude>
 __global__ void dp_thick_cand_edges(
   const int* __restrict__ frame_offsets, const Box* __restrict__ boxes,
-  const DPThickGrid* __restrict__ grids, double rc_cand_sq,
+  const DPThickGrid* __restrict__ grids, float rc_cand_sq,
   const int* __restrict__ types, const int* __restrict__ excluded, int nt,
-  const double4* __restrict__ pos4, const int* __restrict__ atom_cell,
-  const int* __restrict__ cell_offsets, const double4* __restrict__ sorted_pos4,
+  const float4* __restrict__ pos4, const int* __restrict__ atom_cell,
+  const int* __restrict__ cell_offsets, const float4* __restrict__ sorted_pos4,
   const int* __restrict__ sorted_id, const int* __restrict__ sorted_type,
   int* cand_counts, const int* __restrict__ cand_offsets, int* cand_j)
 {
@@ -724,10 +763,15 @@ __global__ void dp_thick_cand_edges(
   const int tmp = local_cell / tg.nz;
   const int by = tmp % tg.ny;
   const int bx = tmp / tg.ny;
-  const double4 pi = pos4[i];
+  const float4 pi = pos4[i];
   const int ti = HasExclude ? types[i] : 0;
-  const double Lx = box.cpu_h[0], Ly = box.cpu_h[4], Lz = box.cpu_h[8];
-  const double hLx = 0.5 * Lx, hLy = 0.5 * Ly, hLz = 0.5 * Lz;
+  const float Lx = static_cast<float>(box.cpu_h[0]);
+  const float Ly = static_cast<float>(box.cpu_h[4]);
+  const float Lz = static_cast<float>(box.cpu_h[8]);
+  const float hLx = 0.5f * Lx, hLy = 0.5f * Ly, hLz = 0.5f * Lz;
+  const float wx = static_cast<float>(tg.wx);
+  const float wy = static_cast<float>(tg.wy);
+  const float wz = static_cast<float>(tg.wz);
   const int xlo = (box.pbc_x && tg.nx <= 2 && tg.sx == 1) ? 0 : -tg.sx;
   const int ylo = (box.pbc_y && tg.ny <= 2 && tg.sy == 1) ? 0 : -tg.sy;
   const int zlo = (box.pbc_z && tg.nz <= 2 && tg.sz == 1) ? 0 : -tg.sz;
@@ -739,17 +783,17 @@ __global__ void dp_thick_cand_edges(
   for (int ix = xlo; ix <= xhi; ++ix) {
     const int xbin = dp_neighbor_bin(bx, ix, tg.nx, box.pbc_x);
     if (xbin < 0) continue;
-    const double dcx = (IsOrtho && (ix > 1 || ix < -1)) ? (double(abs(ix) - 1) * tg.wx) : 0.0;
-    const double dcx2 = dcx * dcx;
+    const float dcx = (IsOrtho && (ix > 1 || ix < -1)) ? (float(abs(ix) - 1) * wx) : 0.0f;
+    const float dcx2 = dcx * dcx;
     if (IsOrtho && dcx2 >= rc_cand_sq) continue;
     for (int iy = ylo; iy <= yhi; ++iy) {
       const int ybin = dp_neighbor_bin(by, iy, tg.ny, box.pbc_y);
       if (ybin < 0) continue;
-      const double dcy = (IsOrtho && (iy > 1 || iy < -1)) ? (double(abs(iy) - 1) * tg.wy) : 0.0;
-      const double dcxy2 = dcx2 + dcy * dcy;
+      const float dcy = (IsOrtho && (iy > 1 || iy < -1)) ? (float(abs(iy) - 1) * wy) : 0.0f;
+      const float dcxy2 = dcx2 + dcy * dcy;
       if (IsOrtho && dcxy2 >= rc_cand_sq) continue;
       for (int iz = zlo; iz <= zhi; ++iz) {
-        const double dcz = (IsOrtho && (iz > 1 || iz < -1)) ? (double(abs(iz) - 1) * tg.wz) : 0.0;
+        const float dcz = (IsOrtho && (iz > 1 || iz < -1)) ? (float(abs(iz) - 1) * wz) : 0.0f;
         if (IsOrtho && dcxy2 + dcz * dcz >= rc_cand_sq) continue;
         const int zbin = dp_neighbor_bin(bz, iz, tg.nz, box.pbc_z);
         if (zbin < 0) continue;
@@ -760,16 +804,16 @@ __global__ void dp_thick_cand_edges(
           const int j = sorted_id[k];
           if (j == i) continue;
           if (HasExclude && excluded[ti * nt + sorted_type[k]]) continue;
-          const double4 pj = sorted_pos4[k];
-          double dx = pj.x - pi.x;
-          double dy = pj.y - pi.y;
-          double dz = pj.z - pi.z;
+          const float4 pj = sorted_pos4[k];
+          float dx = pj.x - pi.x;
+          float dy = pj.y - pi.y;
+          float dz = pj.z - pi.z;
           if (IsOrtho) {
             if (box.pbc_x) { if (dx > hLx) dx -= Lx; else if (dx < -hLx) dx += Lx; }
             if (box.pbc_y) { if (dy > hLy) dy -= Ly; else if (dy < -hLy) dy += Ly; }
             if (box.pbc_z) { if (dz > hLz) dz -= Lz; else if (dz < -hLz) dz += Lz; }
           } else {
-            apply_mic(box, dx, dy, dz);
+            dp_apply_mic_f(box, dx, dy, dz);
           }
           if (dx * dx + dy * dy + dz * dz < rc_cand_sq) {
             if (Fill) cand_j[base_off + count] = j;
@@ -784,90 +828,75 @@ __global__ void dp_thick_cand_edges(
 
 template<bool IsOrtho>
 __global__ void dp_filter_thick_count(
-  int n, double rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
-  const double4* __restrict__ pos4,
+  int n, float rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const float4* __restrict__ pos4,
   const int* __restrict__ cand_offsets, const int* __restrict__ cand_j, int* counts)
 {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int atom = tid >> 4;
+  const int atom = tid >> 5;
   const int lane = threadIdx.x & 31;
-  const int half_warp = lane >> 4;
-  const int sub_lane = lane & 15;
   if (atom >= n) return;
   const Box box = boxes[atom_frame[atom]];
-  const double4 pi = pos4[atom];
+  const float4 pi = __ldg(pos4 + atom);
   const int begin = cand_offsets[atom];
   const int end = cand_offsets[atom + 1];
-  const double Lx = box.cpu_h[0], Ly = box.cpu_h[4], Lz = box.cpu_h[8];
-  const double hLx = 0.5 * Lx, hLy = 0.5 * Ly, hLz = 0.5 * Lz;
+  const float Lx = static_cast<float>(box.cpu_h[0]);
+  const float Ly = static_cast<float>(box.cpu_h[4]);
+  const float Lz = static_cast<float>(box.cpu_h[8]);
+  const float hLx = 0.5f * Lx, hLy = 0.5f * Ly, hLz = 0.5f * Lz;
   int count = 0;
-  for (int c = begin + sub_lane; c < end; c += 16) {
-    const double4 pj = pos4[cand_j[c]];
-    double dx = pj.x - pi.x;
-    double dy = pj.y - pi.y;
-    double dz = pj.z - pi.z;
-    if (IsOrtho) {
-      if (box.pbc_x) { if (dx > hLx) dx -= Lx; else if (dx < -hLx) dx += Lx; }
-      if (box.pbc_y) { if (dy > hLy) dy -= Ly; else if (dy < -hLy) dy += Ly; }
-      if (box.pbc_z) { if (dz > hLz) dz -= Lz; else if (dz < -hLz) dz += Lz; }
-    } else {
-      apply_mic(box, dx, dy, dz);
+  for (int base = begin; base < end; base += 32) {
+    const int c = base + lane;
+    bool keep = false;
+    if (c < end) {
+      const float4 pj = __ldg(pos4 + __ldg(cand_j + c));
+      float dx = pj.x - pi.x;
+      float dy = pj.y - pi.y;
+      float dz = pj.z - pi.z;
+      if (IsOrtho) {
+        if (box.pbc_x) { if (dx > hLx) dx -= Lx; else if (dx < -hLx) dx += Lx; }
+        if (box.pbc_y) { if (dy > hLy) dy -= Ly; else if (dy < -hLy) dy += Ly; }
+        if (box.pbc_z) { if (dz > hLz) dz -= Lz; else if (dz < -hLz) dz += Lz; }
+      } else {
+        dp_apply_mic_f(box, dx, dy, dz);
+      }
+      keep = (dx * dx + dy * dy + dz * dz < rc2);
     }
-    if (dx * dx + dy * dy + dz * dz < rc2) ++count;
+    count += __popc(__ballot_sync(0xffffffffu, keep));
   }
-#ifdef USE_HIP
-  __shared__ int s_cnt[BLOCK_SIZE_FORCE];
-  s_cnt[threadIdx.x] = count;
-  __syncthreads();
-  for (int offset = 8; offset > 0; offset >>= 1) {
-    if (sub_lane < offset) s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
-    __syncthreads();
-  }
-  if (sub_lane == 0) counts[atom] = s_cnt[threadIdx.x];
-#else
-  const unsigned mask = half_warp ? 0xffff0000u : 0x0000ffffu;
-  for (int offset = 8; offset > 0; offset >>= 1) {
-    count += __shfl_down_sync(mask, count, offset, 16);
-  }
-  if (sub_lane == 0) counts[atom] = count;
-#endif
+  if (lane == 0) counts[atom] = count;
 }
 
 template<bool IsOrtho, bool DirectSourceOrder, bool CountSource>
 __global__ void dp_filter_thick_fill(
-  int n, int storage, double rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
-  const double4* __restrict__ pos4,
+  int n, int storage, float rc2, const Box* __restrict__ boxes, const int* __restrict__ atom_frame,
+  const float4* __restrict__ pos4,
   const int* __restrict__ cand_offsets, const int* __restrict__ cand_j,
   const int* __restrict__ edge_offsets, int* source, float* vec,
   int* source_cursor_or_count, int64_t* source_order)
 {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int atom = tid >> 4;
+  const int atom = tid >> 5;
   const int lane = threadIdx.x & 31;
-  const int half_warp = lane >> 4;
-  const int sub_lane = lane & 15;
   if (atom >= n) return;
   const Box box = boxes[atom_frame[atom]];
-  const double4 pi = pos4[atom];
+  const float4 pi = __ldg(pos4 + atom);
   const int begin = cand_offsets[atom];
   const int end = cand_offsets[atom + 1];
   const int row_base = edge_offsets[atom];
-  const double Lx = box.cpu_h[0], Ly = box.cpu_h[4], Lz = box.cpu_h[8];
-  const double hLx = 0.5 * Lx, hLy = 0.5 * Ly, hLz = 0.5 * Lz;
+  const float Lx = static_cast<float>(box.cpu_h[0]);
+  const float Ly = static_cast<float>(box.cpu_h[4]);
+  const float Lz = static_cast<float>(box.cpu_h[8]);
+  const float hLx = 0.5f * Lx, hLy = 0.5f * Ly, hLz = 0.5f * Lz;
   int written = 0;
-#ifdef USE_HIP
-  __shared__ int s_keep[BLOCK_SIZE_FORCE];
-#else
-  const unsigned mask = half_warp ? 0xffff0000u : 0x0000ffffu;
-#endif
-  for (int base = begin; base < end; base += 16) {
-    const int c = base + sub_lane;
+  for (int base = begin; base < end; base += 32) {
+    const int c = base + lane;
     bool keep = false;
     int j = 0;
-    double dx = 0.0, dy = 0.0, dz = 0.0;
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
     if (c < end) {
-      j = cand_j[c];
-      const double4 pj = pos4[j];
+      j = __ldg(cand_j + c);
+      const float4 pj = __ldg(pos4 + j);
       dx = pj.x - pi.x;
       dy = pj.y - pi.y;
       dz = pj.z - pi.z;
@@ -876,32 +905,20 @@ __global__ void dp_filter_thick_fill(
         if (box.pbc_y) { if (dy > hLy) dy -= Ly; else if (dy < -hLy) dy += Ly; }
         if (box.pbc_z) { if (dz > hLz) dz -= Lz; else if (dz < -hLz) dz += Lz; }
       } else {
-        apply_mic(box, dx, dy, dz);
+        dp_apply_mic_f(box, dx, dy, dz);
       }
       keep = (dx * dx + dy * dy + dz * dz < rc2);
     }
-    int local_off = 0;
-    int chunk_cnt = 0;
-#ifdef USE_HIP
-    s_keep[threadIdx.x] = keep ? 1 : 0;
-    __syncthreads();
-    const int group_base = threadIdx.x - sub_lane;
-    for (int k = 0; k < sub_lane; ++k) local_off += s_keep[group_base + k];
-    for (int k = 0; k < 16; ++k) chunk_cnt += s_keep[group_base + k];
-    __syncthreads();
-#else
-    const unsigned ballot = __ballot_sync(mask, keep);
-    const unsigned sub_ballot = half_warp ? (ballot >> 16) : (ballot & 0xffffu);
-    local_off = __popc(sub_ballot & ((1u << sub_lane) - 1u));
-    chunk_cnt = __popc(sub_ballot);
-#endif
+    const unsigned ballot = __ballot_sync(0xffffffffu, keep);
+    const int local_off = __popc(ballot & ((1u << lane) - 1u));
+    const int chunk_cnt = __popc(ballot);
     if (keep) {
       const int edge = row_base + written + local_off;
       if (edge < storage) {
         source[edge] = j;
-        vec[static_cast<size_t>(edge) * 3] = static_cast<float>(dx);
-        vec[static_cast<size_t>(edge) * 3 + 1] = static_cast<float>(dy);
-        vec[static_cast<size_t>(edge) * 3 + 2] = static_cast<float>(dz);
+        vec[static_cast<size_t>(edge) * 3] = dx;
+        vec[static_cast<size_t>(edge) * 3 + 1] = dy;
+        vec[static_cast<size_t>(edge) * 3 + 2] = dz;
         if (DirectSourceOrder) {
           const int pos_idx = atomicAdd(source_cursor_or_count + j, 1);
           if (pos_idx < storage) source_order[pos_idx] = static_cast<int64_t>(edge);
@@ -986,30 +1003,34 @@ bool DP::compute_frame_batch(
 
  // Fast path for fixed-geometry transport/NVT batches (supports both uniform
  // and heterogeneous per-frame fixed boxes): skin-cached candidate CSR +
- // cooperative 16-thread sub-warp filtering + direct symmetric source_order +
- // zero per-step edge-count D2H sync.
+ // FP32 float4 thick-box warp filtering + tight edge storage (~1.08x ne) +
+ // single fused drift/overflow sync.
  const bool use_cand_fast_path = fixed_geometry && device_replica_boxes && beads_per_replica == 1;
  if (use_cand_fast_path) {
+   const bool want_frame_virial = frame_virial_requested_ && !need_atomic_virial;
    const double skin = rc < 2.4 ? 0.25 * rc : 0.8;
    const double rc_cand = rc + skin;
    const double half_skin_sq = 0.25 * skin * skin;
    const int grid = (n + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE;
+   const int subwarp_grid = (n * 16 + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE;
+   const int warp_grid = (n * 32 + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE;
    const dim3 frame_grid((max_frame_atoms + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE, nf);
    dp_grow(batch_energy, n); dp_grow(batch_force_rm, size_t(n) * 3);
    if (need_atomic_virial) dp_grow(batch_virial_rm, size_t(n) * 9);
+   if (want_frame_virial && frame_virial_.size() < size_t(nf) * 9) frame_virial_.resize(size_t(nf) * 9);
    dp_grow(batch_edge_total, 1);
    dp_grow(batch_cand_cells, nf);
    dp_grow(batch_pos_ref, size_t(n) * 3);
    dp_grow(batch_cand_counts, n); dp_grow(batch_cand_offsets, n + 1);
    dp_grow(batch_counts32, n); dp_grow(batch_edge_offsets32, n);
-   dp_grow(batch_need_rebuild, 1); dp_grow(batch_cand_total, 1); dp_grow(batch_prev_ne, 1);
+   dp_grow(batch_need_rebuild, 2); dp_grow(batch_cand_total, 1); dp_grow(batch_prev_ne, 1);
    dp_grow(batch_atom_frame, n);
    dp_grow(batch_thick_grids, nf);
    if (!batch_rebuild_host_) {
 #ifdef USE_HIP
-     CHECK(hipHostMalloc(&batch_rebuild_host_, sizeof(int)));
+     CHECK(hipHostMalloc(&batch_rebuild_host_, 2 * sizeof(int)));
 #else
-     CHECK(cudaHostAlloc(&batch_rebuild_host_, sizeof(int), cudaHostAllocDefault));
+     CHECK(cudaHostAlloc(&batch_rebuild_host_, 2 * sizeof(int), cudaHostAllocDefault));
 #endif
    }
    if (batch_scan32_n_ != n) {
@@ -1053,7 +1074,8 @@ bool DP::compute_frame_batch(
        const double tz = vol / bx.get_area(2);
        if ((bx.pbc_x && !(tx > 2.0 * rc_cand + 1e-6)) ||
            (bx.pbc_y && !(ty > 2.0 * rc_cand + 1e-6)) ||
-           (bx.pbc_z && !(tz > 2.0 * rc_cand + 1e-6))) {
+           (bx.pbc_z && !(tz > 2.0 * rc_cand + 1e-6)) ||
+           tx > 256.0 || ty > 256.0 || tz > 256.0) {
          is_thick = false;
        }
      }
@@ -1061,10 +1083,44 @@ bool DP::compute_frame_batch(
    if (is_thick) {
      dp_grow(batch_pos4, size_t(n) * 4);
    }
+   const double rc2 = rc * rc;
+   const float rc2_f = static_cast<float>(rc2);
+   const bool direct_src_order = need_source_csr && batch_excluded_symmetric_;
+   auto launch_count_and_rows = [&]() {
+     if (is_thick) {
+       const auto* pos4 = reinterpret_cast<const float4*>(batch_pos4.data());
+       if (is_ortho) {
+         dp_filter_thick_count<true><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+           n, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
+       } else {
+         dp_filter_thick_count<false><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+           n, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
+       }
+     } else if (is_ortho) {
+       dp_filter_cand_count<true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
+         n, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
+         batch_cand_j.data(), batch_cand_abc.data(), batch_counts32.data());
+     } else {
+       dp_filter_cand_count<false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
+         n, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
+         batch_cand_j.data(), batch_cand_abc.data(), batch_counts32.data());
+     }
+     GPU_CHECK_KERNEL
+     size_t scan_bytes = batch_scan32_bytes_;
+     CHECK(cub::DeviceScan::ExclusiveSum(
+       batch_cub_scratch.data(), scan_bytes, batch_counts32.data(), batch_edge_offsets32.data(), n));
+     dp_frame_rows_device<<<grid, BLOCK_SIZE_FORCE>>>(
+       n, batch_cand_storage_, batch_edge_offsets32.data(), batch_counts32.data(),
+       batch_dest_rows.data(), direct_src_order ? batch_source_cursor.data() : nullptr,
+       batch_edge_total.data(), batch_need_rebuild.data());
+     GPU_CHECK_KERNEL
+   };
    bool need_rebuild = !batch_cand_valid_;
+   bool already_counted = false;
+   int overflow_ne = 0;
    if (!need_rebuild) {
      if (is_thick) {
-       auto* pos4 = reinterpret_cast<double4*>(batch_pos4.data());
+       auto* pos4 = reinterpret_cast<float4*>(batch_pos4.data());
        if (is_ortho) {
          dp_wrap_pos4_and_check_drift<true><<<grid, BLOCK_SIZE_FORCE>>>(
            n, half_skin_sq, device_replica_boxes, batch_atom_frame.data(),
@@ -1079,16 +1135,22 @@ bool DP::compute_frame_batch(
          n, half_skin_sq, position.data(), batch_pos_ref.data(), batch_need_rebuild.data());
      }
      GPU_CHECK_KERNEL
+     launch_count_and_rows();
 #ifdef USE_HIP
-     CHECK(hipMemcpyAsync(batch_rebuild_host_, batch_need_rebuild.data(), sizeof(int), hipMemcpyDeviceToHost, 0));
+     CHECK(hipMemcpyAsync(batch_rebuild_host_, batch_need_rebuild.data(), 2 * sizeof(int), hipMemcpyDeviceToHost, 0));
      CHECK(hipStreamSynchronize(0));
 #else
-     CHECK(cudaMemcpyAsync(batch_rebuild_host_, batch_need_rebuild.data(), sizeof(int), cudaMemcpyDeviceToHost, 0));
+     CHECK(cudaMemcpyAsync(batch_rebuild_host_, batch_need_rebuild.data(), 2 * sizeof(int), cudaMemcpyDeviceToHost, 0));
      CHECK(cudaStreamSynchronize(0));
 #endif
-     need_rebuild = (*batch_rebuild_host_ != 0);
+     need_rebuild = (batch_rebuild_host_[0] != 0);
+     overflow_ne = batch_rebuild_host_[1];
+     already_counted = !need_rebuild;
    }
    bool cand_ok = true;
+   if (need_rebuild) {
+     CHECK(gpuMemset(batch_need_rebuild.data(), 0, 2 * sizeof(int)));
+   }
    if (need_rebuild && is_thick) {
      // Build contiguous cell-sorted half-width grids per frame
      std::vector<DPThickGrid> host_grids(nf);
@@ -1144,8 +1206,8 @@ bool DP::compute_frame_batch(
      }
      CHECK(gpuMemset(batch_invalid.data(), 0, sizeof(int)));
      CHECK(gpuMemset(batch_cell_counts.data(), 0, sizeof(int) * total_cells));
-     auto* pos4 = reinterpret_cast<double4*>(batch_pos4.data());
-     auto* sorted_pos4 = reinterpret_cast<double4*>(batch_sorted_pos4.data());
+     auto* pos4 = reinterpret_cast<float4*>(batch_pos4.data());
+     auto* sorted_pos4 = reinterpret_cast<float4*>(batch_sorted_pos4.data());
      if (is_ortho) {
        dp_thick_count_cells<true><<<frame_grid, BLOCK_SIZE_FORCE>>>(
          n, batch_frame_offsets.data(), device_replica_boxes, batch_thick_grids.data(),
@@ -1170,7 +1232,8 @@ bool DP::compute_frame_batch(
      GPU_CHECK_KERNEL
      bool has_exclude = false;
      for (int v : batch_excluded_host) if (v) { has_exclude = true; break; }
-     const double rc_cand_sq = rc_cand * rc_cand;
+     const float rc_cand_f = static_cast<float>(rc_cand) + 1e-3f;
+     const float rc_cand_sq = rc_cand_f * rc_cand_f;
      auto launch_thick_cand = [&](bool fill) {
        if (fill) {
          if (is_ortho && !has_exclude)
@@ -1242,15 +1305,6 @@ bool DP::compute_frame_batch(
        dp_grow(batch_cand_j, total_cands > 0 ? size_t(total_cands) : 1);
        launch_thick_cand(true);
        GPU_CHECK_KERNEL
-       if (batch_cand_storage_ < total_cands || batch_cand_storage_ < 2) {
-         const size_t quantum = 1024;
-         const size_t cnt = static_cast<size_t>(total_cands < 2 ? 2 : total_cands);
-         const size_t extra = cnt / 8;
-         const size_t desired = ((cnt + extra + quantum - 1) / quantum) * quantum;
-         const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max() / 3);
-         batch_cand_storage_ = static_cast<int>(desired <= limit ? desired : cnt);
-         batch_guards_init_ = false;
-       }
        batch_cand_valid_ = true;
        batch_cand_cells_ready_ = true;
        batch_cand_boxes_cache_ = boxes;
@@ -1296,21 +1350,33 @@ bool DP::compute_frame_batch(
          batch_invalid.data(), batch_pos_ref.data(), batch_cand_counts.data(), batch_cand_offsets.data(),
          batch_cand_j.data(), batch_cand_abc.data());
        GPU_CHECK_KERNEL
-       if (batch_cand_storage_ < total_cands || batch_cand_storage_ < 2) {
-         const size_t quantum = 1024;
-         const size_t cnt = static_cast<size_t>(total_cands < 2 ? 2 : total_cands);
-         const size_t extra = cnt / 8;
-         const size_t desired = ((cnt + extra + quantum - 1) / quantum) * quantum;
-         const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max() / 3);
-         batch_cand_storage_ = static_cast<int>(desired <= limit ? desired : cnt);
-         batch_guards_init_ = false;
-       }
        batch_cand_valid_ = true;
        batch_cand_boxes_cache_ = boxes;
        batch_fixed_input = device_replica_boxes;
      }
    }
    if (cand_ok) {
+     if (!already_counted) {
+       launch_count_and_rows();
+#ifdef USE_HIP
+       CHECK(hipMemcpyAsync(batch_rebuild_host_ + 1, batch_need_rebuild.data() + 1, sizeof(int), hipMemcpyDeviceToHost, 0));
+       CHECK(hipStreamSynchronize(0));
+#else
+       CHECK(cudaMemcpyAsync(batch_rebuild_host_ + 1, batch_need_rebuild.data() + 1, sizeof(int), cudaMemcpyDeviceToHost, 0));
+       CHECK(cudaStreamSynchronize(0));
+#endif
+       overflow_ne = batch_rebuild_host_[1];
+     }
+     if (overflow_ne > 0 || batch_cand_storage_ < 2) {
+       const size_t quantum = 1024;
+       const size_t cnt = static_cast<size_t>(overflow_ne > 2 ? overflow_ne : 2);
+       const size_t extra = cnt / 12; // ~8.3% headroom: tight for DeePMD, stable for GraphReplay
+       const size_t desired = ((cnt + extra + quantum - 1) / quantum) * quantum;
+       const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max() / 3);
+       batch_cand_storage_ = static_cast<int>(desired <= limit ? desired : cnt);
+       batch_guards_init_ = false;
+       batch_guards_has_src_order_ = false;
+     }
      const int storage = batch_cand_storage_;
      if (batch_source.size() < static_cast<size_t>(storage) ||
          batch_edge_vec.size() < static_cast<size_t>(storage) * 3 ||
@@ -1321,72 +1387,42 @@ bool DP::compute_frame_batch(
      dp_grow(batch_source, storage);
      if (need_source_csr) dp_grow(canonical_source_order_, storage);
      dp_grow(batch_edge_vec, size_t(storage) * 3);
-     const double rc2 = rc * rc;
-     const int subwarp_grid = (n * 16 + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE;
-     if (is_thick) {
-       const auto* pos4 = reinterpret_cast<const double4*>(batch_pos4.data());
-       if (is_ortho) {
-         dp_filter_thick_count<true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
-       } else {
-         dp_filter_thick_count<false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-           n, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(), batch_counts32.data());
-       }
-     } else if (is_ortho) {
-       dp_filter_cand_count<true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-         n, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
-         batch_cand_j.data(), batch_cand_abc.data(), batch_counts32.data());
-     } else {
-       dp_filter_cand_count<false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-         n, rc2, device_replica_boxes, batch_atom_frame.data(), position.data(), batch_cand_offsets.data(),
-         batch_cand_j.data(), batch_cand_abc.data(), batch_counts32.data());
-     }
-     GPU_CHECK_KERNEL
-     size_t scan_bytes = batch_scan32_bytes_;
-     CHECK(cub::DeviceScan::ExclusiveSum(
-       batch_cub_scratch.data(), scan_bytes, batch_counts32.data(), batch_edge_offsets32.data(), n));
-     const bool direct_src_order = need_source_csr && batch_excluded_symmetric_;
-     dp_frame_rows_device<<<grid, BLOCK_SIZE_FORCE>>>(
-       n, batch_edge_offsets32.data(), batch_counts32.data(),
-       batch_dest_rows.data(), direct_src_order ? batch_source_cursor.data() : nullptr,
-       batch_edge_total.data(), batch_need_rebuild.data());
-     GPU_CHECK_KERNEL
      if (need_source_csr && !direct_src_order) {
        CHECK(gpuMemset(batch_src_count.data(), 0, sizeof(int) * n));
      }
      if (is_thick) {
-       const auto* pos4 = reinterpret_cast<const double4*>(batch_pos4.data());
+       const auto* pos4 = reinterpret_cast<const float4*>(batch_pos4.data());
        if (is_ortho) {
          if (direct_src_order) {
-           dp_filter_thick_fill<true, true, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+           dp_filter_thick_fill<true, true, false><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+             n, storage, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_source_cursor.data(), canonical_source_order_.data());
          } else if (need_source_csr) {
-           dp_filter_thick_fill<true, false, true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+           dp_filter_thick_fill<true, false, true><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+             n, storage, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_src_count.data(), nullptr);
          } else {
-           dp_filter_thick_fill<true, false, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+           dp_filter_thick_fill<true, false, false><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+             n, storage, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              nullptr, nullptr);
          }
        } else {
          if (direct_src_order) {
-           dp_filter_thick_fill<false, true, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+           dp_filter_thick_fill<false, true, false><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+             n, storage, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_source_cursor.data(), canonical_source_order_.data());
          } else if (need_source_csr) {
-           dp_filter_thick_fill<false, false, true><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+           dp_filter_thick_fill<false, false, true><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+             n, storage, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              batch_src_count.data(), nullptr);
          } else {
-           dp_filter_thick_fill<false, false, false><<<subwarp_grid, BLOCK_SIZE_FORCE>>>(
-             n, storage, rc2, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
+           dp_filter_thick_fill<false, false, false><<<warp_grid, BLOCK_SIZE_FORCE>>>(
+             n, storage, rc2_f, device_replica_boxes, batch_atom_frame.data(), pos4, batch_cand_offsets.data(), batch_cand_j.data(),
              batch_edge_offsets32.data(), batch_source.data(), batch_edge_vec.data(),
              nullptr, nullptr);
          }
@@ -1430,7 +1466,7 @@ bool DP::compute_frame_batch(
      }
      GPU_CHECK_KERNEL
      if (need_source_csr && !direct_src_order) {
-       scan_bytes = batch_scan32_bytes_;
+       size_t scan_bytes = batch_scan32_bytes_;
        CHECK(cub::DeviceScan::ExclusiveSum(
          batch_cub_scratch.data(), scan_bytes, batch_src_count.data(), batch_source_cursor.data(), n));
        dp_prepare_source_rows_device<<<grid, BLOCK_SIZE_FORCE>>>(
@@ -1449,7 +1485,8 @@ bool DP::compute_frame_batch(
      dp_fill_canonical_guards_device<<<guard_grid, BLOCK_SIZE_FORCE>>>(
        batch_edge_total.data(), batch_prev_ne.data(), storage, full_guard_reset,
        batch_source.data(), batch_edge_vec.data(),
-       need_source_csr ? canonical_source_order_.data() : nullptr);
+       need_source_csr ? canonical_source_order_.data() : nullptr,
+       batch_need_rebuild.data());
      GPU_CHECK_KERNEL
      batch_guards_init_ = true;
      if (need_source_csr) batch_guards_has_src_order_ = true;
@@ -1457,13 +1494,22 @@ bool DP::compute_frame_batch(
        need_source_csr ? (direct_src_order ? batch_dest_rows.data() : batch_source_rows.data()) : nullptr;
      begin_canonical_graph();
      deep_pot.compute_canonical_graph_gpu_batch_v2(
-       batch_energy.data(), batch_force_rm.data(), nullptr,
+       batch_energy.data(), batch_force_rm.data(),
+       want_frame_virial ? frame_virial_.data() : nullptr,
        need_atomic_virial ? batch_virial_rm.data() : nullptr, batch_model_type.data(),
        batch_source.data(), DP_CANONICAL_INDEX32, batch_edge_vec.data(), batch_dest_rows.data(),
        src_rows_ptr, need_source_csr ? canonical_source_order_.data() : nullptr,
        batch_node_counts.data(), batch_node_counts.data(), nf, n, storage,
        reinterpret_cast<void*>(canonical_stream_));
      end_canonical_graph();
+     if (want_frame_virial) {
+       if (virial_unit_cvt_factor != 1.0) {
+         dp_scale_frame_virial<<<(nf * 9 - 1) / 128 + 1, 128>>>(
+           frame_virial_.data(), nf * 9, virial_unit_cvt_factor);
+         GPU_CHECK_KERNEL
+       }
+       frame_virial_frames_ = nf;
+     }
      dp_scatter_outputs<<<grid, BLOCK_SIZE_FORCE>>>(
        n, batch_energy.data(), batch_force_rm.data(),
        need_atomic_virial ? batch_virial_rm.data() : nullptr,

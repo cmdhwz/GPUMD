@@ -119,9 +119,9 @@ protected:
   GPU_Vector<std::int64_t> batch_cand_abc;
   GPU_Vector<int> batch_counts32, batch_edge_offsets32;
   GPU_Vector<int> batch_need_rebuild, batch_cand_total, batch_prev_ne;
-  // Thick-box contiguous cell-sorted buffers & AoS double4 wrapped positions
-  GPU_Vector<double> batch_pos4;           // 4 * n doubles (aligned double4)
-  GPU_Vector<double> batch_sorted_pos4;    // 4 * n doubles (aligned double4)
+  // Thick-box contiguous cell-sorted buffers & AoS float4 centered wrapped positions
+  GPU_Vector<float> batch_pos4;            // 4 * n floats (aligned float4)
+  GPU_Vector<float> batch_sorted_pos4;     // 4 * n floats (aligned float4)
   GPU_Vector<int> batch_sorted_id, batch_sorted_type;
   GPU_Vector<int> batch_atom_cell, batch_cell_counts, batch_cell_offsets, batch_cell_cursor;
   GPU_Vector<int> batch_atom_frame;
