@@ -17,6 +17,60 @@
 #include "model/box.cuh"
 #include "model/group.cuh"
 #include "utilities/gpu_vector.cuh"
+#include <vector>
+
+struct BatchBoxSnapshot
+{
+  struct Geometry {
+    double cpu_h[18];
+    float float_h[18];
+    int pbc_x, pbc_y, pbc_z;
+    bool is_orthogonal;
+  };
+  std::vector<Geometry> boxes;
+  std::vector<int> offsets;
+  bool heterogeneous = false;
+  bool matches(const Box& box) const
+  {
+    const bool het = box.batch_boxes_host != nullptr;
+    const int count = het ? box.batch_count : 1;
+    if (heterogeneous != het || boxes.size() != static_cast<size_t>(count)) return false;
+    for (int b = 0; b < count; ++b) {
+      const Box& a = het ? box.batch_boxes_host[b] : box;
+      const Geometry& old = boxes[b];
+      if (a.pbc_x != old.pbc_x || a.pbc_y != old.pbc_y || a.pbc_z != old.pbc_z ||
+          a.is_orthogonal != old.is_orthogonal) return false;
+      for (int i = 0; i < 18; ++i)
+        if (a.cpu_h[i] != old.cpu_h[i] || a.float_h[i] != old.float_h[i]) return false;
+    }
+    const int offset_count = box.batch_lane_offsets_host ? box.batch_count + 1 : 0;
+    if (offsets.size() != static_cast<size_t>(offset_count)) return false;
+    for (int i = 0; i < offset_count; ++i)
+      if (offsets[i] != box.batch_lane_offsets_host[i]) return false;
+    return true;
+  }
+  void save(const Box& box)
+  {
+    heterogeneous = box.batch_boxes_host != nullptr;
+    const int count = heterogeneous ? box.batch_count : 1;
+    boxes.resize(count);
+    for (int b = 0; b < count; ++b) {
+      const Box& source = heterogeneous ? box.batch_boxes_host[b] : box;
+      Geometry& dest = boxes[b];
+      for (int i = 0; i < 18; ++i) {
+        dest.cpu_h[i] = source.cpu_h[i];
+        dest.float_h[i] = source.float_h[i];
+      }
+      dest.pbc_x = source.pbc_x;
+      dest.pbc_y = source.pbc_y;
+      dest.pbc_z = source.pbc_z;
+      dest.is_orthogonal = source.is_orthogonal;
+    }
+    offsets.clear();
+    if (box.batch_lane_offsets_host)
+      offsets.assign(box.batch_lane_offsets_host, box.batch_lane_offsets_host + box.batch_count + 1);
+  }
+};
 
 struct BatchCellInfo
 {
@@ -24,6 +78,13 @@ struct BatchCellInfo
   int ny;
   int nz;
   int cell_offset;
+};
+
+struct BatchCellCache
+{
+  BatchBoxSnapshot snapshot;
+  double rc = 0.0;
+  int cells = 0;
 };
 
 void find_cell_list(
@@ -36,7 +97,9 @@ void find_cell_list(
   GPU_Vector<int>& cell_contents,
   GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr,
   const int* active_lanes = nullptr,
-  int active_count = 0);
+  int active_count = 0,
+  GPU_Vector<char>* scan_storage = nullptr,
+  BatchCellCache* cell_cache = nullptr);
 
 void find_neighbor(
   const int N1,
@@ -53,7 +116,9 @@ void find_neighbor(
   const int* rebuild_lane = nullptr,
   GPU_Vector<BatchCellInfo>* lane_cell_info = nullptr,
   const int* active_lanes = nullptr,
-  int active_count = 0);
+  int active_count = 0,
+  GPU_Vector<char>* scan_storage = nullptr,
+  BatchCellCache* cell_cache = nullptr);
 
 // For ILP
 void find_neighbor_ilp(
@@ -177,6 +242,7 @@ static __global__ void gpu_sort_neighbor_list(
 class Neighbor
 {
 public:
+  ~Neighbor();
   GPU_Vector<int> NN, NL; // global neighbor list
   void initialize(const double rc, const int num_atoms, const int num_neighbors);
   double get_skin() const;
@@ -195,6 +261,12 @@ public:
 
 private:
   double skin = 1.0;              // skin distance
+  GPU_Vector<int> distance_count;
+  int* host_distance_count = nullptr;
+  GPU_Vector<char> scan_storage;
+  BatchCellCache cell_cache;
+  BatchBoxSnapshot box_snapshot;
+  int previous_batch_count = 0;
   GPU_Vector<int> rebuild_lane;
   GPU_Vector<int> active_lanes;
   GPU_Vector<BatchCellInfo> lane_cell_info;

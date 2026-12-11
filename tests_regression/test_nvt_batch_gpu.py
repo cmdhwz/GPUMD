@@ -121,7 +121,8 @@ def close(a, b, label, rel_tol=2e-4, abs_tol=2e-5):
 
 
 def compare_xyz(reference, actual, expected_frames, expected_cell=None,
-                expected_species=None, expected_masses=None, rel_tol=2e-4, abs_tol=2e-5):
+                expected_species=None, expected_masses=None, rel_tol=2e-4, abs_tol=2e-5,
+                expected_columns=(8, 21)):
     left, right = xyz(reference), xyz(actual)
     assert len(left) == len(right) == expected_frames, (reference, actual, len(left), len(right))
     for (cell_a, rows_a), (cell_b, rows_b) in zip(left, right):
@@ -140,7 +141,7 @@ def compare_xyz(reference, actual, expected_frames, expected_cell=None,
             assert row_a[0] == row_b[0]
             if expected_species is not None:
                 assert row_a[0] == expected_species[i]
-            assert len(row_a) == len(row_b) and len(row_a) in (8, 21)
+            assert len(row_a) == len(row_b) and len(row_a) in expected_columns
             if expected_masses is not None:
                 close(float(row_a[4]), expected_masses[i], str(reference), rel_tol, abs_tol)
                 close(float(row_b[4]), expected_masses[i], str(actual), rel_tol, abs_tol)

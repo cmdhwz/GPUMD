@@ -74,7 +74,9 @@ protected:
   GPU_Vector<gpurandState> curand_states_sink;
 
   void
-  integrate_nvt_lan_half(const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom, double phase);
+  integrate_nvt_lan_half(const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom,
+                         double phase, Atom* fused_atom = nullptr, bool first = false,
+                         double time_step = 0.0);
 
   void integrate_heat_lan_half(
     const std::vector<Group>& group,

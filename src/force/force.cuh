@@ -121,6 +121,9 @@ private:
   unsigned long long wpe_batch_evaluations_ = 0;
   unsigned long long wpe_batch_check_interval_ = 10000;
   bool wpe_batch_check_interval_explicit_ = false;
+  bool wpe_batch_check_interval_resolved_ = false;
+  bool wpe_fused_pbc_ = false;
+  void resolve_wpe_batch_check_interval(bool hnemd_batch);
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
     Box box;

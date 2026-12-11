@@ -205,23 +205,21 @@ static __global__ void gpu_find_force_many_body(
   float s_szz = 0.0f; // virial_stress_zz
 
   if (n1 >= N1 && n1 < N2) {
-    const Box& atom_box = get_atom_box(box, n1, number_of_particles);
     int neighbor_number = g_neighbor_number[n1];
-    double x1 = g_x[n1];
-    double y1 = g_y[n1];
-    double z1 = g_z[n1];
+    const Box* atom_box = nullptr;
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double z1 = 0.0;
+    if (g_virial) {
+      atom_box = &get_atom_box(box, n1, number_of_particles);
+      x1 = g_x[n1];
+      y1 = g_y[n1];
+      z1 = g_z[n1];
+    }
 
     for (int i1 = 0; i1 < neighbor_number; ++i1) {
       int index = i1 * number_of_particles + n1;
       int n2 = g_neighbor_list[index];
-
-      double x12double = g_x[n2] - x1;
-      double y12double = g_y[n2] - y1;
-      double z12double = g_z[n2] - z1;
-      apply_mic(atom_box, x12double, y12double, z12double);
-      float x12 = float(x12double);
-      float y12 = float(y12double);
-      float z12 = float(z12double);
 
       float f12x = g_f12x[index];
       float f12y = g_f12y[index];
@@ -261,6 +259,13 @@ static __global__ void gpu_find_force_many_body(
 
       // per-atom virial
       if (g_virial) {
+        double x12double = g_x[n2] - x1;
+        double y12double = g_y[n2] - y1;
+        double z12double = g_z[n2] - z1;
+        apply_mic(*atom_box, x12double, y12double, z12double);
+        float x12 = float(x12double);
+        float y12 = float(y12double);
+        float z12 = float(z12double);
         s_sxx += x12 * f21x;
         s_syy += y12 * f21y;
         s_szz += z12 * f21z;

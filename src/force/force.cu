@@ -339,6 +339,24 @@ void Force::parse_potential(
 }
 
 #ifdef GPUMD_WPE_ENABLED
+void Force::resolve_wpe_batch_check_interval(const bool hnemd_batch)
+{
+  if (wpe_batch_check_interval_resolved_) return;
+  wpe_batch_check_interval_resolved_ = true;
+  if (!wpe_batch_check_interval_explicit_) {
+    if (hnemd_batch) wpe_batch_check_interval_ = 100000;
+    const char* interval = std::getenv("GPUMD_WPE_BATCH_CHECK_INTERVAL");
+    if (interval) {
+      char* end = nullptr;
+      errno = 0;
+      const unsigned long long value = std::strtoull(interval, &end, 10);
+      if (*interval < '0' || *interval > '9' || *end != '\0' || errno == ERANGE)
+        PRINT_INPUT_ERROR("GPUMD_WPE_BATCH_CHECK_INTERVAL must be a nonnegative integer.");
+      wpe_batch_check_interval_ = value;
+    }
+  }
+}
+
 void Force::wpe_process_command(
   const std::vector<std::string>& tokens,
   const int current_number_of_atoms, const Box& box)
@@ -348,6 +366,7 @@ void Force::wpe_process_command(
   const int n = box.batch_mode ? current_number_of_atoms / box.batch_count : current_number_of_atoms;
   if (wpe_stage_state_.process_command(tokens, n, stage)) {
     if (box.batch_mode) {
+      resolve_wpe_batch_check_interval(box.hnemd_batch);
       batch_reference_stage_ = stage;
       if (box.hnemd_batch) {
         batch_reference_stage_.ensemble_name = "nvt_nhc";
@@ -358,7 +377,11 @@ void Force::wpe_process_command(
         batch_reference_stage_.ensemble_name = nvt_batch_boxes_.empty() ? "nve" : "nvt_lan";
       }
       batch_reference_stage_.pimd_beads = 0;
-      batch_reference_stage_.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+      const bool need_atom_virial =
+        box.hnemd_batch || nvt_batch_boxes_.empty() || wpe_batch_check_interval_ != 0 ||
+        (stage.facts & WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER) != 0;
+      if (need_atom_virial)
+        batch_reference_stage_.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       const bool queued = box.batch_count > 1;
       if (queued && box.batch_count > WPE_MAX_QUEUE_LANES)
         PRINT_INPUT_ERROR("WPE PIMD force queue capacity exceeded.");
@@ -366,7 +389,8 @@ void Force::wpe_process_command(
       if (queued) stage.ensemble_name = "pimd";
       else if (nvt_batch_boxes_.empty()) stage.ensemble_name = "nve";
       stage.pimd_beads = queued ? wpe_batch_request_count_ : 0;
-      stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+      if (need_atom_virial)
+        stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       if (box.hnemd_batch)
         printf("Experimental WPE hnemd_batch: x, y, z drives using %d WPE force lanes.\n",
                wpe_batch_request_count_);
@@ -532,6 +556,20 @@ void Force::prepare_compute(
 {
   box.set_is_orthogonal();
 
+#ifdef GPUMD_WPE_ENABLED
+  const bool wpe_queue_active = box.batch_mode && !use_native_batch_ && box.batch_count > 1;
+  wpe_fused_pbc_ = wpe_queue_active && !is_fcp && position_image == nullptr;
+  if (!is_fcp && !wpe_fused_pbc_) {
+    gpu_apply_pbc<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
+      number_of_atoms,
+      box,
+      position_per_atom.data(),
+      position_per_atom.data() + number_of_atoms,
+      position_per_atom.data() + number_of_atoms * 2,
+      position_image);
+  }
+  if (!wpe_queue_active)
+#else
   if (!is_fcp) {
     gpu_apply_pbc<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
       number_of_atoms,
@@ -541,9 +579,6 @@ void Force::prepare_compute(
       position_per_atom.data() + number_of_atoms * 2,
       position_image);
   }
-
-#ifdef GPUMD_WPE_ENABLED
-  if (!(box.batch_mode && !use_native_batch_ && box.batch_count > 1))
 #endif
   initialize_properties<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
     number_of_atoms,
@@ -615,18 +650,49 @@ void Force::compute_one_potential(
 
 #ifdef GPUMD_WPE_ENABLED
 static __global__ void wpe_batch_pack(
-  int n, int total, int real_lanes, const double* position, const WpeBatchPointers* lanes)
+  int n, int total, int real_lanes, bool has_pad_lane, bool apply_pbc, Box box,
+  bool zero_potential, bool zero_virial, double* position, const WpeBatchPointers* lanes)
 {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    int j = (blockIdx.y < real_lanes ? blockIdx.y : real_lanes - 1) * n + i;
-    WpeBatchPointers lane = lanes[blockIdx.y];
-    lane.potential[i] = 0;
-    for (int k = 0; k < 3; ++k) {
-      lane.position[k * n + i] = position[k * total + j];
-      lane.force[k * n + i] = 0;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int lane_idx = blockIdx.y;
+  const int j = lane_idx * n + i;
+  double x = position[j];
+  double y = position[total + j];
+  double z = position[2 * total + j];
+  if (apply_pbc) {
+    double sx = box.cpu_h[9] * x + box.cpu_h[10] * y + box.cpu_h[11] * z;
+    double sy = box.cpu_h[12] * x + box.cpu_h[13] * y + box.cpu_h[14] * z;
+    double sz = box.cpu_h[15] * x + box.cpu_h[16] * y + box.cpu_h[17] * z;
+    if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz)) {
+      invalid_position("Non-finite fractional position.");
+      return;
     }
-    for (int k = 0; k < 9; ++k) lane.virial[k * n + i] = 0;
+    if (box.pbc_x == 1) sx = wrap_fractional(sx, nullptr);
+    if (box.pbc_y == 1) sy = wrap_fractional(sy, nullptr);
+    if (box.pbc_z == 1) sz = wrap_fractional(sz, nullptr);
+    x = box.cpu_h[0] * sx + box.cpu_h[1] * sy + box.cpu_h[2] * sz;
+    y = box.cpu_h[3] * sx + box.cpu_h[4] * sy + box.cpu_h[5] * sz;
+    z = box.cpu_h[6] * sx + box.cpu_h[7] * sy + box.cpu_h[8] * sz;
+    position[j] = x;
+    position[total + j] = y;
+    position[2 * total + j] = z;
+  }
+  auto fill_lane = [&](const WpeBatchPointers& lane) {
+    lane.position[i] = x;
+    lane.position[n + i] = y;
+    lane.position[2 * n + i] = z;
+    lane.force[i] = 0.0;
+    lane.force[n + i] = 0.0;
+    lane.force[2 * n + i] = 0.0;
+    if (zero_potential) lane.potential[i] = 0.0;
+    if (zero_virial) {
+      for (int k = 0; k < 9; ++k) lane.virial[k * n + i] = 0.0;
+    }
+  };
+  fill_lane(lanes[lane_idx]);
+  if (has_pad_lane && lane_idx == real_lanes - 1) {
+    fill_lane(lanes[real_lanes]);
   }
 }
 
@@ -784,18 +850,7 @@ void Force::compute_wpe_batch(
     return;
   }
   if (wpe_batch_evaluations_ == 0) {
-    if (!wpe_batch_check_interval_explicit_) {
-      if (box.hnemd_batch) wpe_batch_check_interval_ = 100000;
-      const char* interval = std::getenv("GPUMD_WPE_BATCH_CHECK_INTERVAL");
-      if (interval) {
-        char* end = nullptr;
-        errno = 0;
-        const unsigned long long value = std::strtoull(interval, &end, 10);
-        if (*interval < '0' || *interval > '9' || *end != '\0' || errno == ERANGE)
-          PRINT_INPUT_ERROR("GPUMD_WPE_BATCH_CHECK_INTERVAL must be a nonnegative integer.");
-        wpe_batch_check_interval_ = value;
-      }
-    }
+    resolve_wpe_batch_check_interval(box.hnemd_batch);
     if (box.hnemd_batch) {
       if (wpe_batch_check_interval_ == 0) {
         printf("HNEMD WPE batch cross-checks disabled.\n");
@@ -837,11 +892,15 @@ void Force::compute_wpe_batch(
     buffers.pointers.resize(wpe_batch_request_count_);
     buffers.pointers.copy_from_host(pointers.data());
   }
-  wpe_batch_pack<<<dim3((n + 127) / 128, wpe_batch_request_count_), 128>>>(
-    n, total, box.batch_count, position.data(), buffers.pointers.data());
+  const bool copy_potential = !box.hnemd_batch && (nvt_batch_boxes_.empty() || box.batch_sample_virial);
+  const bool zero_potential = copy_potential || compare_batch;
+  const bool zero_virial = box.batch_sample_virial || compare_batch;
+  const bool has_pad_lane = wpe_batch_request_count_ > box.batch_count;
+  const Box pbc_box = nvt_batch_boxes_.empty() ? box : buffers.lanes[0]->box;
+  wpe_batch_pack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
+    n, total, box.batch_count, has_pad_lane, wpe_fused_pbc_, pbc_box,
+    zero_potential, zero_virial, position.data(), buffers.pointers.data());
   GPU_CHECK_KERNEL
-  // The WPE ABI does not expose its streams; synchronize only at batch boundaries.
-  CHECK(gpuDeviceSynchronize());
   for (int b = 0; b < wpe_batch_request_count_; ++b) {
     auto& lane = *buffers.lanes[b];
     if (nvt_batch_boxes_.empty())
@@ -849,12 +908,11 @@ void Force::compute_wpe_batch(
     else
       potentials[0]->compute(lane.box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
   }
-  CHECK(gpuDeviceSynchronize());
   if (compare_batch) {
+    CHECK(gpuDeviceSynchronize());
     const char* mode = box.hnemd_batch ? "hnemd_batch" : (nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch");
     check_wpe_batch(buffers, box.batch_count, n, mode);
   }
-  const bool copy_potential = !box.hnemd_batch && (nvt_batch_boxes_.empty() || box.batch_sample_virial);
   wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
     n, total, buffers.pointers.data(), copy_potential, box.batch_sample_virial,
     pe.data(), force.data(), virial.data());

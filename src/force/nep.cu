@@ -1248,6 +1248,30 @@ static bool fill_expanded_box_always(const double rc, const Box& box, NEP::Expan
   return is_small_box;
 }
 
+bool NEP::prepare_batch_expanded_boxes(const Box& box, size_t atoms)
+{
+  if (box.npt_batch || !expanded_box_snapshot.matches(box)) {
+    host_batch_eboxes.resize(box.batch_count);
+    batch_has_small_box = false;
+    for (int b = 0; b < box.batch_count; ++b) {
+      if (fill_expanded_box_always(paramb.rc_radial_max, box.batch_boxes_host[b], host_batch_eboxes[b]))
+        batch_has_small_box = true;
+    }
+    if (batch_has_small_box) {
+      if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count))
+        small_box_data.batch_eboxes.resize(box.batch_count);
+      small_box_data.batch_eboxes.copy_from_host(host_batch_eboxes.data());
+    }
+    if (box.npt_batch)
+      expanded_box_snapshot.boxes.clear();
+    else
+      expanded_box_snapshot.save(box);
+  }
+  if (batch_has_small_box)
+    allocate_small_box_neighbors_het(small_box_data, atoms, box, host_batch_eboxes.data());
+  return batch_has_small_box;
+}
+
 void NEP::compute(
   Box& box,
   const GPU_Vector<int>& type,
@@ -1258,20 +1282,9 @@ void NEP::compute(
 {
   bool is_small_box = false;
   if (box.batch_boxes_host != nullptr) {
-    std::vector<ExpandedBox> host_eboxes(box.batch_count);
-    for (int b = 0; b < box.batch_count; ++b) {
-      if (fill_expanded_box_always(paramb.rc_radial_max, box.batch_boxes_host[b], host_eboxes[b])) {
-        is_small_box = true;
-      }
-    }
-    if (is_small_box) {
-      if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count)) {
-        small_box_data.batch_eboxes.resize(box.batch_count);
-      }
-      small_box_data.batch_eboxes.copy_from_host(host_eboxes.data());
-      allocate_small_box_neighbors_het(small_box_data, type.size(), box, host_eboxes.data());
-    }
+    is_small_box = prepare_batch_expanded_boxes(box, type.size());
   } else {
+    expanded_box_snapshot.boxes.clear();
     is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
     if (is_small_box) {
       allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
@@ -1721,20 +1734,9 @@ void NEP::compute(
 {
   bool is_small_box = false;
   if (box.batch_boxes_host != nullptr) {
-    std::vector<ExpandedBox> host_eboxes(box.batch_count);
-    for (int b = 0; b < box.batch_count; ++b) {
-      if (fill_expanded_box_always(paramb.rc_radial_max, box.batch_boxes_host[b], host_eboxes[b])) {
-        is_small_box = true;
-      }
-    }
-    if (is_small_box) {
-      if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count)) {
-        small_box_data.batch_eboxes.resize(box.batch_count);
-      }
-      small_box_data.batch_eboxes.copy_from_host(host_eboxes.data());
-      allocate_small_box_neighbors_het(small_box_data, type.size(), box, host_eboxes.data());
-    }
+    is_small_box = prepare_batch_expanded_boxes(box, type.size());
   } else {
+    expanded_box_snapshot.boxes.clear();
     is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
     if (is_small_box) {
       allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);

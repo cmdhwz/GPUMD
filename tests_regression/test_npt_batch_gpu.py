@@ -136,9 +136,9 @@ def check_mixed_stages(exe, root, frames):
             assert len(cells) == 12 and all(cell == cells[3] for cell in cells[4:8])
             assert cells[8] != cells[7]
         if results:
-            compare_xyz(results[1], paths[1], 12)
+            compare_xyz(results[1], paths[1], 12, expected_columns=(10,))
             if variant == "equivalent":
-                compare_xyz(results[0], paths[0], 12)
+                compare_xyz(results[0], paths[0], 12, expected_columns=(10,))
             else:
                 assert xyz(results[0])[-1][1] != xyz(paths[0])[-1][1]
         else:

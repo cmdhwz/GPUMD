@@ -137,8 +137,13 @@ private:
   ANN annmb;
   ZBL zbl;
   ExpandedBox ebox{};
+  BatchBoxSnapshot expanded_box_snapshot;
+  std::vector<ExpandedBox> host_batch_eboxes;
+  bool batch_has_small_box = false;
   DFTD3 dftd3;
   NeighborManager neighbor_manager;
+
+  bool prepare_batch_expanded_boxes(const Box& box, size_t atoms);
 
   void update_potential(float* parameters, ANN& ann);
 

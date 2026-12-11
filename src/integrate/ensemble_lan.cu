@@ -36,7 +36,8 @@ static __global__ void initialize_batch_lan_states(
 
 static __global__ void gpu_batch_langevin(
   gpurandState* states, const int* offsets, const double* temperatures, double phase,
-  double c1, const double* mass, double* vx, double* vy, double* vz)
+  double c1, const double* mass, double* vx, double* vy, double* vz,
+  const double* force, int number_of_atoms, double time_step)
 {
   const int lane = blockIdx.y;
   const int local = blockIdx.x * blockDim.x + threadIdx.x;
@@ -46,11 +47,42 @@ static __global__ void gpu_batch_langevin(
     const double t = temperatures[2 * lane] +
       (temperatures[2 * lane + 1] - temperatures[2 * lane]) * phase;
     const double c2m = sqrt((1 - c1 * c1) * K_B * t) * sqrt(1.0 / mass[n]);
+    double x = vx[n], y = vy[n], z = vz[n];
+    if (force) {
+      const double mass_inv = 1.0 / mass[n];
+      const double time_step_half = time_step * 0.5;
+      x += (force[n] * mass_inv) * time_step_half;
+      y += (force[n + number_of_atoms] * mass_inv) * time_step_half;
+      z += (force[n + 2 * number_of_atoms] * mass_inv) * time_step_half;
+    }
     gpurandState state = states[n];
-    vx[n] = c1 * vx[n] + c2m * CURAND_NORMAL(&state);
-    vy[n] = c1 * vy[n] + c2m * CURAND_NORMAL(&state);
-    vz[n] = c1 * vz[n] + c2m * CURAND_NORMAL(&state);
+    vx[n] = c1 * x + c2m * CURAND_NORMAL(&state);
+    vy[n] = c1 * y + c2m * CURAND_NORMAL(&state);
+    vz[n] = c1 * z + c2m * CURAND_NORMAL(&state);
     states[n] = state;
+  }
+}
+
+static __global__ void gpu_batch_correct_and_verlet(
+  const int* offsets, const double* sums, double time_step, int number_of_atoms,
+  const double* mass, const double* force, double* position, double* velocity)
+{
+  const int lane = blockIdx.y;
+  const int local = blockIdx.x * blockDim.x + threadIdx.x;
+  const int start = offsets[lane];
+  if (local < offsets[lane + 1] - start) {
+    const int n = start + local;
+    const double* momentum = sums ? sums + 4 * lane : device_momentum;
+    const double inverse_of_total_mass = 1.0 / momentum[3];
+    const double mass_inv = 1.0 / mass[n];
+    const double time_step_half = time_step * 0.5;
+    for (int d = 0; d < 3; ++d) {
+      const int i = n + d * number_of_atoms;
+      double v = velocity[i] - momentum[d] * inverse_of_total_mass;
+      v += (force[i] * mass_inv) * time_step_half;
+      velocity[i] = v;
+      position[i] += v * time_step;
+    }
   }
 }
 
@@ -334,7 +366,8 @@ void Ensemble_LAN::initialize_run(
 
 // wrapper of the global Langevin thermostatting kernels
 void Ensemble_LAN::integrate_nvt_lan_half(
-  const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom, double phase)
+  const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom, double phase,
+  Atom* fused_atom, bool first, double time_step)
 {
   const int number_of_atoms = mass.size();
 
@@ -344,7 +377,9 @@ void Ensemble_LAN::integrate_nvt_lan_half(
     gpu_batch_langevin<<<dim3((batch_max_atoms_ - 1) / 128 + 1, batch_trajectory_ids_.size()), 128>>>(
       batch_states_->data(), batch_lane_offsets_gpu_, batch_temperature_pairs_, phase, c1,
       mass.data(), velocity_per_atom.data(), velocity_per_atom.data() + number_of_atoms,
-      velocity_per_atom.data() + 2 * number_of_atoms);
+      velocity_per_atom.data() + 2 * number_of_atoms,
+      fused_atom && !first ? fused_atom->force_per_atom.data() : nullptr,
+      number_of_atoms, time_step);
   } else {
     gpu_langevin<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
       batch_states_ ? batch_states_->data() : curand_states.data(),
@@ -372,11 +407,18 @@ void Ensemble_LAN::integrate_nvt_lan_half(
     velocity_per_atom.data() + 2 * number_of_atoms, sums, offsets);
   GPU_CHECK_KERNEL
 
-  gpu_correct_momentum<<<dim3((n - 1) / 128 + 1, replicas), 128>>>(
-    n,
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms, sums, offsets);
+  if (fused_atom && first) {
+    gpu_batch_correct_and_verlet<<<dim3((n - 1) / 128 + 1, replicas), 128>>>(
+      batch_lane_offsets_gpu_, sums, time_step, number_of_atoms, mass.data(),
+      fused_atom->force_per_atom.data(), fused_atom->position_per_atom.data(),
+      velocity_per_atom.data());
+  } else {
+    gpu_correct_momentum<<<dim3((n - 1) / 128 + 1, replicas), 128>>>(
+      n,
+      velocity_per_atom.data(),
+      velocity_per_atom.data() + number_of_atoms,
+      velocity_per_atom.data() + 2 * number_of_atoms, sums, offsets);
+  }
   GPU_CHECK_KERNEL
 }
 
@@ -552,6 +594,11 @@ void Ensemble_LAN::compute1(
   GPU_Vector<double>& thermo)
 {
   if (type == EnsembleType::NVT_LAN) {
+    if (batch_temperature_pairs_ && fixed_group == -1) {
+      integrate_nvt_lan_half(
+        atom.mass, atom.velocity_per_atom, double(step) / number_of_steps, &atom, true, time_step);
+      return;
+    }
     integrate_nvt_lan_half(atom.mass, atom.velocity_per_atom, double(step) / number_of_steps);
 
     velocity_verlet(
@@ -592,6 +639,11 @@ void Ensemble_LAN::compute2(
   Force& force)
 {
   if (type == EnsembleType::NVT_LAN) {
+    if (batch_temperature_pairs_ && fixed_group == -1) {
+      integrate_nvt_lan_half(
+        atom.mass, atom.velocity_per_atom, double(step) / number_of_steps, &atom, false, time_step);
+      return;
+    }
     velocity_verlet(
       false,
       time_step,

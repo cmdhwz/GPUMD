@@ -25,6 +25,13 @@ neighbor list.
 #include <thrust/scan.h>
 #include <cstring>
 #include <climits>
+#ifdef USE_HIP
+#include <hipcub/hipcub.hpp>
+namespace scan_backend = hipcub;
+#else
+#include <cub/device/device_scan.cuh>
+namespace scan_backend = cub;
+#endif
 
 static __device__ void find_cell_id(
   const Box& box,
@@ -223,7 +230,9 @@ void find_cell_list(
   GPU_Vector<int>& cell_contents,
   GPU_Vector<BatchCellInfo>* lane_cell_info,
   const int* active_lanes,
-  int active_count)
+  int active_count,
+  GPU_Vector<char>* scan_storage,
+  BatchCellCache* cell_cache)
 {
   const int N = position_per_atom.size() / 3;
   const int block_size = 256;
@@ -236,26 +245,37 @@ void find_cell_list(
   int N_cells = 0;
   const BatchCellInfo* lane_cell_info_ptr = nullptr;
   if (box.batch_boxes_host != nullptr && lane_cell_info != nullptr) {
-    std::vector<BatchCellInfo> host_info(box.batch_count);
-    for (int b = 0; b < box.batch_count; ++b) {
-      Box lane_box = box.batch_boxes_host[b];
-      int nb[3] = {1, 1, 1};
-      lane_box.get_num_bins(rc, nb);
-      if (nb[0] <= 0 || nb[1] <= 0 || nb[2] <= 0 ||
-          nb[0] > INT_MAX / nb[1] || nb[0] * nb[1] > INT_MAX / nb[2]) {
-        PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+    if (cell_cache && !box.npt_batch && cell_cache->rc == rc && cell_cache->snapshot.matches(box)) {
+      N_cells = cell_cache->cells;
+    } else {
+      std::vector<BatchCellInfo> host_info(box.batch_count);
+      for (int b = 0; b < box.batch_count; ++b) {
+        Box lane_box = box.batch_boxes_host[b];
+        int nb[3] = {1, 1, 1};
+        lane_box.get_num_bins(rc, nb);
+        if (nb[0] <= 0 || nb[1] <= 0 || nb[2] <= 0 ||
+            nb[0] > INT_MAX / nb[1] || nb[0] * nb[1] > INT_MAX / nb[2]) {
+          PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+        }
+        const int lane_cells = nb[0] * nb[1] * nb[2];
+        if (N_cells > INT_MAX - lane_cells) {
+          PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+        }
+        host_info[b] = {nb[0], nb[1], nb[2], N_cells};
+        N_cells += lane_cells;
       }
-      const int lane_cells = nb[0] * nb[1] * nb[2];
-      if (N_cells > INT_MAX - lane_cells) {
-        PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
+      if (lane_cell_info->size() != static_cast<size_t>(box.batch_count)) {
+        lane_cell_info->resize(box.batch_count);
       }
-      host_info[b] = {nb[0], nb[1], nb[2], N_cells};
-      N_cells += lane_cells;
+      lane_cell_info->copy_from_host(host_info.data());
+      if (cell_cache && !box.npt_batch) {
+        cell_cache->snapshot.save(box);
+        cell_cache->rc = rc;
+        cell_cache->cells = N_cells;
+      } else if (cell_cache) {
+        cell_cache->snapshot.boxes.clear();
+      }
     }
-    if (lane_cell_info->size() != static_cast<size_t>(box.batch_count)) {
-      lane_cell_info->resize(box.batch_count);
-    }
-    lane_cell_info->copy_from_host(host_info.data());
     lane_cell_info_ptr = lane_cell_info->data();
   } else {
     N_cells = box.batch_count;
@@ -276,16 +296,21 @@ void find_cell_list(
   if (active_lanes) N_cells = (N_cells / box.batch_count) * active_count;
 
   CHECK(gpuMemset(cell_count.data(), 0, sizeof(int) * N_cells));
-  CHECK(gpuMemset(cell_count_sum.data(), 0, sizeof(int) * N_cells));
-  CHECK(gpuMemset(cell_contents.data(), 0, sizeof(int) * active_atoms));
 
   find_cell_counts<<<grid_size, block_size>>>(
     box, N, cell_count.data(), x, y, z, num_bins[0], num_bins[1], num_bins[2], rc_inv, lane_cell_info_ptr,
     active_lanes, active_count);
   GPU_CHECK_KERNEL
 
-  thrust::exclusive_scan(
-    thrust::device, cell_count.data(), cell_count.data() + N_cells, cell_count_sum.data());
+  if (scan_storage) {
+    size_t bytes = 0;
+    CHECK(scan_backend::DeviceScan::ExclusiveSum(nullptr, bytes, cell_count.data(), cell_count_sum.data(), N_cells));
+    if (scan_storage->size() < bytes) scan_storage->resize(bytes);
+    CHECK(scan_backend::DeviceScan::ExclusiveSum(scan_storage->data(), bytes, cell_count.data(), cell_count_sum.data(), N_cells));
+  } else {
+    thrust::exclusive_scan(
+      thrust::device, cell_count.data(), cell_count.data() + N_cells, cell_count_sum.data());
+  }
 
   CHECK(gpuMemset(cell_count.data(), 0, sizeof(int) * N_cells));
 
@@ -403,7 +428,9 @@ void find_neighbor(
   const int* rebuild_lane,
   GPU_Vector<BatchCellInfo>* lane_cell_info,
   const int* active_lanes,
-  int active_count)
+  int active_count,
+  GPU_Vector<char>* scan_storage,
+  BatchCellCache* cell_cache)
 {
   const int N = NN.size();
   const int block_size = 256;
@@ -422,7 +449,7 @@ void find_neighbor(
 
   find_cell_list(
     rc_cell_list, num_bins, box, position_per_atom, cell_count, cell_count_sum, cell_contents, lane_cell_info,
-    active_lanes, active_count);
+    active_lanes, active_count, scan_storage, cell_cache);
 
   const BatchCellInfo* lane_cell_info_ptr =
     (box.batch_boxes_host != nullptr && lane_cell_info != nullptr) ? lane_cell_info->data() : nullptr;
@@ -809,8 +836,6 @@ __global__ void gpu_check_atom_distance(
   }
 }
 
-__device__ int static_s2[1];
-
 __global__ void
 gpu_update_xyz0(int N, const double* x, const double* y, const double* z, double* x0, double* y0,
                 double* z0, const int* rebuild_lane, int lane_size, const int* atom_lane = nullptr,
@@ -873,24 +898,43 @@ __global__ void gpu_find_local_neighbor_from_global(
 
 }
 
+Neighbor::~Neighbor()
+{
+  if (host_distance_count) {
+#ifdef USE_HIP
+    CHECK(hipHostFree(host_distance_count));
+#else
+    CHECK(cudaFreeHost(host_distance_count));
+#endif
+  }
+}
+
 int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, const double* z)
 {
   const int N = NN.size();
   double d2 = skin * skin * 0.25;
-  int* gpu_s2;
-  CHECK(gpuGetSymbolAddress((void**)&gpu_s2, static_s2));
-  int cpu_s2[1] = {0};
-  CHECK(gpuMemcpy(gpu_s2, cpu_s2, sizeof(int), gpuMemcpyHostToDevice));
-  if (box.batch_count > 1) rebuild_lane.fill(0);
+  if (!host_distance_count) {
+#ifdef USE_HIP
+    CHECK(hipHostMalloc((void**)&host_distance_count, sizeof(int)));
+#else
+    CHECK(cudaMallocHost((void**)&host_distance_count, sizeof(int)));
+#endif
+  }
   gpu_check_atom_distance<<<(N - 1) / 128 + 1, 128>>>(
     box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z,
     box.batch_count > 1 ? rebuild_lane.data() : nullptr,
     box.native_force_batch && box.batch_count > 1 && box.batch_boxes_host == nullptr &&
         box.batch_atom_lane == nullptr ? active_lanes.data() : nullptr,
-    gpu_s2);
+    distance_count.data());
   GPU_CHECK_KERNEL
-  CHECK(gpuMemcpy(cpu_s2, gpu_s2, sizeof(int), gpuMemcpyDeviceToHost));
-  return cpu_s2[0];
+#ifdef USE_HIP
+  CHECK(hipMemcpyAsync(host_distance_count, distance_count.data(), sizeof(int), hipMemcpyDeviceToHost, 0));
+  CHECK(hipStreamSynchronize(0));
+#else
+  CHECK(cudaMemcpyAsync(host_distance_count, distance_count.data(), sizeof(int), cudaMemcpyDeviceToHost, 0));
+  CHECK(cudaStreamSynchronize(0));
+#endif
+  return *host_distance_count;
 }
 
 void Neighbor::find_neighbor_global(
@@ -906,21 +950,33 @@ void Neighbor::find_neighbor_global(
 
   bool is_first_time = false;
 
-  if (x0.size() == 0) {
+  if (x0.size() != static_cast<size_t>(N)) {
     is_first_time = true;
     x0.resize(N);
+    distance_count.resize(1);
+    CHECK(gpuMemset(distance_count.data(), 0, sizeof(int)));
     y0.resize(N);
     z0.resize(N);
-    if (box.batch_count > 1) {
-      rebuild_lane.resize(box.batch_count);
-      if (box.native_force_batch && box.batch_boxes_host == nullptr && box.batch_atom_lane == nullptr) {
-        active_lanes.resize(box.batch_count);
-      }
-    }
   }
+  if (box.batch_count > 1 && rebuild_lane.size() != static_cast<size_t>(box.batch_count)) {
+    rebuild_lane.resize(box.batch_count);
+    CHECK(gpuMemset(rebuild_lane.data(), 0, sizeof(int) * box.batch_count));
+  }
+  if (box.native_force_batch && box.batch_count > 1 && box.batch_boxes_host == nullptr &&
+      box.batch_atom_lane == nullptr && active_lanes.size() != static_cast<size_t>(box.batch_count))
+    active_lanes.resize(box.batch_count);
 
   // A changing lattice can bring periodic images inside the cutoff even at zero atomic displacement.
-  const bool rebuild_all = is_first_time || box.npt_batch;
+  const bool batch_geometry_changed = box.batch_mode && !box.npt_batch &&
+    ((box.batch_atom_lane != nullptr && box.batch_lane_offsets_host == nullptr) ||
+     previous_batch_count != box.batch_count || !box_snapshot.matches(box));
+  const bool rebuild_all = is_first_time || box.npt_batch || batch_geometry_changed;
+  if (box.batch_mode && !box.npt_batch && rebuild_all) {
+    box_snapshot.save(box);
+    previous_batch_count = box.batch_count;
+  } else if (!box.batch_mode || box.npt_batch) {
+    previous_batch_count = 0;
+  }
   const int active_count = rebuild_all ? 0 : check_atom_distance(box, x, y, z);
   if (rebuild_all || active_count) {
     const int* flags = rebuild_all || box.batch_count == 1 ? nullptr : rebuild_lane.data();
@@ -944,7 +1000,9 @@ void Neighbor::find_neighbor_global(
       flags,
       &lane_cell_info,
       compact_lanes,
-      active_count);
+      active_count,
+      &scan_storage,
+      &cell_cache);
 
     const int update_atoms = compact_lanes ? active_count * (N / box.batch_count) : N;
     gpu_update_xyz0<<<(update_atoms - 1) / 128 + 1, 128>>>(
@@ -956,6 +1014,11 @@ void Neighbor::find_neighbor_global(
       y0.data(), 
       z0.data(), flags, N / box.batch_count, box.batch_atom_lane, compact_lanes, active_count);
     GPU_CHECK_KERNEL
+    if (active_count) {
+      CHECK(gpuMemset(distance_count.data(), 0, sizeof(int)));
+      if (box.batch_count > 1)
+        CHECK(gpuMemset(rebuild_lane.data(), 0, sizeof(int) * box.batch_count));
+    }
   }
 }
 
