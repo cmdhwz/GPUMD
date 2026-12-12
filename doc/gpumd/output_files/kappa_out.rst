@@ -41,6 +41,9 @@ numbers per complete window to its own file in the working directory.
 The filename identifies the applied field. The columns identify the measured
 heat-current response. All five values are in W/(m K).
 
+Multi-structure ``hnemd_batch <maximum_structures> <source>`` uses the same
+column definitions and writes the three direction files into each case directory.
+
 .. list-table::
    :header-rows: 1
 

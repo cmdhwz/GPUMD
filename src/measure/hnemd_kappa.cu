@@ -25,6 +25,7 @@ with many-body potentials, Phys. Rev. B 99, 064308 (2019).
 #include "hnemd_kappa.cuh"
 #include "hnemd_force.cuh"
 #include "utilities/common.cuh"
+#include "utilities/batch_diagnostics.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
@@ -46,10 +47,16 @@ void HNEMD::pre_run(
     return;
   if (box.hnemd_batch) {
     fe = fe_x; // The batch input supplies one positive magnitude for all three axes.
-    const int blocks = (atom.number_of_atoms / 3 + 127) / 128;
-    heat_all.resize(3 * NUM_OF_HEAT_COMPONENTS);
-    heat_blocks_.resize(3 * NUM_OF_HEAT_COMPONENTS * blocks);
-    force_sum_.resize(9 * (1 + blocks));
+    int max_atoms = 0;
+    for (int lane = 0; lane < box.batch_count; ++lane) {
+      int n = get_lane_size_host(box, lane, atom.number_of_atoms);
+      if (n > max_atoms) max_atoms = n;
+    }
+    batch_blocks_ = (max_atoms + 127) / 128;
+    const int blocks = batch_blocks_;
+    heat_all.resize(box.batch_count * NUM_OF_HEAT_COMPONENTS);
+    heat_blocks_.resize(box.batch_count * NUM_OF_HEAT_COMPONENTS * blocks);
+    force_sum_.resize(3 * box.batch_count * (1 + blocks));
     printf("HNEMD drives +x, +y, +z at %g /A; appending to kappa_x.out, kappa_y.out, kappa_z.out.\n", fe);
   } else {
     heat_all.resize(NUM_OF_HEAT_COMPONENTS * output_interval);
@@ -86,7 +93,9 @@ void HNEMD::post_force(
     atom.virial_per_atom,
     atom.force_per_atom,
     force_sum_,
-    box.hnemd_batch ? box.batch_count : 1);
+    box.hnemd_batch ? box.batch_count : 1,
+    box.hnemd_batch ? &box : nullptr,
+    box.hnemd_batch ? batch_blocks_ : 0);
 }
 
 static __global__ void
@@ -120,12 +129,14 @@ gpu_sum_heat(const int N, const int step, const double* g_heat, double* g_heat_s
 }
 
 static __global__ void gpu_batch_heat_blocks(
-  int N, int lane_atoms, int blocks, bool first_sample,
+  int N, Box box, int blocks, bool first_sample,
   const double* virial, const double* velocity, double* partial)
 {
   int lane = blockIdx.y;
   int atom = blockIdx.x * blockDim.x + threadIdx.x;
-  int i = lane * lane_atoms + atom;
+  int begin = get_lane_begin(box, lane, N);
+  int lane_atoms = get_lane_end(box, lane, N) - begin;
+  int i = begin + atom;
   __shared__ double values[5][128];
   double j[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
   if (atom < lane_atoms) {
@@ -190,21 +201,20 @@ void HNEMD::end_of_step(
   const int N = atom.number_of_atoms;
 
   if (box.hnemd_batch) {
-    const int lane_atoms = N / 3;
-    const int blocks = (lane_atoms + 127) / 128;
-    gpu_batch_heat_blocks<<<dim3(blocks, 3), 128>>>(
-      N, lane_atoms, blocks, step == 0, atom.virial_per_atom.data(), atom.velocity_per_atom.data(), heat_blocks_.data());
+    const int blocks = batch_blocks_;
+    gpu_batch_heat_blocks<<<dim3(blocks, box.batch_count), 128>>>(
+      N, box, blocks, step == 0, atom.virial_per_atom.data(), atom.velocity_per_atom.data(), heat_blocks_.data());
     GPU_CHECK_KERNEL
     if (output_flag) {
-      gpu_sum_batch_heat_window<<<15, 128>>>(blocks, heat_blocks_.data(), heat_all.data());
+      gpu_sum_batch_heat_window<<<NUM_OF_HEAT_COMPONENTS * box.batch_count, 128>>>(blocks, heat_blocks_.data(), heat_all.data());
       GPU_CHECK_KERNEL
-      double heat_cpu[3 * NUM_OF_HEAT_COMPONENTS];
-      heat_all.copy_to_host(heat_cpu);
-      double factor = KAPPA_UNIT_CONVERSION / output_interval;
-      factor /= (box.get_volume() * temperature * fe);
-      const char* names[] = {"kappa_x.out", "kappa_y.out", "kappa_z.out"};
+      std::vector<double> heat_cpu(box.batch_count * NUM_OF_HEAT_COMPONENTS);
+      heat_all.copy_to_host(heat_cpu.data());
       for (int lane = 0; lane < box.batch_count; ++lane) {
-        FILE* fid = my_fopen(names[lane], "a");
+        const double factor = KAPPA_UNIT_CONVERSION / output_interval /
+          (get_lane_box_host(box, lane).get_volume() * temperature * fe);
+        const std::string filename = hnemd_output_path(atom.batch_outputs[lane], "kappa");
+        FILE* fid = my_fopen(filename.c_str(), "a");
         for (int n = 0; n < NUM_OF_HEAT_COMPONENTS; ++n) {
           fprintf(fid, "%25.15f", heat_cpu[lane * NUM_OF_HEAT_COMPONENTS + n] * factor);
         }

@@ -71,6 +71,44 @@ accepts one NVT ensemble and one run, plus ``velocity``, ``dump_thermo`` and
 ``dump_restart``. The original single-stage ``hnemd_batch restart.xyz`` form
 continues to read its specified restart file.
 
+For several structures, put ``hnemd_batch <maximum_structures> <source> [wpe|native]``
+first. The source can contain one ``model.xyz`` in each case directory or be a
+multiframe XYZ, as in ``nvt_batch``. For example::
+
+  hnemd_batch 6 .
+  potential nep.txt
+  velocity 300 seed 1234
+  time_step 0.5
+  ensemble nvt_lan 300 300 100
+  dump_thermo 500
+  run 50000
+  ensemble nvt_nhc 300 300 100
+  compute_hnemd 1000 0.0005 0 0
+  compute_shc 2 250 0 1000 400
+  run 500000
+
+Each wave runs independent Langevin warmup trajectories. GPUMD copies their
+terminal GPU state into three driven trajectories per structure. Each case
+directory receives its warmup ``thermo.out`` (when requested) and three
+``kappa_*.out`` and ``shc_*.out`` files. A multiframe source uses per-frame
+output directories. The two stages share the potential and k-space settings;
+the production stage can specify a different time step.
+
+In a WPE build, a wave with identical cells, boundary flags, atom counts and
+type order uses one WPE queue. An even number of structures fills the queue
+without padding. Mixed waves use the native backend by default. Explicitly
+selecting ``wpe`` groups the driven trajectories by compatible cell and atom
+layout. A mixed warmup still uses its native batch backend. WPE waves are
+limited to 42 structures so that each queue fits within 128 force lanes.
+Native waves can combine different atom counts and cells. Use the native
+backend with DeePMD in a DeePMD-enabled build.
+
+Batched HNEMD SHC uses a 32-origin matrix multiplication block when at least
+32 complete time origins are available. The history and matrix products use
+FP32, and the lag sums use FP64. The final partial block is accumulated before
+normalization. Shorter batches use fused FP64 direct correlation. Ordinary
+``compute_shc`` runs use the FP64 direct path.
+
 With the WPE backend, put ``wpe_batch_check_interval 100000`` before the
 production ``run`` to set the interval in batch force evaluations. The
 default is 100,000. A positive value checks the first evaluation and each

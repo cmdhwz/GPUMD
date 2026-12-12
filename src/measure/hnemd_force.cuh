@@ -16,6 +16,7 @@
 #pragma once
 
 #include "utilities/gpu_vector.cuh"
+#include "model/box.cuh"
 
 void apply_hnemd_force(
   const int number_of_atoms,
@@ -25,4 +26,6 @@ void apply_hnemd_force(
   GPU_Vector<double>& virial_per_atom,
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& force_sum,
-  const int lane_count = 1);
+  const int lane_count = 1,
+  const Box* batch_box = nullptr,
+  const int batch_blocks = 0);

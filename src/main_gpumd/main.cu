@@ -657,49 +657,11 @@ static bool execute_nve_batch(const RunInput& input)
   return true;
 }
 
-static bool execute_hnemd_batch(const RunInput& input)
+static double validate_hnemd_stage(const RunInput& batch_input, bool native_backend)
 {
-  const auto* command = input.find_first("hnemd_batch");
-  if (!command) return false;
-  if (command->tokens.size() != 2 && command->tokens.size() != 3)
-    PRINT_INPUT_ERROR("Use hnemd_batch <restart.xyz|current> [wpe|native].");
-  const bool native_backend = batch_native_backend(command->tokens, 2);
-  std::vector<std::string> lines;
-  std::vector<std::string> warmup_lines;
-  int warmup_runs = 0, warmup_ensembles = 0;
-  for (const auto& line : input.lines()) {
-    if (line.tokens.empty() || &line == command) continue;
-    if (line.line_number > command->line_number) {
-      lines.push_back(line.raw_line);
-      continue;
-    }
-    const auto& t = line.tokens;
-    if (warmup_runs) PRINT_INPUT_ERROR("The warmup run must immediately precede hnemd_batch.");
-    if (t[0] == "run") {
-      int steps = 0;
-      if (t.size() != 2 || !is_valid_int(t[1], &steps) || steps <= 0)
-        PRINT_INPUT_ERROR("hnemd_batch warmup requires a positive run length.");
-      ++warmup_runs;
-    } else if (t[0] == "ensemble") {
-      ++warmup_ensembles;
-      if (t.size() < 2 || t[1].compare(0, 4, "nvt_") != 0)
-        PRINT_INPUT_ERROR("hnemd_batch warmup requires an NVT ensemble.");
-    } else if (t[0] != "potential" && t[0] != "time_step" && t[0] != "kspace" &&
-               t[0] != "velocity" && t[0] != "dump_thermo" && t[0] != "dump_restart")
-      PRINT_INPUT_ERROR("Unsupported hnemd_batch warmup command.");
-    warmup_lines.push_back(line.raw_line);
-    if (t[0] == "potential" || t[0] == "time_step" || t[0] == "kspace")
-      lines.push_back(line.raw_line);
-  }
-  const bool warmup = !warmup_lines.empty();
-  if (warmup && (command->tokens[1] != "current" || warmup_runs != 1 || warmup_ensembles != 1))
-    PRINT_INPUT_ERROR("Warmup requires one NVT run followed by hnemd_batch current.");
-  if (!warmup && command->tokens[1] == "current")
-    PRINT_INPUT_ERROR("hnemd_batch current requires a preceding warmup run.");
   int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
   bool has_shc = false, has_wpe_check_interval = false;
   double temperature = 0;
-  RunInput batch_input(lines);
   for (const auto& line : batch_input.lines()) {
     const auto& t = line.tokens;
     if (runs) PRINT_INPUT_ERROR("run must be the last hnemd_batch command.");
@@ -765,6 +727,212 @@ static bool execute_hnemd_batch(const RunInput& input)
   }
   if (potentials != 1 || ensembles != 1 || runs != 1 || hnemds != 1 || timesteps > 1 || kspaces > 1)
     PRINT_INPUT_ERROR("hnemd_batch requires one potential, ensemble, compute_hnemd and run, and at most one time_step and kspace.");
+  return temperature;
+}
+
+static bool execute_hnemd_structure_batch(
+  const RunInput& input, const RunInputLine& command, int maximum)
+{
+  if (maximum < 1 || maximum > 65535 / 3)
+    PRINT_INPUT_ERROR("hnemd_batch structure count must be in [1, 21845].");
+  for (const auto& line : input.lines()) {
+    if (line.tokens.empty()) continue;
+    if (&line != &command)
+      PRINT_INPUT_ERROR("Multi-structure hnemd_batch must be the first effective command.");
+    break;
+  }
+
+  const auto& source = command.tokens[2];
+  const bool explicit_backend = command.tokens.size() == 4;
+  bool native_backend = batch_native_backend(command.tokens, 3);
+  const auto* potential = input.find_first("potential");
+  if (potential && potential->tokens.size() == 3) {
+#ifndef USE_DEEPMD
+    PRINT_INPUT_ERROR("Multi-structure HNEMD with DeepMD requires a DeepMD build.");
+#endif
+    if (explicit_backend && !native_backend)
+      PRINT_INPUT_ERROR("Multi-structure HNEMD with DeepMD requires the native backend.");
+    native_backend = true;
+  }
+  const bool group_wpe = explicit_backend && !native_backend;
+
+  const auto cases = discover_batch_inputs(source);
+  std::vector<std::string> warmup_lines, common, driven_lines;
+  std::string inherited_time_step;
+  std::vector<const RunInputLine*> temperature_lines;
+  bool warmup_done = false, velocity_seen = false, thermo_seen = false;
+  int warmup_ensembles = 0, warmup_potentials = 0, chosen_seed = 0;
+  double initial_temperature = 300.0;
+  for (const auto& line : input.lines()) {
+    if (&line == &command || line.tokens.empty()) continue;
+    const auto& t = line.tokens;
+    if (warmup_done) {
+      driven_lines.push_back(line.raw_line);
+      continue;
+    }
+    if (t[0] == "potential") {
+      if (++warmup_potentials != 1 || (t.size() != 2 && !(native_backend && t.size() == 3)))
+        PRINT_INPUT_ERROR("Multi-structure HNEMD requires one shared potential before warmup.");
+      common.push_back(line.raw_line);
+    } else if (t[0] == "kspace") {
+      common.push_back(line.raw_line);
+    } else if (t[0] == "time_step") {
+      double dt = 0;
+      if (!inherited_time_step.empty() || t.size() != 2 || !is_valid_real(t[1], &dt) ||
+          !std::isfinite(dt) || dt <= 0)
+        PRINT_INPUT_ERROR("HNEMD warmup requires a fixed positive time_step.");
+      inherited_time_step = line.raw_line;
+    } else if (t[0] == "velocity") {
+      if (velocity_seen || (t.size() != 2 && t.size() != 4) ||
+          !is_valid_real(t[1], &initial_temperature) || !std::isfinite(initial_temperature) ||
+          initial_temperature <= 0)
+        PRINT_INPUT_ERROR("Invalid HNEMD warmup velocity command.");
+      if (t.size() == 4 && (t[2] != "seed" || !is_valid_int(t[3], &chosen_seed) || chosen_seed <= 0))
+        PRINT_INPUT_ERROR("Invalid HNEMD warmup velocity seed.");
+      velocity_seen = true;
+    } else if (t[0] == "ensemble") {
+      double start = 0, stop = 0, tau = 0;
+      if (++warmup_ensembles != 1 || t.size() != 5 || t[1] != "nvt_lan" ||
+          !is_valid_real(t[2], &start) || !is_valid_real(t[3], &stop) ||
+          !is_valid_real(t[4], &tau) || !std::isfinite(start) || !std::isfinite(stop) ||
+          !std::isfinite(tau) || start <= 0 || stop <= 0 || tau < 1)
+        PRINT_INPUT_ERROR("HNEMD warmup requires ensemble nvt_lan T_start T_stop tau.");
+    } else if (t[0] == "batch_temperature") {
+      temperature_lines.push_back(&line);
+      continue;
+    } else if (t[0] == "dump_thermo") {
+      int interval = 0;
+      if (thermo_seen || t.size() != 2 || !is_valid_int(t[1], &interval) || interval <= 0)
+        PRINT_INPUT_ERROR("HNEMD warmup accepts one positive dump_thermo interval.");
+      thermo_seen = true;
+    } else if (t[0] == "run") {
+      int steps = 0;
+      if (warmup_potentials != 1 || warmup_ensembles != 1 || t.size() != 2 ||
+          !is_valid_int(t[1], &steps) || steps <= 0)
+        PRINT_INPUT_ERROR("HNEMD warmup requires one potential, one ensemble, and a positive run length.");
+      warmup_done = true;
+    } else {
+      PRINT_INPUT_ERROR("Command is not supported in multi-structure HNEMD warmup.");
+    }
+    warmup_lines.push_back(line.raw_line);
+  }
+  if (!warmup_done)
+    PRINT_INPUT_ERROR("Multi-structure HNEMD requires a warmup run and a driven run.");
+
+  if (!inherited_time_step.empty() && !RunInput(driven_lines).contains("time_step"))
+    common.push_back(inherited_time_step);
+  common.insert(common.end(), driven_lines.begin(), driven_lines.end());
+  const RunInput batch_input(common);
+  const double temperature = validate_hnemd_stage(batch_input, native_backend);
+  const RunInput warmup_input(warmup_lines);
+  BatchTemperatureSchedule temperatures(1);
+  for (const auto* line : temperature_lines) {
+    const auto& t = line->tokens;
+    double start = 0, stop = 0;
+    if (t.size() != 4 || !is_valid_real(t[2], &start) || !is_valid_real(t[3], &stop) ||
+        !std::isfinite(start) || !std::isfinite(stop) || start <= 0 || stop <= 0)
+      PRINT_INPUT_ERROR("Use batch_temperature <case> <positive start K> <positive stop K>.");
+    const auto item = std::find_if(cases.begin(), cases.end(), [&](const BatchInput& entry) {
+      return batch_case_name(entry.output_dir) == t[1];
+    });
+    if (item == cases.end())
+      PRINT_INPUT_ERROR("Unknown batch_temperature case in HNEMD warmup.");
+    if (!temperatures[0].emplace(static_cast<int>(item - cases.begin()), std::make_pair(start, stop)).second)
+      PRINT_INPUT_ERROR("Duplicate batch_temperature case in HNEMD warmup.");
+  }
+
+  if (cases.front().xyz_path == source) {
+    ensure_batch_directory(source + ".frames");
+    for (const auto& item : cases) ensure_batch_directory(item.output_dir);
+  }
+  check_batch_output_directories(cases);
+  const unsigned long long seed = chosen_seed ? chosen_seed :
+    (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
+  const size_t width = native_backend ? maximum : std::min(maximum, WPE_MAX_QUEUE_LANES / 3);
+  printf("hnemd_batch: %zu structures, up to %zu structures per GPU wave.\n", cases.size(), width);
+  for (size_t first = 0; first < cases.size(); first += width) {
+    const size_t last = std::min(first + width, cases.size());
+    const std::vector<BatchInput> selected(cases.begin() + first, cases.begin() + last);
+    std::vector<int> ids;
+    for (size_t i = first; i < last; ++i) ids.push_back(static_cast<int>(i));
+    Run warmup(warmup_input, selected, ids, seed, initial_temperature, {}, temperatures, native_backend);
+
+    std::vector<std::vector<int>> groups(1);
+    bool use_native = native_backend;
+    for (int lane = 0; lane < static_cast<int>(selected.size()); ++lane) {
+      if (group_wpe) {
+        auto target = std::find_if(groups.begin(), groups.end(), [&](const std::vector<int>& group) {
+          return group.empty() || warmup.same_wpe_binding(group.front(), lane);
+        });
+        if (target == groups.end()) groups.push_back({lane});
+        else target->push_back(lane);
+      } else {
+        if (lane > 0 && !use_native && !warmup.same_wpe_binding(0, lane)) use_native = true;
+        groups.front().push_back(lane);
+      }
+    }
+    for (const auto& group : groups) {
+      std::vector<int> source_lanes;
+      std::vector<std::string> output_lanes;
+      for (int lane : group) {
+        for (char axis : {'x', 'y', 'z'}) {
+          source_lanes.push_back(lane);
+          output_lanes.push_back(selected[lane].output_dir + "/" + axis);
+        }
+      }
+      printf("hnemd_batch: %zu equilibrated structures, %zu driven trajectories; force backend: %s.\n",
+             group.size(), source_lanes.size(), use_native ? "native" : "wpe");
+      Run driven(batch_input, warmup, source_lanes, output_lanes, temperature, use_native);
+    }
+  }
+  return true;
+}
+
+static bool execute_hnemd_batch(const RunInput& input)
+{
+  const auto* command = input.find_first("hnemd_batch");
+  if (!command) return false;
+  int maximum = 0;
+  if ((command->tokens.size() == 3 || command->tokens.size() == 4) &&
+      is_valid_int(command->tokens[1], &maximum))
+    return execute_hnemd_structure_batch(input, *command, maximum);
+  if (command->tokens.size() != 2 && command->tokens.size() != 3)
+    PRINT_INPUT_ERROR("Use hnemd_batch <restart.xyz|current> [wpe|native] or hnemd_batch <count> <source> [wpe|native].");
+  const bool native_backend = batch_native_backend(command->tokens, 2);
+  std::vector<std::string> lines;
+  std::vector<std::string> warmup_lines;
+  int warmup_runs = 0, warmup_ensembles = 0;
+  for (const auto& line : input.lines()) {
+    if (line.tokens.empty() || &line == command) continue;
+    if (line.line_number > command->line_number) {
+      lines.push_back(line.raw_line);
+      continue;
+    }
+    const auto& t = line.tokens;
+    if (warmup_runs) PRINT_INPUT_ERROR("The warmup run must immediately precede hnemd_batch.");
+    if (t[0] == "run") {
+      int steps = 0;
+      if (t.size() != 2 || !is_valid_int(t[1], &steps) || steps <= 0)
+        PRINT_INPUT_ERROR("hnemd_batch warmup requires a positive run length.");
+      ++warmup_runs;
+    } else if (t[0] == "ensemble") {
+      ++warmup_ensembles;
+      if (t.size() < 2 || t[1].compare(0, 4, "nvt_") != 0)
+        PRINT_INPUT_ERROR("hnemd_batch warmup requires an NVT ensemble.");
+    } else if (t[0] != "potential" && t[0] != "time_step" && t[0] != "kspace" &&
+               t[0] != "velocity" && t[0] != "dump_thermo" && t[0] != "dump_restart")
+      PRINT_INPUT_ERROR("Unsupported hnemd_batch warmup command.");
+    warmup_lines.push_back(line.raw_line);
+    if (t[0] == "potential" || t[0] == "time_step" || t[0] == "kspace")
+      lines.push_back(line.raw_line);
+  }
+  const bool warmup = !warmup_lines.empty();
+  if (warmup && (command->tokens[1] != "current" || warmup_runs != 1 || warmup_ensembles != 1))
+    PRINT_INPUT_ERROR("Warmup requires one NVT run followed by hnemd_batch current.");
+  if (!warmup && command->tokens[1] == "current")
+    PRINT_INPUT_ERROR("hnemd_batch current requires a preceding warmup run.");
+  const RunInput batch_input(lines);
+  const double temperature = validate_hnemd_stage(batch_input, native_backend);
   printf("hnemd_batch force backend: %s\n", native_backend ? "native" : "wpe");
   const std::vector<std::string> files(3, command->tokens[1]);
   const std::vector<std::string> outputs = {"x", "y", "z"};

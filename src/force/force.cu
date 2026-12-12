@@ -392,8 +392,8 @@ void Force::wpe_process_command(
       if (need_atom_virial)
         stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       if (box.hnemd_batch)
-        printf("Experimental WPE hnemd_batch: x, y, z drives using %d WPE force lanes.\n",
-               wpe_batch_request_count_);
+        printf("Experimental WPE hnemd_batch: x, y, z drives using %d WPE force lanes (%d driven trajectories).\n",
+               wpe_batch_request_count_, box.batch_count);
       else if (box.npt_batch)
         printf("npt_batch: single trajectory using the WPE dynamic library.\n");
       else if (!nvt_batch_boxes_.empty() && queued)

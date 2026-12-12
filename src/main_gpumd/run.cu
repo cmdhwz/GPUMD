@@ -70,6 +70,22 @@ static __global__ void gpu_batch_energy(
   }
 }
 
+static __global__ void gpu_clone_batch_state(
+  int old_total, int total, const int* source_lanes, const int* source_offsets,
+  const int* offsets, const double* old_position, const double* old_velocity,
+  double* position, double* velocity)
+{
+  const int lane = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int dst = offsets[lane] + i;
+  if (dst >= offsets[lane + 1]) return;
+  const int src = source_offsets[source_lanes[lane]] + i;
+  for (int d = 0; d < 3; ++d) {
+    position[d * total + dst] = old_position[d * old_total + src];
+    velocity[d * total + dst] = old_velocity[d * old_total + src];
+  }
+}
+
 static __global__ void gpu_find_largest_v2(
   int N, int number_of_rounds, double* g_vx, double* g_vy, double* g_vz, double* g_v2_max)
 {
@@ -263,6 +279,127 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
 #else
   box.native_force_batch = true;
 #endif
+  execute_run_in(run_input);
+}
+
+bool Run::same_wpe_binding(int a, int b) const
+{
+  const int na = nvt_lane_offsets_[a + 1] - nvt_lane_offsets_[a];
+  const int nb = nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b];
+  const Box& x = nvt_boxes_[a];
+  const Box& y = nvt_boxes_[b];
+  return na == nb && x.pbc_x == y.pbc_x && x.pbc_y == y.pbc_y && x.pbc_z == y.pbc_z &&
+    std::equal(x.cpu_h, x.cpu_h + 9, y.cpu_h) &&
+    std::equal(atom.cpu_type.begin() + nvt_lane_offsets_[a],
+               atom.cpu_type.begin() + nvt_lane_offsets_[a + 1],
+               atom.cpu_type.begin() + nvt_lane_offsets_[b]);
+}
+
+Run::Run(const RunInput& run_input, const Run& warmup, const std::vector<int>& source_lanes,
+         const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch)
+{
+  if (!warmup.nvt_batch_ || source_lanes.empty() || source_lanes.size() != batch_outputs.size())
+    PRINT_INPUT_ERROR("Invalid HNEMD warmup handoff.");
+  const int first = source_lanes.front();
+  if (first < 0 || first >= static_cast<int>(warmup.nvt_boxes_.size()))
+    PRINT_INPUT_ERROR("Invalid HNEMD warmup lane.");
+  const int n = warmup.nvt_lane_offsets_[first + 1] - warmup.nvt_lane_offsets_[first];
+  nvt_lane_offsets_.push_back(0);
+  size_t group_count = 0;
+  for (int s : source_lanes) {
+    if (s < 0 || s >= static_cast<int>(warmup.nvt_boxes_.size()))
+      PRINT_INPUT_ERROR("Invalid HNEMD warmup lane.");
+    const int count = warmup.nvt_lane_offsets_[s + 1] - warmup.nvt_lane_offsets_[s];
+    if (count > INT_MAX / 9 - nvt_lane_offsets_.back())
+      PRINT_INPUT_ERROR("Invalid total number of batch atoms.");
+    if (!native_batch && count != n)
+      PRINT_INPUT_ERROR("WPE HNEMD lanes must have equal atom counts.");
+    nvt_lane_offsets_.push_back(nvt_lane_offsets_.back() + count);
+    group_count = std::max(group_count, warmup.nvt_groups_[s].size());
+  }
+  const int total = nvt_lane_offsets_.back();
+  int max_atoms = 0;
+  for (size_t b = 0; b < source_lanes.size(); ++b)
+    max_atoms = std::max(max_atoms, nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b]);
+  const int old_total = warmup.atom.number_of_atoms;
+  atom.number_of_atoms = total;
+  atom.batch_outputs = batch_outputs;
+  atom.cpu_atom_symbol.resize(total);
+  atom.cpu_type.resize(total);
+  atom.cpu_mass.resize(total);
+  atom.cpu_charge.resize(total);
+  atom.cpu_position_per_atom.resize(3 * total);
+  atom.cpu_velocity_per_atom.resize(3 * total);
+  group.resize(group_count);
+  for (size_t g = 0; g < group.size(); ++g) {
+    group[g].number = 0;
+    group[g].cpu_label.resize(total);
+  }
+  for (size_t b = 0; b < source_lanes.size(); ++b) {
+    const int s = source_lanes[b];
+    const int src = warmup.nvt_lane_offsets_[s], dst = nvt_lane_offsets_[b];
+    const int count = nvt_lane_offsets_[b + 1] - dst;
+    std::copy_n(warmup.atom.cpu_atom_symbol.begin() + src, count, atom.cpu_atom_symbol.begin() + dst);
+    std::copy_n(warmup.atom.cpu_type.begin() + src, count, atom.cpu_type.begin() + dst);
+    std::copy_n(warmup.atom.cpu_mass.begin() + src, count, atom.cpu_mass.begin() + dst);
+    std::copy_n(warmup.atom.cpu_charge.begin() + src, count, atom.cpu_charge.begin() + dst);
+    for (size_t g = 0; g < group.size(); ++g) {
+      if (g < warmup.nvt_groups_[s].size()) {
+        group[g].number = std::max(group[g].number, warmup.nvt_groups_[s][g].number);
+        std::copy_n(warmup.nvt_groups_[s][g].cpu_label.begin(), count, group[g].cpu_label.begin() + dst);
+      }
+    }
+    nvt_boxes_.push_back(warmup.nvt_boxes_[s]);
+  }
+  for (size_t g = 0; g < group.size(); ++g) {
+    group[g].find_size(total, g);
+    group[g].find_contents(total);
+  }
+  number_of_types = warmup.number_of_types;
+  atom.cpu_type_size.assign(number_of_types, 0);
+  for (int type : atom.cpu_type) ++atom.cpu_type_size[type];
+  box = nvt_boxes_.front();
+  box.batch_mode = true;
+  box.hnemd_batch = true;
+  box.batch_count = source_lanes.size();
+  box.native_force_batch = native_batch;
+  nvt_lane_offsets_gpu_.resize(nvt_lane_offsets_.size());
+  nvt_lane_offsets_gpu_.copy_from_host(nvt_lane_offsets_.data());
+  bool same_cell = true, same_size = true;
+  for (size_t b = 1; b < source_lanes.size(); ++b) {
+    const Box& c = nvt_boxes_[b];
+    if (box.pbc_x != c.pbc_x || box.pbc_y != c.pbc_y || box.pbc_z != c.pbc_z ||
+        !std::equal(box.cpu_h, box.cpu_h + 9, c.cpu_h)) same_cell = false;
+    if (nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b] != n) same_size = false;
+  }
+  if (!same_cell || !same_size) {
+    if (!native_batch) PRINT_INPUT_ERROR("WPE HNEMD lanes must have the same cell.");
+    nvt_boxes_gpu_.resize(nvt_boxes_.size());
+    nvt_boxes_gpu_.copy_from_host(nvt_boxes_.data());
+    std::vector<int> lanes(total);
+    for (size_t b = 0; b < source_lanes.size(); ++b)
+      std::fill(lanes.begin() + nvt_lane_offsets_[b], lanes.begin() + nvt_lane_offsets_[b + 1], static_cast<int>(b));
+    nvt_atom_lane_gpu_.resize(total);
+    nvt_atom_lane_gpu_.copy_from_host(lanes.data());
+    box.batch_boxes_host = nvt_boxes_.data();
+    box.batch_boxes_device = nvt_boxes_gpu_.data();
+    box.batch_atom_lane = nvt_atom_lane_gpu_.data();
+    box.batch_lane_offsets_host = nvt_lane_offsets_.data();
+    box.batch_lane_offsets_device = nvt_lane_offsets_gpu_.data();
+  }
+#ifdef GPUMD_WPE_ENABLED
+  force.set_nve_batch_native(native_batch);
+#endif
+  integrate.set_batch_temperature(batch_temperature);
+  first_potential_filename_ = get_first_potential_filename(run_input);
+  allocate_memory_gpu(group, atom, thermo, false);
+  GPU_Vector<int> sources_gpu(source_lanes.size());
+  sources_gpu.copy_from_host(source_lanes.data());
+  gpu_clone_batch_state<<<dim3((max_atoms + 255) / 256, source_lanes.size()), 256>>>(
+    old_total, total, sources_gpu.data(), warmup.nvt_lane_offsets_gpu_.data(),
+    nvt_lane_offsets_gpu_.data(), warmup.atom.position_per_atom.data(),
+    warmup.atom.velocity_per_atom.data(), atom.position_per_atom.data(), atom.velocity_per_atom.data());
+  GPU_CHECK_KERNEL
   execute_run_in(run_input);
 }
 

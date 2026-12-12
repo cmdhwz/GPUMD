@@ -73,6 +73,8 @@
 #define gpublasHandle_t hipblasHandle_t
 #define gpublasSgemv hipblasSgemv
 #define gpublasSgemm hipblasSgemm
+#define gpublasSgemmStridedBatched hipblasSgemmStridedBatched
+#define GPUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
 #define gpublasSdgmm hipblasSdgmm
 #define gpublasDgemvBatched hipblasDgemvBatched
 #define gpublasDestroy hipblasDestroy
@@ -172,6 +174,8 @@
 #define gpublasHandle_t cublasHandle_t
 #define gpublasSgemv cublasSgemv
 #define gpublasSgemm cublasSgemm
+#define gpublasSgemmStridedBatched cublasSgemmStridedBatched
+#define GPUBLAS_STATUS_SUCCESS CUBLAS_STATUS_SUCCESS
 #define gpublasSdgmm cublasSdgmm
 #define gpublasDgemv cublasDgemv
 #if (CUDA_VERSION >= 12000)

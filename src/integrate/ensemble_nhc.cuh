@@ -113,12 +113,13 @@ protected:
     GPU_Vector<double>& velocity_per_atom);
 
 private:
+  int batch_blocks_per_lane_ = 0;
   GPU_Vector<double> batch_pos_nhc_;
   GPU_Vector<double> batch_vel_nhc_;
   GPU_Vector<double> batch_mas_nhc_;
   GPU_Vector<double> batch_kinetic_parts_;
   GPU_Vector<double> batch_factors_;
-  void thermostat_batch(const double time_step, Atom& atom);
+  void thermostat_batch(const double time_step, Atom& atom, const Box& box);
 
   void parse(
     const std::vector<std::string>& tokens, const std::vector<Group>& group);

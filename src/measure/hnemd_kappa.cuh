@@ -79,6 +79,7 @@ public:
   HNEMD(const std::vector<std::string>& tokens);
 
 private:
+  int batch_blocks_ = 0;
   GPU_Vector<double> force_sum_;
   GPU_Vector<double> heat_blocks_;
 };

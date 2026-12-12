@@ -16,6 +16,11 @@
 #pragma once
 #include "action.cuh"
 #include "utilities/gpu_vector.cuh"
+#ifdef USE_HIP
+#include <hipblas/hipblas.h>
+#else
+#include <cublas_v2.h>
+#endif
 class Group;
 
 class SHC : public Action
@@ -70,6 +75,16 @@ public:
 
 private:
   bool batch = false;
+  std::vector<int> lane_offsets;
+  int max_lane_size = 0;
+  bool blocked = false;
+  bool equal_lanes = false;
+  int block_pending = 0;
+  int block_last_sample = 0;
+  int history_frames = 0;
+  gpublasHandle_t blas_handle;
+  GPU_Vector<float> stress_history, velocity_history, block_products;
+  void flush_block();
   int num_time_origins;                        // number of time origins for ensemble average
   int group_size;                              // number of atoms in group_id
   GPU_Vector<double> vx, vy, vz;               // Nc frames of velocity data

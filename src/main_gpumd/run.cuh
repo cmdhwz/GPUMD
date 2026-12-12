@@ -44,7 +44,10 @@ public:
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
       const BatchTemperatureSchedule& temperatures, bool force_native = false);
+  Run(const RunInput& run_input, const Run& warmup, const std::vector<int>& source_lanes,
+      const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch);
   void snapshot(Atom& output, Box& output_box);
+  bool same_wpe_binding(int a, int b) const;
 
 private:
   void execute_run_in(const RunInput& run_input);

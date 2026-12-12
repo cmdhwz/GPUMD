@@ -665,7 +665,7 @@ void initialize_position(
   find_type_size(atom.number_of_atoms, number_of_types, atom.cpu_type, atom.cpu_type_size);
 }
 
-void allocate_memory_gpu(std::vector<Group>& group, Atom& atom, GPU_Vector<double>& thermo)
+void allocate_memory_gpu(std::vector<Group>& group, Atom& atom, GPU_Vector<double>& thermo, bool initialize_state)
 {
   const int N = atom.number_of_atoms;
   atom.type.resize(N);
@@ -685,9 +685,9 @@ void allocate_memory_gpu(std::vector<Group>& group, Atom& atom, GPU_Vector<doubl
   atom.charge.resize(N);
   atom.charge.copy_from_host(atom.cpu_charge.data());
   atom.position_per_atom.resize(N * 3);
-  atom.position_per_atom.copy_from_host(atom.cpu_position_per_atom.data());
+  if (initialize_state) atom.position_per_atom.copy_from_host(atom.cpu_position_per_atom.data());
   atom.velocity_per_atom.resize(N * 3);
-  atom.velocity_per_atom.copy_from_host(atom.cpu_velocity_per_atom.data());
+  if (initialize_state) atom.velocity_per_atom.copy_from_host(atom.cpu_velocity_per_atom.data());
   atom.force_per_atom.resize(N * 3, 0);
   atom.virial_per_atom.resize(N * 9);
   atom.potential_per_atom.resize(N);
