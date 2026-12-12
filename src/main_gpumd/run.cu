@@ -156,7 +156,7 @@ static bool parse_initial_replicate(
 
 Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
          unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
-         const BatchTemperatureSchedule& temperatures)
+         const BatchTemperatureSchedule& temperatures, bool force_native)
   : nvt_batch_(true), batch_temperatures_(&temperatures), nvt_ids_(ids), nvt_seed_(seed)
 {
   const bool npt = !pressures.empty();
@@ -255,6 +255,11 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   allocate_memory_gpu(group, atom, thermo);
 #ifdef GPUMD_WPE_ENABLED
   box.native_force_batch = force.set_nvt_batch_info(nvt_boxes_, !npt && same_cell && same_size && same_type);
+  if (force_native) {
+    printf("nvt_batch: explicitly using native GPUMD batch force evaluation.\n");
+    force.set_nve_batch_native(true);
+    box.native_force_batch = true;
+  }
 #else
   box.native_force_batch = true;
 #endif

@@ -31,10 +31,12 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include "utilities/nep_parameters.cuh"
 #include "utilities/nep_utilities.cuh"
 #include "utilities/run_input.cuh"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -1040,13 +1042,23 @@ void NEP::compute_small_box(
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
   const size_t size_x12 = small_box_data.NL_radial.size();
+  Box candidate_box = box;
+  const bool use_candidates = box.batch_boxes_host ? batch_has_candidate_lane : uniform_small_candidates;
+  if (use_candidates) {
+    if (box.batch_boxes_host) {
+      candidate_box.candidate_lane_mask_host = host_candidate_lane_mask.data();
+      candidate_box.candidate_lane_mask = candidate_lane_mask.data();
+    }
+    candidate_box.candidate_overflow_fallback = true;
+    neighbor_manager.update(candidate_box, type, position_per_atom);
+  }
 
   find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
     N,
     N1,
     N2,
-    box,
+    candidate_box,
     ebox,
     small_box_data.NL_radial.size() / N,
     type.data(),
@@ -1063,7 +1075,9 @@ void NEP::compute_small_box(
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
     small_box_data.r12.data() + size_x12 * 5,
-    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr);
+    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr,
+    use_candidates ? neighbor_manager.get_candidate_NN().data() : nullptr,
+    use_candidates ? neighbor_manager.get_candidate_NL().data() : nullptr);
   GPU_CHECK_KERNEL
 
   if (num_calls++ % 1000 == 0) {
@@ -1248,19 +1262,53 @@ static bool fill_expanded_box_always(const double rc, const Box& box, NEP::Expan
   return is_small_box;
 }
 
+// The candidate list holds each atom at most once, so use it for a small
+// box only when even its skin shell cannot contain two periodic images.
+static bool small_box_supports_candidates(
+  const Box& box, const double skin, const NEP::ParaMB& paramb)
+{
+  if (!box.is_orthogonal || !box.pbc_x || !box.pbc_y || !box.pbc_z || paramb.MN_radial <= 0)
+    return false;
+  // The candidate shell uses the maximum radial cutoff. The small-box
+  // evaluator may also admit angular neighbors outside the radial cutoff.
+  for (int t = 0; t < paramb.num_types; ++t) {
+    if (paramb.rc_angular[t] > paramb.rc_radial_max) return false;
+  }
+  const double min_height = 2.0 * (paramb.rc_radial_max + skin);
+  const double lx = box.cpu_h[0], ly = box.cpu_h[4], lz = box.cpu_h[8];
+  // Wrapped coordinates are bounded by the cell lengths. Leave room in the
+  // skin for the different FP32 rounding in the small-box and candidate MICs.
+  const double rounding_bound = 64.0 * std::numeric_limits<float>::epsilon() *
+                                std::max(lx, std::max(ly, lz));
+  return lx > min_height && ly > min_height && lz > min_height && rounding_bound < 0.01 * skin;
+}
+
 bool NEP::prepare_batch_expanded_boxes(const Box& box, size_t atoms)
 {
   if (box.npt_batch || !expanded_box_snapshot.matches(box)) {
     host_batch_eboxes.resize(box.batch_count);
+    host_candidate_lane_mask.assign(box.batch_count, 0);
     batch_has_small_box = false;
+    batch_has_candidate_lane = false;
     for (int b = 0; b < box.batch_count; ++b) {
-      if (fill_expanded_box_always(paramb.rc_radial_max, box.batch_boxes_host[b], host_batch_eboxes[b]))
+      const bool small = fill_expanded_box_always(
+        paramb.rc_radial_max, box.batch_boxes_host[b], host_batch_eboxes[b]);
+      const bool candidate = box.native_force_batch && !box.npt_batch &&
+        small_box_supports_candidates(box.batch_boxes_host[b], neighbor_manager.get_skin(), paramb);
+      host_candidate_lane_mask[b] = candidate;
+      batch_has_candidate_lane |= candidate;
+      if (small)
         batch_has_small_box = true;
     }
     if (batch_has_small_box) {
       if (small_box_data.batch_eboxes.size() != static_cast<size_t>(box.batch_count))
         small_box_data.batch_eboxes.resize(box.batch_count);
       small_box_data.batch_eboxes.copy_from_host(host_batch_eboxes.data());
+      if (batch_has_candidate_lane) {
+        if (candidate_lane_mask.size() != static_cast<size_t>(box.batch_count))
+          candidate_lane_mask.resize(box.batch_count);
+        candidate_lane_mask.copy_from_host(host_candidate_lane_mask.data());
+      }
     }
     if (box.npt_batch)
       expanded_box_snapshot.boxes.clear();
@@ -1286,6 +1334,8 @@ void NEP::compute(
   } else {
     expanded_box_snapshot.boxes.clear();
     is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
+    uniform_small_candidates = is_small_box && box.native_force_batch && !box.npt_batch &&
+      small_box_supports_candidates(box, neighbor_manager.get_skin(), paramb);
     if (is_small_box) {
       allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
     }
@@ -1589,13 +1639,23 @@ void NEP::compute_small_box(
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
   const size_t size_x12 = small_box_data.NL_radial.size();
+  Box candidate_box = box;
+  const bool use_candidates = box.batch_boxes_host ? batch_has_candidate_lane : uniform_small_candidates;
+  if (use_candidates) {
+    if (box.batch_boxes_host) {
+      candidate_box.candidate_lane_mask_host = host_candidate_lane_mask.data();
+      candidate_box.candidate_lane_mask = candidate_lane_mask.data();
+    }
+    candidate_box.candidate_overflow_fallback = true;
+    neighbor_manager.update(candidate_box, type, position_per_atom);
+  }
 
   find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
     N,
     N1,
     N2,
-    box,
+    candidate_box,
     ebox,
     small_box_data.NL_radial.size() / N,
     type.data(),
@@ -1612,7 +1672,9 @@ void NEP::compute_small_box(
     small_box_data.r12.data() + size_x12 * 3,
     small_box_data.r12.data() + size_x12 * 4,
     small_box_data.r12.data() + size_x12 * 5,
-    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr);
+    box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr,
+    use_candidates ? neighbor_manager.get_candidate_NN().data() : nullptr,
+    use_candidates ? neighbor_manager.get_candidate_NL().data() : nullptr);
   GPU_CHECK_KERNEL
 
   if (num_calls++ % 1000 == 0) {
@@ -1738,6 +1800,8 @@ void NEP::compute(
   } else {
     expanded_box_snapshot.boxes.clear();
     is_small_box = get_expanded_box(paramb.rc_radial_max, box, ebox);
+    uniform_small_candidates = is_small_box && box.native_force_batch && !box.npt_batch &&
+      small_box_supports_candidates(box, neighbor_manager.get_skin(), paramb);
     if (is_small_box) {
       allocate_small_box_neighbors(small_box_data, type.size(), box, ebox.num_cells);
     }

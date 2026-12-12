@@ -68,6 +68,7 @@ static __global__ void find_cell_counts(
   if (index < (active_lanes ? active_count * lane_size : N)) {
     const int slot = active_lanes ? index / lane_size : 0;
     const int n1 = active_lanes ? active_lanes[slot] * lane_size + index % lane_size : index;
+    if (!candidate_lane_enabled(box, n1, N)) return;
     const int lane = get_batch_lane(box, n1, N);
     const Box& atom_box = get_atom_box(box, n1, N);
     const int lx = lane_cell_info ? lane_cell_info[lane].nx : nx;
@@ -104,6 +105,7 @@ static __global__ void find_cell_contents(
   if (index < (active_lanes ? active_count * lane_size : N)) {
     const int slot = active_lanes ? index / lane_size : 0;
     const int n1 = active_lanes ? active_lanes[slot] * lane_size + index % lane_size : index;
+    if (!candidate_lane_enabled(box, n1, N)) return;
     const int lane = get_batch_lane(box, n1, N);
     const Box& atom_box = get_atom_box(box, n1, N);
     const int lx = lane_cell_info ? lane_cell_info[lane].nx : nx;
@@ -149,6 +151,10 @@ static __global__ void gpu_find_neighbor_ON1(
   if (active_lanes && index >= active_count * lane_size) return;
   const int slot = active_lanes ? index / lane_size : 0;
   const int n1 = active_lanes ? active_lanes[slot] * lane_size + index % lane_size : index + N1;
+  if (n1 < N2 && !candidate_lane_enabled(box, n1, N)) {
+    NN[n1] = 0;
+    return;
+  }
   const int lane = (n1 < N2) ? get_batch_lane(box, n1, N) : 0;
   if (n1 < N2 && rebuild_lane && !rebuild_lane[lane]) return;
   int count = 0;
@@ -208,6 +214,11 @@ static __global__ void gpu_find_neighbor_ON1(
               const float d2 = x12 * x12 + y12 * y12 + z12 * z12;
 
               if (d2 < cutoff_square) {
+                if (box.candidate_overflow_fallback && count >= capacity) {
+                  // The small-box evaluator scans this atom's full lane.
+                  NN[n1] = -1;
+                  return;
+                }
                 check_neighbor_capacity(count, capacity);
                 NL[static_cast<size_t>(N) * count++ + n1] = n2;
               }
@@ -252,7 +263,8 @@ void find_cell_list(
       for (int b = 0; b < box.batch_count; ++b) {
         Box lane_box = box.batch_boxes_host[b];
         int nb[3] = {1, 1, 1};
-        lane_box.get_num_bins(rc, nb);
+        if (!box.candidate_lane_mask_host || box.candidate_lane_mask_host[b])
+          lane_box.get_num_bins(rc, nb);
         if (nb[0] <= 0 || nb[1] <= 0 || nb[2] <= 0 ||
             nb[0] > INT_MAX / nb[1] || nb[0] * nb[1] > INT_MAX / nb[2]) {
           PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
@@ -806,7 +818,7 @@ __global__ void gpu_check_atom_distance(
   int bid = blockIdx.x;
   int n = bid * blockDim.x + tid;
   bool moved = false;
-  if (n < N) {
+  if (n < N && candidate_lane_enabled(box, n, N)) {
     const Box& atom_box = get_atom_box(box, n, N);
     float dx = x_new[n] - x_old[n];
     float dy = y_new[n] - y_old[n];
@@ -912,7 +924,9 @@ Neighbor::~Neighbor()
 int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, const double* z)
 {
   const int N = NN.size();
-  double d2 = skin * skin * 0.25;
+  // Reserve part of the skin for the FP32 displacement used by small NEP.
+  const double limit = (box.candidate_overflow_fallback ? 0.49 : 0.5) * skin;
+  const double d2 = limit * limit;
   if (!host_distance_count) {
 #ifdef USE_HIP
     CHECK(hipHostMalloc((void**)&host_distance_count, sizeof(int)));
@@ -967,13 +981,18 @@ void Neighbor::find_neighbor_global(
     active_lanes.resize(box.batch_count);
 
   // A changing lattice can bring periodic images inside the cutoff even at zero atomic displacement.
+  const bool mask_mode_changed = previous_candidate_mask != (box.candidate_lane_mask != nullptr) ||
+    previous_candidate_fallback != box.candidate_overflow_fallback;
   const bool batch_geometry_changed = box.batch_mode && !box.npt_batch &&
     ((box.batch_atom_lane != nullptr && box.batch_lane_offsets_host == nullptr) ||
-     previous_batch_count != box.batch_count || !box_snapshot.matches(box));
+     previous_batch_count != box.batch_count || mask_mode_changed || !box_snapshot.matches(box));
   const bool rebuild_all = is_first_time || box.npt_batch || batch_geometry_changed;
   if (box.batch_mode && !box.npt_batch && rebuild_all) {
     box_snapshot.save(box);
     previous_batch_count = box.batch_count;
+    previous_candidate_mask = box.candidate_lane_mask != nullptr;
+    previous_candidate_fallback = box.candidate_overflow_fallback;
+    cell_cache.snapshot.boxes.clear();
   } else if (!box.batch_mode || box.npt_batch) {
     previous_batch_count = 0;
   }

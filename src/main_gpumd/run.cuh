@@ -43,7 +43,7 @@ public:
   Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false, const Atom* snapshot = nullptr, const Box* snapshot_box = nullptr);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
-      const BatchTemperatureSchedule& temperatures);
+      const BatchTemperatureSchedule& temperatures, bool force_native = false);
   void snapshot(Atom& output, Box& output_box);
 
 private:

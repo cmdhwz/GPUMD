@@ -32,6 +32,9 @@ public:
   const int* batch_atom_lane = nullptr;           // device array[N_total]: lane index b in [0, batch_count)
   const int* batch_lane_offsets_host = nullptr;   // host array[batch_count + 1]
   const int* batch_lane_offsets_device = nullptr; // device array[batch_count + 1]
+  const int* candidate_lane_mask_host = nullptr;
+  const int* candidate_lane_mask = nullptr;
+  bool candidate_overflow_fallback = false;
   int pbc_x = 1;                      // pbc_x = 1 means periodic in the x-direction
   int pbc_y = 1;                      // pbc_y = 1 means periodic in the y-direction
   int pbc_z = 1;                      // pbc_z = 1 means periodic in the z-direction
@@ -152,6 +155,11 @@ __device__ inline int get_batch_lane(
     return box.batch_atom_lane[atom_index];
   }
   return atom_index / (total_atoms / box.batch_count);
+}
+
+__device__ inline bool candidate_lane_enabled(const Box& box, int atom, int total)
+{
+  return !box.candidate_lane_mask || box.candidate_lane_mask[get_batch_lane(box, atom, total)];
 }
 
 __device__ inline const Box& get_atom_box(

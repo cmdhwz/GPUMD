@@ -76,7 +76,9 @@ static __global__ void find_neighbor_list_small_box(
   float* g_x12_angular,
   float* g_y12_angular,
   float* g_z12_angular,
-  const NEP::ExpandedBox* batch_eboxes = nullptr)
+  const NEP::ExpandedBox* batch_eboxes = nullptr,
+  const int* candidate_NN = nullptr,
+  const int* candidate_NL = nullptr)
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
@@ -91,14 +93,23 @@ static __global__ void find_neighbor_list_small_box(
     const NEP::ExpandedBox& atom_ebox = batch_eboxes ? batch_eboxes[lane] : ebox;
     const int lane_begin = get_lane_begin(box, lane, N);
     const int lane_end = get_lane_end(box, lane, N);
-    for (int n2 = max(N1, lane_begin); n2 < min(N2, lane_end); ++n2) {
+    const bool use_candidates = candidate_NN && candidate_lane_enabled(box, n1, N) && candidate_NN[n1] >= 0;
+    const int begin = max(N1, lane_begin);
+    const int end = min(N2, lane_end);
+    const int count = use_candidates ? candidate_NN[n1] : end - begin;
+    for (int i = 0; i < count; ++i) {
+      const int n2 = use_candidates ? candidate_NL[static_cast<size_t>(N) * i + n1] : begin + i;
+      const double x2 = g_x[n2];
+      const double y2 = g_y[n2];
+      const double z2 = g_z[n2];
+      const int t2 = g_type[n2];
+      const float rc_radial = (paramb.rc_radial[t1] + paramb.rc_radial[t2]) * 0.5f;
+      const float rc_angular = (paramb.rc_angular[t1] + paramb.rc_angular[t2]) * 0.5f;
+      const float rc_radial_square = rc_radial * rc_radial;
+      const float rc_angular_square = rc_angular * rc_angular;
       for (int ia = 0; ia < atom_ebox.num_cells[0]; ++ia) {
         for (int ib = 0; ib < atom_ebox.num_cells[1]; ++ib) {
           for (int ic = 0; ic < atom_ebox.num_cells[2]; ++ic) {
-
-
-
-
             if (ia == 0 && ib == 0 && ic == 0 && n1 == n2) {
               continue; // exclude self
             }
@@ -108,19 +119,15 @@ static __global__ void find_neighbor_list_small_box(
             delta[1] = atom_box.float_h[3] * ia + atom_box.float_h[4] * ib + atom_box.float_h[5] * ic;
             delta[2] = atom_box.float_h[6] * ia + atom_box.float_h[7] * ib + atom_box.float_h[8] * ic;
 
-            float x12 = g_x[n2] + delta[0] - x1;
-            float y12 = g_y[n2] + delta[1] - y1;
-            float z12 = g_z[n2] + delta[2] - z1;
+            float x12 = x2 + delta[0] - x1;
+            float y12 = y2 + delta[1] - y1;
+            float z12 = z2 + delta[2] - z1;
 
             apply_mic_small_box(atom_box, atom_ebox, x12, y12, z12);
 
             float distance_square = float(x12 * x12 + y12 * y12 + z12 * z12);
 
-            int t2 = g_type[n2];
-            float rc_radial = (paramb.rc_radial[t1] + paramb.rc_radial[t2]) * 0.5f;
-            float rc_angular = (paramb.rc_angular[t1] + paramb.rc_angular[t2]) * 0.5f;
-
-            if (distance_square < rc_radial * rc_radial) {
+            if (distance_square < rc_radial_square) {
               check_neighbor_capacity(count_radial, capacity);
               g_NL_radial[static_cast<size_t>(count_radial) * N + n1] = n2;
               g_x12_radial[static_cast<size_t>(count_radial) * N + n1] = x12;
@@ -128,7 +135,7 @@ static __global__ void find_neighbor_list_small_box(
               g_z12_radial[static_cast<size_t>(count_radial) * N + n1] = z12;
               count_radial++;
             }
-            if (distance_square < rc_angular * rc_angular) {
+            if (distance_square < rc_angular_square) {
               check_neighbor_capacity(count_angular, capacity);
               g_NL_angular[static_cast<size_t>(count_angular) * N + n1] = n2;
               g_x12_angular[static_cast<size_t>(count_angular) * N + n1] = x12;

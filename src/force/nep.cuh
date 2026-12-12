@@ -140,6 +140,10 @@ private:
   BatchBoxSnapshot expanded_box_snapshot;
   std::vector<ExpandedBox> host_batch_eboxes;
   bool batch_has_small_box = false;
+  std::vector<int> host_candidate_lane_mask;
+  GPU_Vector<int> candidate_lane_mask;
+  bool batch_has_candidate_lane = false;
+  bool uniform_small_candidates = false;
   DFTD3 dftd3;
   NeighborManager neighbor_manager;
 

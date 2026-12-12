@@ -272,7 +272,7 @@ void Force::parse_potential(
   }
   if (!nvt_batch_boxes_.empty()) {
     printf(
-      "%s: independent cell geometry or queue limit (%d trajectories); using native GPUMD batch force evaluation.\n",
+      "%s: using native GPUMD batch force evaluation (%d trajectories).\n",
       box.npt_batch ? "npt_batch" : "nvt_batch", box.batch_count);
   }
 #else

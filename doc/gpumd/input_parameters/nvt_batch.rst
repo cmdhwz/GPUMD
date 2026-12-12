@@ -65,6 +65,17 @@ per-atom potential and atomic virial errors are compared on the GPU. The
 comparison summary is written to ``batch_diagnostics.out``. A single trajectory
 uses an ordinary WPE force evaluation.
 
+To select native batch force evaluation explicitly, including for homogeneous
+or single-trajectory batches, append ``native`` to the command::
+
+  nvt_batch 41 structures.xyz native
+  nvt_batch structures.xyz native
+
+This can be used when WPE's PIMD queue rejects a periodic cell. Native model
+restrictions apply, including the exclusion of charge3 models. To disambiguate
+a source whose name begins with a digit or a sign followed by a digit from a
+batch size, prefix it with ``./`` in the default-width form.
+
 Standard ``gpumd`` uses the native batch backend. In ``gpumd-wpe``, batches
 incompatible with the WPE queue, including batches differing in cell, periodic
 boundaries, atom count or species order, or larger than 128 lanes, use the

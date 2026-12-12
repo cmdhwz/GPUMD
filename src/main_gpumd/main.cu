@@ -287,7 +287,21 @@ static bool execute_structure_batch(const RunInput& input)
     }
   }
   size_t maximum = 128;
-  if (command->tokens.size() == 3) {
+  size_t argument_count = command->tokens.size();
+  bool force_native = false;
+  if (command->tokens[0] == "nvt_batch" && argument_count >= 3 &&
+      command->tokens.back() == "native") {
+    const std::string& first = command->tokens[1];
+    const bool looks_like_size = !first.empty() &&
+      ((first[0] >= '0' && first[0] <= '9') ||
+       ((first[0] == '+' || first[0] == '-') && first.size() > 1 &&
+        first[1] >= '0' && first[1] <= '9'));
+    if (argument_count != 3 || !looks_like_size) {
+      force_native = true;
+      --argument_count;
+    }
+  }
+  if (argument_count == 3) {
     const char* value = command->tokens[1].c_str();
     char* end;
     errno = 0;
@@ -295,10 +309,10 @@ static bool execute_structure_batch(const RunInput& input)
     if (errno || end == value || *end || requested < 1 || requested > 65535)
       PRINT_INPUT_ERROR("Structure batch size must be an integer in [1, 65535].");
     maximum = static_cast<size_t>(requested);
-  } else if (command->tokens.size() != 2) {
-    PRINT_INPUT_ERROR("Use nvt_batch or npt_batch with [batch size] <parent directory or multiframe.xyz>.");
+  } else if (argument_count != 2) {
+    PRINT_INPUT_ERROR("Use nvt_batch [batch size] <source> [native] or npt_batch [batch size] <source>.");
   }
-  const auto& source = command->tokens.back();
+  const auto& source = command->tokens[argument_count - 1];
   const auto inputs = discover_batch_inputs(source);
   NptPressureSchedule pressures;
   BatchTemperatureSchedule temperatures;
@@ -463,7 +477,7 @@ static bool execute_structure_batch(const RunInput& input)
       ids.push_back(static_cast<int>(i));
       selected.push_back(inputs[i]);
     }
-    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures, temperatures);
+    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures, temperatures, force_native);
   }
   return true;
 }

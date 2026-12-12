@@ -267,6 +267,8 @@ private:
   BatchCellCache cell_cache;
   BatchBoxSnapshot box_snapshot;
   int previous_batch_count = 0;
+  bool previous_candidate_mask = false;
+  bool previous_candidate_fallback = false;
   GPU_Vector<int> rebuild_lane;
   GPU_Vector<int> active_lanes;
   GPU_Vector<BatchCellInfo> lane_cell_info;
@@ -304,6 +306,7 @@ public:
     GPU_Vector<int>& NN_local,
     GPU_Vector<int>& NL_local);
   double get_supported_cutoff() const;
+  double get_skin() const { return neighbor.get_skin(); }
   void check_cutoff(const double requested_cutoff) const;
 
 private:
