@@ -18,6 +18,14 @@
 #include "utilities/gpu_vector.cuh"
 #include "model/box.cuh"
 
+struct HnemdEnergyDrive {
+  const double* mass = nullptr;
+  const double* velocity = nullptr;
+  const double* potential = nullptr;
+  const double* inverse_mean_mass = nullptr;
+  double kT = 0.0;
+};
+
 void apply_hnemd_force(
   const int number_of_atoms,
   const double fe_x,
@@ -30,4 +38,5 @@ void apply_hnemd_force(
   const Box* batch_box = nullptr,
   const int batch_blocks = 0,
   const double* lane_fields = nullptr,
-  const int* lane_axes = nullptr);
+  const int* lane_axes = nullptr,
+  HnemdEnergyDrive energy = {});

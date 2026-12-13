@@ -102,6 +102,50 @@ cells, periodic boundaries, atom counts and ordered species. Padding has
 no thermostat or output. Use ``native`` for a mixed batch without this
 queue restriction.
 
+Full energy current and separate responses
+------------------------------------------
+
+Add ``hnemd_terms on`` to the driven run to couple the field to kinetic
+convection K, potential convection U and virial transfer W together.
+Omitting the keyword or using ``hnemd_terms off`` keeps the original
+virial-only drive. The option resets after each run.
+
+.. code::
+
+   ensemble nvt_nhc 300 300 100
+   compute_hnemd 1000 0 0 0.001
+   hnemd_terms on
+   run 500000
+
+This example applies to an ordinary run or a ``single`` batch. Use
+``compute_hnemd 1000 0.001 0 0`` for the three-direction batch modes.
+Each trajectory uses its own mass sum, field, volume and averaging interval.
+Use constant-temperature NHC, a fixed time step and one field axis per trajectory.
+
+The thermal field follows the heat-driving branch of ``compute_hnemdec 0``.
+The per-atom tensor is the virial plus the identity times the sum of kinetic
+and potential energy. The mass-weighted correction removes net driving
+force independently in each trajectory. The first half-step uses this drive.
+
+The usual five-column files still report W, now measured under the full
+drive. Each complete output window also appends one row to
+``kappa_terms.out`` or ``kappa_terms_x.out``, ``kappa_terms_y.out``,
+``kappa_terms_z.out`` in the trajectory directory. Use separate directories
+for different drive definitions. The 13 columns are the final step of the
+window, followed by x, y and z for each of K, U, W and their sum in W/(m K).
+The comment header identifies the field axis and strength, output interval in
+steps, production time step in fs, temperature, volume and driving mode.
+Multiply the step column by the time step in fs and divide by 1000 for ps.
+Each response uses the signed field component. For z driving the longitudinal
+responses are columns 4, 7, 10 and 13. These are responses to one common
+field. They do not resolve individual Green-Kubo pair correlations.
+``compute_shc`` still samples the virial part only.
+
+Check center-of-mass drift and linear response before interpreting results.
+For mixtures with mass transport, the sum gives the energy-current response.
+Obtaining thermal conductivity at zero diffusion flux requires the coupled
+Onsager coefficients (see ``compute_hnemdec``).
+
 Examples
 --------
 

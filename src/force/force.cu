@@ -892,7 +892,9 @@ void Force::compute_wpe_batch(
     buffers.pointers.resize(wpe_batch_request_count_);
     buffers.pointers.copy_from_host(pointers.data());
   }
-  const bool copy_potential = !box.hnemd_batch && (nvt_batch_boxes_.empty() || box.batch_sample_virial);
+  // NVE requests energies on selected steps. Full-current HNEMD needs them every step.
+  const bool copy_potential = box.batch_report_energy ||
+    (!nvt_batch_boxes_.empty() && box.batch_sample_virial);
   const bool zero_potential = copy_potential || compare_batch;
   const bool zero_virial = box.batch_sample_virial || compare_batch;
   const bool has_pad_lane = wpe_batch_request_count_ > box.batch_count;

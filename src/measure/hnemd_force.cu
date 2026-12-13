@@ -102,7 +102,7 @@ static __global__ void gpu_correct_force(
 
 static __global__ void gpu_batch_force_blocks(
   int N, Box box, int blocks, double fe, const double* lane_fields, const int* lane_axes,
-  const double* virial, double* force, double* partial)
+  const double* virial, double* force, double* partial, HnemdEnergyDrive energy)
 {
   int lane = blockIdx.y;
   int atom = blockIdx.x * blockDim.x + threadIdx.x;
@@ -113,11 +113,26 @@ static __global__ void gpu_batch_force_blocks(
   const int indices[9] = {0, 3, 4, 6, 1, 5, 7, 8, 2};
   const int axis = lane_axes ? lane_axes[lane] : lane % 3;
   const double field = lane_fields ? lane_fields[lane] : fe;
+  double convection = 0.0;
+  if (energy.mass && atom < lane_atoms) {
+    const double vx = energy.velocity[i], vy = energy.velocity[N + i], vz = energy.velocity[2 * N + i];
+    const double mass = energy.mass[i];
+    // HNEMDEC thermal field. The kT correction sums to zero within each lane.
+    convection = energy.potential[i] + 0.5 * mass * (vx * vx + vy * vy + vz * vz)
+      + energy.kT * (1.0 - mass * energy.inverse_mean_mass[lane]);
+  }
   for (int c = 0; c < 3; ++c) {
     double value = 0.0;
     if (atom < lane_atoms) {
-      value = force[c * N + i] + field * virial[indices[3 * axis + c] * N + i];
-      force[c * N + i] = value;
+      const double w = virial[indices[3 * axis + c] * N + i];
+      if (energy.mass) {
+        // Project the external drive only, leaving the conservative force intact.
+        value = field * (w + (axis == c ? convection : 0.0));
+        force[c * N + i] += value;
+      } else {
+        value = force[c * N + i] + field * w;
+        force[c * N + i] = value;
+      }
     }
     sum[c][threadIdx.x] = value;
   }
@@ -129,7 +144,7 @@ static __global__ void gpu_batch_force_blocks(
     __syncthreads();
   }
   if (threadIdx.x == 0) {
-    for (int c = 0; c < 3; ++c) partial[(lane * 3 + c) * blocks + blockIdx.x] = sum[c][0];
+    for (int c = 0; c < 3; ++c) partial[size_t(lane * 3 + c) * blocks + blockIdx.x] = sum[c][0];
   }
 }
 
@@ -138,7 +153,7 @@ static __global__ void gpu_batch_mean_force(int N, Box box, int blocks, const do
   int index = blockIdx.x;
   __shared__ double values[128];
   double value = 0.0;
-  for (int i = threadIdx.x; i < blocks; i += blockDim.x) value += partial[index * blocks + i];
+  for (int i = threadIdx.x; i < blocks; i += blockDim.x) value += partial[size_t(index) * blocks + i];
   values[threadIdx.x] = value;
   __syncthreads();
   for (int offset = 64; offset > 0; offset /= 2) {
@@ -151,7 +166,8 @@ static __global__ void gpu_batch_mean_force(int N, Box box, int blocks, const do
   }
 }
 
-static __global__ void gpu_batch_correct_force(int N, Box box, double* force, const double* means)
+static __global__ void gpu_batch_correct_force(
+  int N, Box box, double* force, const double* means, const double* mass, const double* inverse_mean_mass)
 {
   int lane = blockIdx.y;
   int atom = blockIdx.x * blockDim.x + threadIdx.x;
@@ -159,7 +175,8 @@ static __global__ void gpu_batch_correct_force(int N, Box box, double* force, co
   int lane_atoms = get_lane_end(box, lane, N) - begin;
   if (atom < lane_atoms) {
     int i = begin + atom;
-    for (int c = 0; c < 3; ++c) force[c * N + i] -= means[lane * 3 + c];
+    const double weight = mass ? mass[i] * inverse_mean_mass[lane] : 1.0;
+    for (int c = 0; c < 3; ++c) force[c * N + i] -= weight * means[lane * 3 + c];
   }
 }
 
@@ -175,7 +192,8 @@ void apply_hnemd_force(
   const Box* batch_box,
   const int batch_blocks,
   const double* lane_fields,
-  const int* lane_axes)
+  const int* lane_axes,
+  HnemdEnergyDrive energy)
 {
   if (batch_box || lane_count > 1) {
     Box box = batch_box ? *batch_box : Box();
@@ -191,12 +209,12 @@ void apply_hnemd_force(
     }
     gpu_batch_force_blocks<<<dim3(blocks, lane_count), 128>>>(
       number_of_atoms, box, blocks, fe_x, lane_fields, lane_axes,
-      virial_per_atom.data(), force_per_atom.data(), force_sum.data() + 3 * lane_count);
+      virial_per_atom.data(), force_per_atom.data(), force_sum.data() + 3 * lane_count, energy);
     GPU_CHECK_KERNEL
     gpu_batch_mean_force<<<3 * lane_count, 128>>>(number_of_atoms, box, blocks, force_sum.data() + 3 * lane_count, force_sum.data());
     GPU_CHECK_KERNEL
     gpu_batch_correct_force<<<dim3(blocks, lane_count), 128>>>(
-      number_of_atoms, box, force_per_atom.data(), force_sum.data());
+      number_of_atoms, box, force_per_atom.data(), force_sum.data(), energy.mass, energy.inverse_mean_mass);
     GPU_CHECK_KERNEL
     return;
   }

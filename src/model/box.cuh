@@ -25,7 +25,7 @@ public:
   int batch_count = 1;             // equal-sized trajectories sharing this cell geometry
   bool batch_sample_virial = true; // request per-atom PPPM virial on this step
   bool batch_pppm_total_only = false; // NPT pressure and thermo need the per-lane sum
-  bool batch_report_energy = false; // native NVE diagnostics also need PE between HAC samples
+  bool batch_report_energy = false; // diagnostics and convective HAC or HNEMD currents
   bool needs_potential() const { return !native_force_batch || batch_sample_virial || batch_report_energy; }
   const Box* batch_boxes_host = nullptr;          // host array[batch_count] (each with batch_mode=false, batch_count=1)
   const Box* batch_boxes_device = nullptr;        // device array[batch_count]

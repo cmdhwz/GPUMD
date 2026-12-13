@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GPU regression: python3 tests_regression/test_hnemd_single_gpu.py /path/to/gpumd-wpe [--wpe]."""
+"""GPU regression: python3 tests_regression/test_hnemd_single_gpu.py /path/to/gpumd-wpe [--wpe] [--terms]."""
 
 import argparse
 import math
@@ -40,7 +40,7 @@ def silicon(repeats, shift):
     return "\n".join(lines) + "\n"
 
 
-def run(executable, work, names, wpe, changed=False):
+def run(executable, work, names, wpe, terms, changed=False):
     work.mkdir(parents=True)
     shutil.copyfile(MODEL, work / "nep.txt")
     for index, name in enumerate(CASES):
@@ -58,6 +58,8 @@ def run(executable, work, names, wpe, changed=False):
         lines.append("batch_nvt c 8 50")
     lines += ["run 6", "ensemble nvt_nhc 300 300 100",
               "compute_hnemd 7 0.0001 0 0", "compute_shc 1 100 0 8 20"]
+    if terms:
+        lines.append("hnemd_terms on")
     if wpe:
         lines.append("wpe_batch_check_interval 0")
     for name in names:
@@ -98,7 +100,7 @@ def compare(left, right, count, columns, tolerance):
             assert abs(x[col] - y[col]) <= tolerance * scale, (left, right, index, col, x[col], y[col], scale)
 
 
-def check_pair(reference, actual, name):
+def check_pair(reference, actual, name, terms):
     axis, drive, shc = CASES[name]
     interval = int(drive.split()[0])
     compare(reference / name / f"kappa_{axis}.out", actual / name / f"kappa_{axis}.out",
@@ -111,27 +113,48 @@ def check_pair(reference, actual, name):
         rows = 2 * int(nc) - 1 + int(nw)
         assert f"# compute_shc {shc}" in shc_path.read_text(encoding="utf-8"), shc_path
         compare(reference / name / f"shc_{axis}.out", shc_path, rows, 3, 5e-4)
-    assert sorted(p.name for p in (actual / name).glob("kappa_*.out")) == [f"kappa_{axis}.out"]
+    expected = [f"kappa_{axis}.out"]
+    if terms:
+        filename = f"kappa_terms_{axis}.out"
+        expected.append(filename)
+        header = (actual / name / filename).read_text(encoding="utf-8").splitlines()
+        assert header[0].startswith(f"# full energy drive {axis} ")
+        assert f"interval {interval}," in header[0]
+        fields = header[1].split()[1:]
+        metadata = dict(zip(fields[::2], fields[1::2]))
+        assert metadata["mode"] == "single" and float(metadata["temperature_K"]) == 300
+        assert math.isclose(float(metadata["time_step_fs"]), 0.5)
+        assert float(metadata["volume_A3"]) > 0
+        compare(reference / name / filename, actual / name / filename, STEPS // interval, 13, 2e-4)
+        rows = read_rows(actual / name / filename, STEPS // interval, 13)
+        legacy = read_rows(actual / name / expected[0], STEPS // interval, 5)
+        for i, (r, w) in enumerate(zip(rows, legacy), 1):
+            assert r[0] == i * interval
+            for d, value in enumerate((w[0] + w[1], w[2] + w[3], w[4])):
+                assert math.isclose(r[7+d], value, abs_tol=1e-10)
+                assert math.isclose(r[10+d], r[1+d] + r[4+d] + r[7+d], abs_tol=1e-10)
+    assert sorted(p.name for p in (actual / name).glob("kappa_*.out")) == sorted(expected)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--wpe", action="store_true")
+    parser.add_argument("--terms", action="store_true")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="gpumd_hnemd_single_") as tmp:
         root = Path(tmp)
         batch = root / "batch"
-        run(executable, batch, list(CASES), args.wpe)
+        run(executable, batch, list(CASES), args.wpe, args.terms)
         for name in CASES:
             single = root / f"single_{name}"
-            run(executable, single, [name], args.wpe)
-            check_pair(single, batch, name)
+            run(executable, single, [name], args.wpe, args.terms)
+            check_pair(single, batch, name, args.terms)
         changed = root / "changed"
-        run(executable, changed, list(CASES), args.wpe, changed=True)
+        run(executable, changed, list(CASES), args.wpe, args.terms, changed=True)
         for name in "bcefg":
-            check_pair(batch, changed, name)
+            check_pair(batch, changed, name, args.terms)
         old = read_rows(batch / "a/kappa_x.out", STEPS // 7, 5)
         new = read_rows(changed / "a/kappa_x.out", STEPS // 7, 5)
         assert any(x != y for ra, rb in zip(old, new) for x, y in zip(ra, rb)), "changed drive had no effect"

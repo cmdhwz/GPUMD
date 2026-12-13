@@ -49,3 +49,34 @@ Example 2
 
 This is similar to the above example but with one exception:
 The :term:`HAC`/:term:`RTC` data will be averaged for every 10 data before outputting, generating :math:`10^4` rows of data in the output file.
+
+Separate heat currents in NVE batches
+-------------------------------------
+
+.. code::
+
+   nve_batch 4 restarts 300 wpe
+   potential nep.txt
+   time_step 0.2
+   ensemble nve
+   compute_hac 5 40000 10
+   hac_terms on
+   run 1000000
+
+``hac_terms`` is optional and defaults to ``off``. It is available with ``nve_batch`` for both ``wpe`` and ``native``.
+Each completed batch writes one additional ``hac_terms_*.out`` per real trajectory, keeping the usual 11-column files unchanged.
+The header records the version, reference temperature (K), volume (angstrom cubed), sampling time (ps), lag count and column names.
+The first column is the lag in ps starting at zero. The remaining columns contain
+``KK UU WW KU KW UW`` in that order, each with x, y and z components in :math:`\mathrm{eV}^3/\mathrm{amu}`.
+All lags are kept regardless of the output interval. No conductivity is written to this file.
+
+K and U are the sums of atomic velocity times kinetic and potential energy, respectively.
+W is the usual virial heat current with the in-plane and out-of-plane parts combined.
+For each direction a cross term includes both time orders, e.g.
+:math:`KU(t)=\langle K(0)U(t)\rangle+\langle U(0)K(t)\rangle`.
+Summing the six columns for one direction gives the autocorrelation of the corresponding component of K + U + W.
+These are raw currents. Check the center-of-mass velocity of each restart before interpreting convective contributions.
+
+Run ``tools/Analysis_and_Processing/thermal_transport/hac_terms_wpe.py`` from a directory
+containing one ensemble of ``hac_terms_*.out`` files. The script integrates each trajectory
+with its own reference temperature and volume before averaging. It requires NumPy and Matplotlib.

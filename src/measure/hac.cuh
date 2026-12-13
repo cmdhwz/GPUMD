@@ -23,6 +23,7 @@ public:
   HAC(const std::vector<std::string>& tokens);
 
   int compute = 0;
+  bool hac_terms = false;
   int sample_interval; // sample interval for heat current
   int Nc;              // number of correlation points
   int output_interval; // number of correlation points per output window
@@ -62,4 +63,5 @@ public:
 
 private:
   GPU_Vector<double> heat_all;
+  GPU_Vector<double> ku_all;
 };

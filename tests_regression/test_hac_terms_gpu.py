@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Compare nve_batch HAC terms with independent atomic dumps. Pass gpumd[-wpe] and optionally --wpe."""
+
+import argparse
+import math
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import tempfile
+
+from test_hnemd_single_gpu import MODEL, silicon
+
+
+def currents(path):
+    with path.open() as stream:
+        for line in stream:
+            count = int(line)
+            next(stream)
+            k, u, w = [[0.0] * 3 for _ in range(3)]
+            for _ in range(count):
+                # species, position, velocity in A/fs, potential, row-major virial
+                a = list(map(float, next(stream).split()[4:]))
+                v = [x * 10.18051 for x in a[:3]]
+                kinetic = 0.5 * 28.0 * sum(x*x for x in v)
+                for d in range(3):
+                    k[d] += kinetic * v[d]
+                    u[d] += a[3] * v[d]
+                    w[d] += sum(a[4 + 3*d + j] * v[j] for j in range(3))
+            yield k, u, w
+
+
+def check(path, frames):
+    rows = [list(map(float, s.split())) for s in path.read_text().splitlines() if not s.startswith("#")]
+    assert len(rows) == 7 and len(frames) == 10
+    for lag, row in enumerate(rows):
+        assert len(row) == 19 and math.isclose(row[0], lag * 0.0006)
+        pairs = list(zip(frames, frames[lag:]))
+        for term, (i, j) in enumerate(((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))):
+            for d in range(3):
+                value = sum(a[i][d] * b[j][d] for a, b in pairs)
+                if i != j:
+                    value += sum(a[j][d] * b[i][d] for a, b in pairs)
+                expected = value / len(pairs)
+                actual = row[1 + 3*term + d]
+                assert math.isclose(actual, expected, abs_tol=1e-5, rel_tol=1e-5), (
+                    path, lag, term, d, actual, expected)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("--wpe", action="store_true")
+    args = parser.parse_args()
+    exe = args.executable.resolve(strict=True)
+    backend = "wpe" if args.wpe else "native"
+    common = "potential nep.txt\ntime_step 0.2\nensemble nve\n"
+    with tempfile.TemporaryDirectory(prefix="gpumd_hac_terms_") as tmp:
+        root = Path(tmp)
+        (root / "inputs").mkdir()
+        shutil.copyfile(MODEL, root / "nep.txt")
+        references = []
+        # Three real lanes, one WPE padding slot and a one-lane tail.
+        for lane in range(4):
+            rng = random.Random(717 + lane)
+            lines = silicon((4, 4, 4), 0).splitlines()
+            lines[1] += ":mass:R:1:vel:R:3"
+            for i in range(2, len(lines)):
+                lines[i] += " 28 " + " ".join(str(rng.gauss(0, 0.002)) for _ in range(3))
+            model = root / "model.xyz"
+            model.write_text("\n".join(lines) + "\n")
+            shutil.copyfile(model, root / "inputs" / f"{lane}.xyz")
+            (root / "run.in").write_text(common + f"dump_xyz 3 dump{lane}.xyz velocity potential virial precision double\nrun 31\n")
+            subprocess.run([exe], cwd=root, check=True, timeout=120)
+            references.append(list(currents(root / f"dump{lane}.xyz")))
+        (root / "run.in").write_text(f"nve_batch 3 inputs 300 {backend}\n" + common +
+                                     "compute_hac 3 7 4\nhac_terms on\nrun 31\n")
+        subprocess.run([exe], cwd=root, check=True, timeout=120)
+        assert len(list(root.glob("hac_terms_*.out"))) == len(references)
+        for lane, frames in enumerate(references):
+            check(root / f"hac_terms_file_{lane}.out", frames)
+    print("HAC terms GPU regression passed")
+
+
+if __name__ == "__main__":
+    main()

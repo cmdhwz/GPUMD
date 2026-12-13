@@ -564,6 +564,9 @@ void Run::compute_force()
 
 void Run::perform_a_run(const int number_of_steps)
 {
+  if (measure.hnemd_terms == 1 &&
+      (max_distance_per_step > 0 || !std::isfinite(time_step) || time_step <= 0))
+    PRINT_INPUT_ERROR("hnemd_terms on requires a fixed positive time_step.");
   if (nvt_batch_) {
     const auto& overrides = batch_temperatures_->at(batch_stage_++);
     const double* targets = nullptr;
@@ -598,7 +601,8 @@ void Run::perform_a_run(const int number_of_steps)
 
   if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch || box.npt_batch;
   box.batch_pppm_total_only = box.npt_batch;
-  box.batch_report_energy = box.native_force_batch && !nvt_batch_ && !box.hnemd_batch;
+  box.batch_report_energy = box.batch_mode && !nvt_batch_ &&
+    (!box.hnemd_batch || measure.hnemd_terms == 1);
   // setup force for the first integrate step
   // The preceding barostat changed the cell after its last force evaluation.
   const bool active_npt = box.npt_batch;
@@ -675,7 +679,7 @@ void Run::perform_a_run(const int number_of_steps)
         box.batch_sample_virial = true;
       } else {
         box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
-        box.batch_report_energy = box.native_force_batch && report_energy;
+        box.batch_report_energy = report_energy || (measure.hac_terms && box.batch_sample_virial);
       }
     }
     if (!nvt_batch_) measure.pre_force(step, time_step, integrate, group, atom, box, force);
@@ -756,6 +760,20 @@ void Run::parse_one_keyword(
   const int max_num_param = 32;
   if (num_param > max_num_param)
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");
+
+  if (tokens[0] == "hnemd_terms") {
+    if (measure.hnemd_terms != -1 || tokens.size() != 2 || (tokens[1] != "on" && tokens[1] != "off"))
+      PRINT_INPUT_ERROR("Use hnemd_terms on|off once per driven run.");
+    measure.hnemd_terms = tokens[1] == "on";
+    return;
+  }
+  if (tokens[0] == "hac_terms") {
+    if (!box.batch_mode || box.hnemd_batch || nvt_batch_)
+      PRINT_INPUT_ERROR("hac_terms requires nve_batch.");
+    // Validated once for all waves by execute_nve_batch. This is a GPUMD measurement option.
+    measure.hac_terms = tokens[1] == "on";
+    return;
+  }
 
 #ifdef GPUMD_WPE_ENABLED
   if (box.hnemd_batch && tokens[0] == "wpe_batch_check_interval") {

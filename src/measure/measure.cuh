@@ -31,6 +31,8 @@ class Ensemble;
 class Measure
 {
 public:
+  bool hac_terms = false;
+  int hnemd_terms = -1; // unset, off, on for the current run
   int hac_sample_interval() const;
 
   bool parse_action(

@@ -44,6 +44,7 @@ void HAC::pre_run(
       PRINT_INPUT_ERROR(
         "The number of HAC correlation steps should not exceed the number of sampled frames.\n");
     }
+    if (hac_terms) ku_all.resize(size_t(box.batch_count) * 6 * number_of_frames);
     heat_all.resize(size_t(box.batch_count) * NUM_OF_HEAT_COMPONENTS * number_of_frames);
     atom.heat_per_atom.resize(size_t(atom.number_of_atoms) * NUM_OF_HEAT_COMPONENTS);
   }
@@ -82,6 +83,29 @@ gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const dou
   }
 }
 
+static __global__ void gpu_sum_batch_ku(
+  int N, int lanes, int Nd, int nd, const double* mass, const double* potential,
+  const double* velocity, double* ku)
+{
+  const int lane = blockIdx.y, component = blockIdx.x, direction = component % 3;
+  const int lane_size = N / lanes, tid = threadIdx.x;
+  __shared__ double sum[1024];
+  double value = 0.0;
+  for (int i = tid; i < lane_size; i += blockDim.x) {
+    const size_t n = size_t(lane) * lane_size + i;
+    const double vx = velocity[n], vy = velocity[n + size_t(N)], vz = velocity[n + size_t(N) * 2];
+    const double energy = component < 3 ? 0.5 * mass[n] * (vx*vx + vy*vy + vz*vz) : potential[n];
+    value += energy * velocity[n + size_t(N) * direction];
+  }
+  sum[tid] = value;
+  __syncthreads();
+  for (int offset = blockDim.x / 2; offset; offset /= 2) {
+    if (tid < offset) sum[tid] += sum[tid + offset];
+    __syncthreads();
+  }
+  if (!tid) ku[(size_t(lane) * 6 + component) * Nd + nd] = sum[0];
+}
+
 // sample heat current data for HAC calculations.
 void HAC::end_of_step(
   const int number_of_steps,
@@ -111,6 +135,12 @@ void HAC::end_of_step(
   gpu_sum_heat<<<dim3(NUM_OF_HEAT_COMPONENTS, box.batch_count), 1024>>>(
     N, box.batch_count, Nd, nd, atom.heat_per_atom.data(), heat_all.data());
   GPU_CHECK_KERNEL
+  if (hac_terms) {
+    gpu_sum_batch_ku<<<dim3(6, box.batch_count), 1024>>>(
+      N, box.batch_count, Nd, nd, atom.mass.data(), atom.potential_per_atom.data(),
+      atom.velocity_per_atom.data(), ku_all.data());
+    GPU_CHECK_KERNEL
+  }
 }
 
 // Calculate the Heat current Auto-Correlation function (HAC)
@@ -127,8 +157,8 @@ static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_
 
   int tid = threadIdx.x;
   int bid = blockIdx.x;
-  int number_of_batches = (Nd - 1) / 128 + 1;
   int number_of_data = Nd - bid;
+  int number_of_batches = (number_of_data - 1) / 128 + 1;
 
   s_hac_xi[tid] = 0.0;
   s_hac_xo[tid] = 0.0;
@@ -173,6 +203,46 @@ static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_
   }
 }
 
+static __global__ void gpu_find_batch_terms(
+  int Nc, int Nd, const double* ku, const double* heat, double* result)
+{
+  const int lag = blockIdx.x, lane = blockIdx.y, dir = blockIdx.z, tid = threadIdx.x;
+  ku += size_t(lane) * 6 * Nd;
+  heat += size_t(lane) * 5 * Nd;
+  __shared__ double sums[5][128];
+  double accum[5] = {};
+  const int w0 = dir == 0 ? 0 : (dir == 1 ? 2 : 4);
+  const double* k = ku + size_t(dir) * Nd;
+  const double* u = k + size_t(3) * Nd;
+  const double* w = heat + size_t(w0) * Nd;
+  for (size_t a = tid; a < size_t(Nd - lag); a += blockDim.x) {
+    const size_t b = a + lag;
+    double w_a = w[a], w_b = w[b];
+    // W has in-plane and out-of-plane components for x and y.
+    if (dir < 2) {
+      w_a += w[Nd + a];
+      w_b += w[Nd + b];
+    }
+    accum[0] += k[a] * k[b];
+    accum[1] += u[a] * u[b];
+    accum[2] += k[a] * u[b] + u[a] * k[b];
+    accum[3] += k[a] * w_b + w_a * k[b];
+    accum[4] += u[a] * w_b + w_a * u[b];
+  }
+  for (int c = 0; c < 5; ++c) sums[c][tid] = accum[c];
+  __syncthreads();
+  for (int offset = 64; offset; offset /= 2) {
+    if (tid < offset) {
+      for (int c = 0; c < 5; ++c) sums[c][tid] += sums[c][tid + offset];
+    }
+    __syncthreads();
+  }
+  if (!tid) {
+    for (int c = 0; c < 5; ++c)
+      result[((size_t(lane) * 5 + c) * 3 + dir) * Nc + lag] = sums[c][0] / (Nd - lag);
+  }
+}
+
 // Calculate the Running Thermal Conductivity (RTC) from the HAC
 static void find_rtc(const int Nc, const double factor, const double* hac, double* rtc)
 {
@@ -207,9 +277,21 @@ void HAC::post_run(
   GPU_Vector<double> hac_gpu(stride * box.batch_count);
   std::vector<double> correlations(hac_gpu.size());
   std::vector<double> rtc(stride, 0.0);
+  GPU_Vector<double> terms_gpu;
+  std::vector<double> terms;
+  if (hac_terms) {
+    terms_gpu.resize(size_t(box.batch_count) * 15 * Nc);
+    terms.resize(terms_gpu.size());
+  }
   gpu_find_hac<<<dim3(Nc, box.batch_count), 128>>>(Nc, Nd, heat_all.data(), hac_gpu.data());
   GPU_CHECK_KERNEL
+  if (hac_terms) {
+    gpu_find_batch_terms<<<dim3(Nc, box.batch_count, 3), 128>>>(
+      Nc, Nd, ku_all.data(), heat_all.data(), terms_gpu.data());
+    GPU_CHECK_KERNEL
+  }
   hac_gpu.copy_to_host(correlations.data());
+  if (hac_terms) terms_gpu.copy_to_host(terms.data());
 
   const double factor = dt * 0.5 * KAPPA_UNIT_CONVERSION /
     (K_B * temperature * temperature * box.get_volume());
@@ -246,6 +328,32 @@ void HAC::post_run(
     }
     if (ferror(fid) || fclose(fid) != 0) {
       PRINT_INPUT_ERROR("Failed to write HAC output.");
+    }
+    if (hac_terms) {
+      const std::string terms_filename = "hac_terms_" + filename.substr(4);
+      FILE* term_file = my_fopen(terms_filename.c_str(), "w");
+      fprintf(term_file, "# hac_terms_version 1\n# temperature_K %.17g\n# volume_A3 %.17g\n"
+        "# sample_dt_ps %.17g\n# n_lags %d\n"
+        "# columns time_ps KK_x KK_y KK_z UU_x UU_y UU_z WW_x WW_y WW_z KU_x KU_y KU_z KW_x KW_y KW_z UW_x UW_y UW_z\n",
+        temperature, box.get_volume(), dt_in_ps, Nc);
+      for (int lag = 0; lag < Nc; ++lag) {
+        fprintf(term_file, "%.17e", lag * dt_in_ps);
+        for (int group = 0; group < 6; ++group) for (int dir = 0; dir < 3; ++dir) {
+          double value;
+          if (group == 2) {
+            const int w = dir == 0 ? 0 : (dir == 1 ? 2 : 4);
+            value = hac_cpu[size_t(w) * Nc + lag];
+            if (dir < 2) value += hac_cpu[size_t(w + 1) * Nc + lag];
+          } else {
+            const int term = group < 2 ? group : group - 1;
+            value = terms[((size_t(lane) * 5 + term) * 3 + dir) * Nc + lag];
+          }
+          fprintf(term_file, " %.17e", value);
+        }
+        fprintf(term_file, "\n");
+      }
+      const bool terms_failed = ferror(term_file) != 0;
+      if (fclose(term_file) != 0 || terms_failed) PRINT_INPUT_ERROR("Failed to write HAC terms output.");
     }
   }
 

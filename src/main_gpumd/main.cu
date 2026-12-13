@@ -527,6 +527,7 @@ static bool execute_nve_batch(const RunInput& input)
   const bool native_backend = batch_native_backend(command->tokens, 4);
   printf("nve_batch force backend: %s\n", native_backend ? "native" : "wpe");
   std::vector<std::string> lines;
+  bool terms_seen = false, terms_enabled = false;
   int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
   for (const auto& line : input.lines()) {
     if (line.tokens.empty() || &line == command) continue;
@@ -542,6 +543,12 @@ static bool execute_nve_batch(const RunInput& input)
       if (t.size() != 2 || t[1] != "nve") PRINT_INPUT_ERROR("nve_batch requires ensemble nve.");
     } else if (t[0] == "run") ++runs;
     else if (t[0] == "compute_hac") ++hacs;
+    else if (t[0] == "hac_terms") {
+      if (terms_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use hac_terms on|off once in nve_batch.");
+      terms_seen = true;
+      terms_enabled = t[1] == "on";
+    }
     else if (t[0] == "time_step") {
       ++timesteps;
       double dt = 0;
@@ -621,6 +628,7 @@ static bool execute_nve_batch(const RunInput& input)
   std::set<std::string> used_outputs;
 #endif
   const std::regex output_pattern("^restart_step_([0-9]{10})\\.xyz$");
+  const size_t name_limit = terms_enabled ? 255 - 6 : 255; // reserve "terms_"
   for (const auto& name : names) {
     const std::string path = directory + "/" + name;
     std::ifstream backup(path, std::ios::binary);
@@ -630,7 +638,7 @@ static bool execute_nve_batch(const RunInput& input)
       ? "hac_step_" + match[1].str() + ".out"
       : "hac_file_" + name.substr(0, name.size() - 4) + ".out";
     bool duplicate = false;
-    if (output.size() <= 255) {
+    if (output.size() <= name_limit) {
 #ifdef _WIN32
       const int length = MultiByteToWideChar(CP_ACP, 0, output.c_str(), -1, nullptr, 0);
       if (!length) PRINT_INPUT_ERROR("Cannot convert nve_batch output filename.");
@@ -642,7 +650,7 @@ static bool execute_nve_batch(const RunInput& input)
       duplicate = !used_outputs.insert(output).second;
 #endif
     }
-    if (output.size() > 255 || duplicate)
+    if (output.size() > name_limit || duplicate)
       output = "hac_index_" + std::to_string(files.size()) + ".out";
     printf("nve_batch: %s -> %s\n", path.c_str(), output.c_str());
     outputs.push_back(output);
@@ -685,7 +693,7 @@ static void parse_lane_shc(const std::vector<std::string>& t, size_t i, HnemdLan
 static double validate_hnemd_stage(const RunInput& batch_input, bool native_backend, HnemdLane* defaults = nullptr)
 {
   int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
-  bool has_shc = false, has_wpe_check_interval = false;
+  bool has_shc = false, has_wpe_check_interval = false, has_terms = false;
   double temperature = 0;
   for (const auto& line : batch_input.lines()) {
     const auto& t = line.tokens;
@@ -715,6 +723,10 @@ static double validate_hnemd_stage(const RunInput& batch_input, bool native_back
           !is_valid_real(t[2], &field) || !is_valid_real(t[3], &y) || !is_valid_real(t[4], &z) ||
           !std::isfinite(field) || !std::isfinite(y) || !std::isfinite(z) || field <= 0 || y != 0 || z != 0)
         PRINT_INPUT_ERROR("hnemd_batch requires compute_hnemd <positive interval> <positive F> 0 0.");
+    } else if (t[0] == "hnemd_terms") {
+      if (has_terms || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use hnemd_terms on|off once per driven run.");
+      has_terms = true;
     } else if (t[0] == "compute_shc") {
       if (has_shc) PRINT_INPUT_ERROR("hnemd_batch accepts only one compute_shc per run.");
       if (defaults) {

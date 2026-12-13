@@ -21,6 +21,7 @@ class HNEMD : public Action
 {
 public:
   int compute = 0;
+  bool full_current = false;
   int output_interval; // average the data every so many time steps
 
   // the driving "force" vector (in units of 1/A)
@@ -79,13 +80,16 @@ public:
   HNEMD(const std::vector<std::string>& tokens);
 
 private:
+  double time_step_fs_ = 0.0;
   int batch_blocks_ = 0;
   GPU_Vector<double> force_sum_;
   GPU_Vector<double> heat_blocks_;
   GPU_Vector<double> lane_fields_;
   GPU_Vector<int> lane_axes_;
   GPU_Vector<int> lane_intervals_;
-  std::vector<double> lane_magnitudes_;
+  std::vector<double> signed_fields_;
+  GPU_Vector<double> inverse_mean_mass_;
+  std::vector<double> heat_cpu_;
   int uniform_interval_ = 0;
   int next_output_ = 0;
 };

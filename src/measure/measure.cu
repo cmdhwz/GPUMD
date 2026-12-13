@@ -473,7 +473,14 @@ void Measure::pre_run(
     PRINT_INPUT_ERROR("Cannot have more than one HNEMD method within one run.");
   }
 
+  bool has_hnemd = false;
   for (auto& action : actions_) {
+    if (action->action_name == "compute_hnemd") {
+      has_hnemd = true;
+      static_cast<HNEMD*>(action.get())->full_current = hnemd_terms == 1;
+    }
+    if (action->action_name == "compute_hac")
+      static_cast<HAC*>(action.get())->hac_terms = hac_terms;
     action->pre_run(
       number_of_steps,
       time_step,
@@ -483,6 +490,8 @@ void Measure::pre_run(
       box,
       force);
   }
+  if (hnemd_terms != -1 && !has_hnemd)
+    PRINT_INPUT_ERROR("hnemd_terms requires compute_hnemd in the same run.");
 }
 
 void Measure::setup_force(
@@ -518,6 +527,7 @@ void Measure::post_run(
   }
 
   actions_.clear();
+  hnemd_terms = -1;
 }
 
 void Measure::end_of_step(
