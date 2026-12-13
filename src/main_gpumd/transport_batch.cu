@@ -31,6 +31,7 @@ namespace {
 using Tokens = std::vector<std::string>;
 struct Settings {
   bool hnemd = false, batch = true, hac_terms = false, hac_terms_seen = false;
+  bool dual_graph = false, dual_graph_seen = false;
   int width = 1, steps = 0, diagnostics_interval = -1;
   double temperature = 0, dt = 1.0 / TIME_UNIT_CONVERSION;
   std::string source, temperature_text;
@@ -164,18 +165,28 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   }
   integrate.initialize(s.dt, atom, box, groups);
   measure.pre_run(s.steps, s.dt, integrate, groups, atom, box, force);
-  long long calls = 0;
+  bool use_dual_graph = false;
+  if (s.dual_graph) {
+    if (!dp.supports_atomic_virial())
+      PRINT_INPUT_ERROR("nve_batch HAC requires DeePMD atomic virial support.");
+    if (sample_interval > 1) {
+      use_dual_graph = dp.enable_batch_dual_graph();
+      if (!use_dual_graph)
+        printf("Warning: dp_dual_graph unavailable; retaining atomic virials on every step.\n");
+    }
+  }
+  long long calls = 0, atomic_calls = 0;
   auto compute = [&](bool atomic_virial) {
     ++calls;
+    if (atomic_virial) ++atomic_calls;
     bool ok = s.batch ? dp.compute_frame_batch(boxes, offsets, atom.type, atom.position_per_atom,
       atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom, device_boxes.data(), 1, atomic_virial, true)
       : dp.compute_frame_reference(boxes, offsets, atom.type, atom.position_per_atom,
       atom.potential_per_atom, atom.force_per_atom, atom.virial_per_atom);
     if (!ok) PRINT_INPUT_ERROR("DeePMD cannot evaluate the requested transport batch backend.");
   };
-  // Keep atomic_virial stable across steps for batched HAC so DeePMD's CUDA
-  // GraphReplay does not release and re-capture on every sample_interval.
-  const bool keep_virial = s.hnemd || (s.batch && sample_interval > 0);
+  // The default single-graph path keeps atomic_virial stable across steps.
+  const bool keep_virial = s.hnemd || (s.batch && sample_interval > 0 && !use_dual_graph);
   compute(keep_virial);
   measure.setup_force(s.dt, integrate, groups, atom, box, force);
   static bool diagnostics_started = false;
@@ -266,6 +277,10 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   if (diagnostics) std::fclose(diagnostics);
   printf("transport batch: %s, %d lanes, %lld dispatches, %lld model calls, step loop %.6g s.\n",
     s.batch ? "DP batch" : "DP reference", count, calls, s.batch ? calls : calls*count, loop_seconds);
+  if (s.dual_graph)
+    printf("dp_dual_graph: %s, %lld atomic-virial and %lld without-atomic-virial calls.\n",
+      use_dual_graph ? "enabled" : (sample_interval == 1 ? "not needed (interval 1)" : "unavailable"),
+      atomic_calls, calls - atomic_calls);
 }
 #endif
 } // namespace
@@ -339,6 +354,11 @@ bool execute_transport_batch(const RunInput& input)
         PRINT_INPUT_ERROR("Use hac_terms on|off once in nve_batch.");
       s.hac_terms_seen = true;
       s.hac_terms = t[1] == "on";
+    } else if (t[0] == "dp_dual_graph") {
+      if (s.hnemd || s.dual_graph_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use dp_dual_graph on|off once in nve_batch.");
+      s.dual_graph_seen = true;
+      s.dual_graph = t[1] == "on";
     } else if (t[0] == "batch_diagnostics_interval") {
       if (s.diagnostics_interval >= 0 || t.size() != 2)
         PRINT_INPUT_ERROR("Use batch_diagnostics_interval <nonnegative integer> once.");
@@ -361,6 +381,8 @@ bool execute_transport_batch(const RunInput& input)
   }
   if (s.potential.empty() || s.ensemble.empty() || !ran)
     PRINT_INPUT_ERROR("Transport batch requires a potential, ensemble and run.");
+  if (s.dual_graph && !s.batch)
+    PRINT_INPUT_ERROR("dp_dual_graph on requires dp_batch on.");
   if (s.hnemd) {
     if ((!s.warmup.empty() && (s.source != "current" || warmup_runs != 1 || warmup_ensembles != 1)) ||
         (s.warmup.empty() && s.source == "current"))

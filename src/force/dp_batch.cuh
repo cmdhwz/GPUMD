@@ -557,12 +557,11 @@ __global__ void dp_build_source_order_device(
 }
 
 __global__ void dp_fill_canonical_guards_device(
-  const int64_t* __restrict__ edge_total, int* prev_ne, int storage, bool full_reset,
+  const int64_t* __restrict__ edge_total, int storage,
   int* source, float* edge_vec, int64_t* source_order, int* sync_flags)
 {
   const int begin = static_cast<int>(edge_total[0]);
-  const int end = full_reset ? storage : (prev_ne[0] < storage ? prev_ne[0] : storage);
-  for (int edge = begin + blockIdx.x * blockDim.x + threadIdx.x; edge < end;
+  for (int edge = begin + blockIdx.x * blockDim.x + threadIdx.x; edge < storage;
        edge += blockDim.x * gridDim.x) {
     source[edge] = 0;
     edge_vec[static_cast<size_t>(edge) * 3] = 0.0f;
@@ -571,7 +570,6 @@ __global__ void dp_fill_canonical_guards_device(
     if (source_order) source_order[edge] = static_cast<int64_t>(edge);
   }
   if (blockIdx.x == 0 && threadIdx.x == 0) {
-    prev_ne[0] = begin;
     if (sync_flags) {
       sync_flags[0] = 0;
       sync_flags[1] = 0;
@@ -980,8 +978,6 @@ bool DP::compute_frame_batch(
    batch_cand_valid_ = false;
    batch_cand_cells_ready_ = false;
    batch_cand_storage_ = 0;
-   batch_guards_init_ = false;
-   batch_guards_has_src_order_ = false;
    batch_model_type_src_ = nullptr;
  }
  if(batch_excluded.size()==0) {
@@ -1023,7 +1019,7 @@ bool DP::compute_frame_batch(
    dp_grow(batch_pos_ref, size_t(n) * 3);
    dp_grow(batch_cand_counts, n); dp_grow(batch_cand_offsets, n + 1);
    dp_grow(batch_counts32, n); dp_grow(batch_edge_offsets32, n);
-   dp_grow(batch_need_rebuild, 2); dp_grow(batch_cand_total, 1); dp_grow(batch_prev_ne, 1);
+   dp_grow(batch_need_rebuild, 2); dp_grow(batch_cand_total, 1);
    dp_grow(batch_atom_frame, n);
    dp_grow(batch_thick_grids, nf);
    if (!batch_rebuild_host_) {
@@ -1374,16 +1370,8 @@ bool DP::compute_frame_batch(
        const size_t desired = ((cnt + extra + quantum - 1) / quantum) * quantum;
        const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max() / 3);
        batch_cand_storage_ = static_cast<int>(desired <= limit ? desired : cnt);
-       batch_guards_init_ = false;
-       batch_guards_has_src_order_ = false;
      }
      const int storage = batch_cand_storage_;
-     if (batch_source.size() < static_cast<size_t>(storage) ||
-         batch_edge_vec.size() < static_cast<size_t>(storage) * 3 ||
-         (need_source_csr && canonical_source_order_.size() < static_cast<size_t>(storage))) {
-       batch_guards_init_ = false;
-       batch_guards_has_src_order_ = false;
-     }
      dp_grow(batch_source, storage);
      if (need_source_csr) dp_grow(canonical_source_order_, storage);
      dp_grow(batch_edge_vec, size_t(storage) * 3);
@@ -1478,18 +1466,13 @@ bool DP::compute_frame_batch(
          batch_edge_total.data(), batch_source.data(), batch_src_count.data(), canonical_source_order_.data());
        GPU_CHECK_KERNEL
      }
-     const bool full_guard_reset = !batch_guards_init_ || (need_source_csr && !batch_guards_has_src_order_);
-     const int guard_grid = full_guard_reset
-       ? std::min((storage + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE, 256)
-       : 32;
+     const int guard_grid = std::min((storage + BLOCK_SIZE_FORCE - 1) / BLOCK_SIZE_FORCE, 256);
      dp_fill_canonical_guards_device<<<guard_grid, BLOCK_SIZE_FORCE>>>(
-       batch_edge_total.data(), batch_prev_ne.data(), storage, full_guard_reset,
+       batch_edge_total.data(), storage,
        batch_source.data(), batch_edge_vec.data(),
        need_source_csr ? canonical_source_order_.data() : nullptr,
        batch_need_rebuild.data());
      GPU_CHECK_KERNEL
-     batch_guards_init_ = true;
-     if (need_source_csr) batch_guards_has_src_order_ = true;
      const std::int64_t* src_rows_ptr =
        need_source_csr ? (direct_src_order ? batch_dest_rows.data() : batch_source_rows.data()) : nullptr;
      begin_canonical_graph();

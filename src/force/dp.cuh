@@ -82,8 +82,6 @@ public:
     batch_cand_valid_ = false;
     batch_cand_cells_ready_ = false;
     batch_cand_storage_ = 0;
-    batch_guards_init_ = false;
-    batch_guards_has_src_order_ = false;
     batch_cand_boxes_cache_.clear();
   }
   // fixed_geometry requires immutable device boxes until the cache is reset.
@@ -93,6 +91,14 @@ public:
   bool compute_frame_reference(const std::vector<Box>&, const std::vector<int>&,
     const GPU_Vector<int>&, const GPU_Vector<double>&, GPU_Vector<double>&,
     GPU_Vector<double>&, GPU_Vector<double>&);
+  bool supports_atomic_virial() const { return deep_pot.supports_atomic_virial(); }
+  bool enable_batch_dual_graph() {
+#ifdef DEEPMD_HAS_BATCH_DUAL_GRAPH
+    return deep_pot.enable_batch_dual_graph();
+#else
+    return false;
+#endif
+  }
   void set_frame_virial_requested(bool requested) {
     frame_virial_requested_ = requested;
     frame_virial_frames_ = 0;
@@ -118,7 +124,7 @@ protected:
   GPU_Vector<int> batch_cand_counts, batch_cand_offsets, batch_cand_j;
   GPU_Vector<std::int64_t> batch_cand_abc;
   GPU_Vector<int> batch_counts32, batch_edge_offsets32;
-  GPU_Vector<int> batch_need_rebuild, batch_cand_total, batch_prev_ne;
+  GPU_Vector<int> batch_need_rebuild, batch_cand_total;
   // Thick-box contiguous cell-sorted buffers & AoS float4 centered wrapped positions
   GPU_Vector<float> batch_pos4;            // 4 * n floats (aligned float4)
   GPU_Vector<float> batch_sorted_pos4;     // 4 * n floats (aligned float4)
@@ -132,8 +138,6 @@ protected:
   bool batch_cand_valid_ = false;
   bool batch_excluded_symmetric_ = true;
   bool batch_cand_cells_ready_ = false;
-  bool batch_guards_init_ = false;
-  bool batch_guards_has_src_order_ = false;
   std::vector<Box> batch_cand_boxes_cache_;
   const int* batch_model_type_src_ = nullptr;
   int batch_cand_storage_ = 0;

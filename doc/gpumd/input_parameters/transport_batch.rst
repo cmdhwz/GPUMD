@@ -55,6 +55,19 @@ orderings; all correlations divide by the number of available time origins.
 The ``Nc`` unwindowed rows give lags 0 through ``Nc-1``, independent of the
 HAC output interval. Correlations use squared GPUMD internal current units,
 ``(eV Angstrom / 10.18051 fs)^2``. The file does not contain RTC.
+In CUDA DeePMD builds, double-precision FFT correlation is attempted when
+``Nc >= 4096`` and ``sampled_frames * Nc * batch_width >= 2e9``. If its
+workspace or plans cannot be allocated, calculation falls back to direct
+correlation. Other cases use direct correlation.
+
+The separate optional command ``dp_dual_graph on`` enables cached DeePMD
+energy-and-force and atomic-virial graphs for ``nve_batch``. It defaults to ``off``
+and requires ``dp_batch on``. With a HAC sampling interval greater than one,
+atomic virials are requested only on sampling steps. An unsupported DeePMD
+library prints a warning and retains the existing every-step virial path. At
+interval one the existing path is used. Explicit ``on`` reports the selected
+path and call counts for each wave. This requires a compatible newer DeePMD
+backend and uses additional GPU memory for the second graph.
 
 The optional ``batch_diagnostics_interval <nonnegative integer>`` command may
 appear once in the production block, before ``run``. If omitted, NVE reports
