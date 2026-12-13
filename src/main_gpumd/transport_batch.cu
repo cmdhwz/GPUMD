@@ -30,7 +30,7 @@
 namespace {
 using Tokens = std::vector<std::string>;
 struct Settings {
-  bool hnemd = false, batch = true;
+  bool hnemd = false, batch = true, hac_terms = false, hac_terms_seen = false;
   int width = 1, steps = 0, diagnostics_interval = -1;
   double temperature = 0, dt = 1.0 / TIME_UNIT_CONVERSION;
   std::string source, temperature_text;
@@ -145,7 +145,7 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   std::vector<Group> groups;
   GPU_Vector<double> thermo;
   allocate_memory_gpu(groups, atom, thermo);
-  Integrate integrate;
+  Integrate integrate{};
   Force force;
   Measure measure;
   Tokens ensemble = s.ensemble;
@@ -154,13 +154,16 @@ void run_wave(const Settings& s, const RunInput& input, DP& dp,
   for (const auto& tokens : s.measurements)
     if (!measure.parse_action(tokens, ntypes, integrate, groups, atom, box, force, s.potential[1]))
       PRINT_INPUT_ERROR("Unsupported transport batch measurement.");
-  integrate.initialize(s.dt, atom, box, groups);
-  measure.pre_run(s.steps, s.dt, integrate, groups, atom, box, force);
   int sample_interval = 0;
   for (const auto& action : measure.get_actions()) {
     auto* hac = dynamic_cast<HAC*>(action.get());
-    if (hac && hac->compute) sample_interval = hac->sample_interval;
+    if (hac) {
+      hac->set_batch_terms(s.hac_terms);
+      if (hac->compute) sample_interval = hac->sample_interval;
+    }
   }
+  integrate.initialize(s.dt, atom, box, groups);
+  measure.pre_run(s.steps, s.dt, integrate, groups, atom, box, force);
   long long calls = 0;
   auto compute = [&](bool atomic_virial) {
     ++calls;
@@ -331,6 +334,11 @@ bool execute_transport_batch(const RunInput& input)
         PRINT_INPUT_ERROR("Use dp_batch on|off once.");
       dp_seen = true;
       s.batch = t[1] == "on";
+    } else if (t[0] == "hac_terms") {
+      if (s.hnemd || s.hac_terms_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use hac_terms on|off once in nve_batch.");
+      s.hac_terms_seen = true;
+      s.hac_terms = t[1] == "on";
     } else if (t[0] == "batch_diagnostics_interval") {
       if (s.diagnostics_interval >= 0 || t.size() != 2)
         PRINT_INPUT_ERROR("Use batch_diagnostics_interval <nonnegative integer> once.");
@@ -476,6 +484,8 @@ bool execute_transport_batch(const RunInput& input)
       }
       if (output.size() > 255 || duplicate)
         output = "hac_index_" + std::to_string(files.size()) + ".out";
+      if (s.hac_terms && output.size() + 6 > 255)
+        PRINT_INPUT_ERROR("HAC terms output filename is too long.");
       files.push_back(s.source + "/" + name);
       outputs.push_back(output);
     }

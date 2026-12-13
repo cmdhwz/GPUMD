@@ -26,6 +26,7 @@ public:
   HAC(const std::vector<std::string>& tokens);
 
   void set_qnep_full_a(const bool enabled) { qnep_full_a_ = enabled; }
+  void set_batch_terms(const bool enabled) { batch_terms_ = enabled; }
 
   bool centroid_force_source_is_immediate() const
   {
@@ -100,6 +101,8 @@ private:
   static constexpr int deferred_centroid_chunk_size_ = 32;
 
   GPU_Vector<double> heat_all;
+  bool batch_terms_ = false;
+  GPU_Vector<double> batch_ku_;
   GPU_Vector<double> heat_all_by_type_;
   GPU_Vector<double> heat_all_by_type_electro_;
   GPU_Vector<double> centroid_potential_per_atom_;

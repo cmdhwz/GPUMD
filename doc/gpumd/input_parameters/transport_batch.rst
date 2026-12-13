@@ -33,6 +33,29 @@ names produce ``hac_file_<name>.out``. The final wave can be smaller than the
 requested width. ``batch_diagnostics.out`` reports each lane's initial center
 of mass velocity and NVE energy drift.
 
+For each trajectory HAC uses the virial-velocity heat current, excluding
+convective terms. The reference temperature is used only to normalize the
+running thermal conductivity (RTC). It does not control the NVE temperature.
+Each output has the same 11 columns as ``hac.out``. The time is the mean lag
+of each output window, including a final incomplete window. Nonzero optional
+``compute_hac`` flags are unsupported in this batch mode.
+
+Add ``hac_terms on`` before ``run`` to write an additional file for each
+trajectory, named like its HAC file with the prefix ``hac_terms_``. The default
+is ``off``. This command is available only for ``nve_batch``::
+
+  hac_terms on
+
+The file contains correlations of kinetic convective current K, potential
+convective current U, and virial current W. No mean or convective contribution
+is subtracted. Its header states the reference temperature, volume, sample
+interval and columns. The 19 columns are time in ps followed by x, y, z for
+each of KK, UU, WW, KU, KW and UW, in that order. Cross terms sum both time
+orderings; all correlations divide by the number of available time origins.
+The ``Nc`` unwindowed rows give lags 0 through ``Nc-1``, independent of the
+HAC output interval. Correlations use squared GPUMD internal current units,
+``(eV Angstrom / 10.18051 fs)^2``. The file does not contain RTC.
+
 The optional ``batch_diagnostics_interval <nonnegative integer>`` command may
 appear once in the production block, before ``run``. If omitted, NVE reports
 energy at step 0 and at up to 10 progress milestones per wave. For example,
