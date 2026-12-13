@@ -22,6 +22,7 @@ Calculate the heat current autocorrelation (HAC) function.
 #include "utilities/common.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
+#include <algorithm>
 #include <vector>
 #include <cstdio>
 
@@ -254,6 +255,55 @@ static void find_rtc(const int Nc, const double factor, const double* hac, doubl
   }
 }
 
+// One real trajectory. WW comes from the existing in/out HAC; the other
+// five terms are stored in (term, direction, lag) order.
+static void write_hac_terms(
+  FILE* file, int nc, int window, double dt_ps, double temperature, double volume,
+  const double* hac, const double* terms)
+{
+  const bool compressed = window > 1 && nc > 1;
+  fprintf(file, "# hac_terms_version %d\n# temperature_K %.17g\n# volume_A3 %.17g\n"
+    "# sample_dt_ps %.17g\n# n_lags %d\n", compressed ? 2 : 1, temperature, volume, dt_ps, nc);
+  if (compressed) {
+    const int rows = 1 + (nc - 2) / window;
+    const int last_width = nc - 1 - (rows - 1) * window;
+    fprintf(file, "# integration trapezoid_mean\n# time_axis right_edge\n"
+      "# window_intervals %d\n# last_window_intervals %d\n# n_windows %d\n",
+      window, last_width, rows);
+  }
+  fprintf(file, "# columns time_ps KK_x KK_y KK_z UU_x UU_y UU_z WW_x WW_y WW_z "
+    "KU_x KU_y KU_z KW_x KW_y KW_z UW_x UW_y UW_z\n");
+
+  // Adjacent windows share a half-weight endpoint. Version 1 writes raw
+  // samples, including lag zero, unchanged.
+  for (int left = 0; left < (compressed ? nc - 1 : nc);) {
+    const int width = compressed ? std::min(window, nc - 1 - left) : 0;
+    const int right = left + width;
+    fprintf(file, "%.17e", right * dt_ps);
+    for (int group = 0; group < 6; ++group) {
+      for (int dir = 0; dir < 3; ++dir) {
+        const auto value = [&](int lag) {
+          if (group == 2) {
+            const size_t offset = size_t(2 * dir) * nc + lag;
+            return dir < 2 ? hac[offset] + hac[offset + nc] : hac[offset];
+          }
+          const int term = group < 2 ? group : group - 1;
+          return terms[size_t(3 * term + dir) * nc + lag];
+        };
+        double mean = value(left);
+        if (compressed) {
+          mean = 0.5 * (mean + value(right));
+          for (int lag = left + 1; lag < right; ++lag) mean += value(lag);
+          mean /= width;
+        }
+        fprintf(file, " %.17e", mean);
+      }
+    }
+    fprintf(file, "\n");
+    left = compressed ? right : left + 1;
+  }
+}
+
 // Calculate HAC (heat current auto-correlation function)
 // and RTC (running thermal conductivity)
 void HAC::post_run(
@@ -338,26 +388,8 @@ void HAC::post_run(
     if (hac_terms) {
       const std::string terms_filename = "hac_terms_" + filename.substr(4);
       FILE* term_file = my_fopen(terms_filename.c_str(), "w");
-      fprintf(term_file, "# hac_terms_version 1\n# temperature_K %.17g\n# volume_A3 %.17g\n"
-        "# sample_dt_ps %.17g\n# n_lags %d\n"
-        "# columns time_ps KK_x KK_y KK_z UU_x UU_y UU_z WW_x WW_y WW_z KU_x KU_y KU_z KW_x KW_y KW_z UW_x UW_y UW_z\n",
-        temperature, box.get_volume(), dt_in_ps, Nc);
-      for (int lag = 0; lag < Nc; ++lag) {
-        fprintf(term_file, "%.17e", lag * dt_in_ps);
-        for (int group = 0; group < 6; ++group) for (int dir = 0; dir < 3; ++dir) {
-          double value;
-          if (group == 2) {
-            const int w = dir == 0 ? 0 : (dir == 1 ? 2 : 4);
-            value = hac_cpu[size_t(w) * Nc + lag];
-            if (dir < 2) value += hac_cpu[size_t(w + 1) * Nc + lag];
-          } else {
-            const int term = group < 2 ? group : group - 1;
-            value = terms[((size_t(lane) * 5 + term) * 3 + dir) * Nc + lag];
-          }
-          fprintf(term_file, " %.17e", value);
-        }
-        fprintf(term_file, "\n");
-      }
+      write_hac_terms(term_file, Nc, output_interval, dt_in_ps, temperature, box.get_volume(),
+        hac_cpu, terms.data() + size_t(lane) * 15 * Nc);
       const bool terms_failed = ferror(term_file) != 0;
       if (fclose(term_file) != 0 || terms_failed) PRINT_INPUT_ERROR("Failed to write HAC terms output.");
     }

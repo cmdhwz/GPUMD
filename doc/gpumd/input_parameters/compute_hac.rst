@@ -65,10 +65,37 @@ Separate heat currents in NVE batches
 
 ``hac_terms`` is optional and defaults to ``off``. It is available with ``nve_batch`` for both ``wpe`` and ``native``.
 Each completed batch writes one additional ``hac_terms_*.out`` per real trajectory, keeping the usual 11-column files unchanged.
-The header records the version, reference temperature (K), volume (angstrom cubed), sampling time (ps), lag count and column names.
-The first column is the lag in ps starting at zero. The remaining columns contain
-``KK UU WW KU KW UW`` in that order, each with x, y and z components in :math:`\mathrm{eV}^3/\mathrm{amu}`.
-All lags are kept regardless of the output interval. No conductivity is written to this file.
+The header records the reference temperature (K), volume (angstrom cubed),
+raw sampling interval in ps (``sample_dt_ps``), and original lag count (``n_lags``).
+The 18 columns after time contain ``KK UU WW KU KW UW`` in that order, each
+with x, y and z components in :math:`\mathrm{eV}^3/\mathrm{amu}`.
+No conductivity is written to this file.
+
+* For an output interval of 1 or a single lag, version 1 stores every
+  sample starting at zero. Older version 1 files also use this convention,
+  regardless of the original output interval.
+* For an output interval :math:`m>1` and at least two lags, version 2
+  groups consecutive **integration intervals** into windows. Each row
+  gives the right endpoint :math:`b\Delta t` and, for each component,
+  the trapezoidal mean over :math:`w=b-a` intervals,
+
+  .. math::
+
+     \bar C_{a,b} = \frac{C_a/2+\sum_{i=a+1}^{b-1} C_i+C_b/2}{w}.
+
+  Start at :math:`a=0` and reuse each right endpoint as the next left
+  endpoint. The header gives ``integration trapezoid_mean``,
+  ``time_axis right_edge``, ``window_intervals``, ``n_windows`` and
+  ``last_window_intervals``. The example above gives 4000 windows,
+  with 9 intervals in the final window. The first output time is 0.01 ps
+  and the last is 39.999 ps.
+
+  Accumulate :math:`w\Delta t\,\bar C_{a,b}` from the first row onward.
+  This recovers the full-resolution trapezoidal integral at each right
+  endpoint up to roundoff. Applying a second trapezoidal rule to these
+  means would give incorrect weights. A time cutoff retains complete
+  windows only. Statistics over the saved endpoints can differ from
+  averages over all raw lags. Use interval 1 for the original waveform.
 
 K and U are the sums of atomic velocity times kinetic and potential energy, respectively.
 W is the usual virial heat current with the in-plane and out-of-plane parts combined.
