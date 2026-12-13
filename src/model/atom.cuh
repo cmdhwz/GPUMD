@@ -14,6 +14,7 @@
 */
 
 #pragma once
+#include "model/hnemd_lane.cuh"
 #include "utilities/gpu_vector.cuh"
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@ class Atom
 public:
   int number_of_atoms = 0;
   std::vector<std::string> batch_outputs;
+  std::vector<HnemdLane> hnemd_lanes;
   std::vector<int> cpu_type;
   std::vector<int> cpu_type_size;
   std::vector<double> cpu_mass;

@@ -28,4 +28,6 @@ void apply_hnemd_force(
   GPU_Vector<double>& force_sum,
   const int lane_count = 1,
   const Box* batch_box = nullptr,
-  const int batch_blocks = 0);
+  const int batch_blocks = 0,
+  const double* lane_fields = nullptr,
+  const int* lane_axes = nullptr);

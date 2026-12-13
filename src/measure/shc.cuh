@@ -21,6 +21,7 @@
 #else
 #include <cublas_v2.h>
 #endif
+#include <memory>
 class Group;
 
 class SHC : public Action
@@ -37,6 +38,7 @@ public:
   double max_omega;      // maximum angular frequency
 
   SHC(const std::vector<std::string>& tokens, const std::vector<Group>& group);
+  ~SHC();
   
   virtual void pre_run(
     const int number_of_steps,
@@ -74,17 +76,15 @@ public:
   void average_k();
 
 private:
+  struct LaneGroup;
+  std::vector<std::unique_ptr<LaneGroup>> lane_groups;
+  void pre_run_lanes(int steps, Atom& atom, Box& box);
+  void step_lanes(int step, Atom& atom);
+  void flush_lane_group(LaneGroup& g);
+  void post_run_lanes(Atom& atom, Box& box, double dt);
   bool batch = false;
-  std::vector<int> lane_offsets;
-  int max_lane_size = 0;
-  bool blocked = false;
-  bool equal_lanes = false;
-  int block_pending = 0;
-  int block_last_sample = 0;
-  int history_frames = 0;
-  gpublasHandle_t blas_handle;
-  GPU_Vector<float> stress_history, velocity_history, block_products;
-  void flush_block();
+  bool blas_created = false;
+  gpublasHandle_t blas_handle = {};
   int num_time_origins;                        // number of time origins for ensemble average
   int group_size;                              // number of atoms in group_id
   GPU_Vector<double> vx, vy, vz;               // Nc frames of velocity data

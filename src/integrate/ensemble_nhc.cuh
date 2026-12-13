@@ -119,7 +119,7 @@ private:
   GPU_Vector<double> batch_mas_nhc_;
   GPU_Vector<double> batch_kinetic_parts_;
   GPU_Vector<double> batch_factors_;
-  void thermostat_batch(const double time_step, Atom& atom, const Box& box);
+  void thermostat_batch(const double time_step, Atom& atom, const Box& box, bool first);
 
   void parse(
     const std::vector<std::string>& tokens, const std::vector<Group>& group);

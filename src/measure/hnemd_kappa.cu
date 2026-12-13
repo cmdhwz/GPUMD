@@ -46,7 +46,6 @@ void HNEMD::pre_run(
   if (!compute)
     return;
   if (box.hnemd_batch) {
-    fe = fe_x; // The batch input supplies one positive magnitude for all three axes.
     int max_atoms = 0;
     for (int lane = 0; lane < box.batch_count; ++lane) {
       int n = get_lane_size_host(box, lane, atom.number_of_atoms);
@@ -57,7 +56,35 @@ void HNEMD::pre_run(
     heat_all.resize(box.batch_count * NUM_OF_HEAT_COMPONENTS);
     heat_blocks_.resize(box.batch_count * NUM_OF_HEAT_COMPONENTS * blocks);
     force_sum_.resize(3 * box.batch_count * (1 + blocks));
-    printf("HNEMD drives +x, +y, +z at %g /A; appending to kappa_x.out, kappa_y.out, kappa_z.out.\n", fe);
+    if (!atom.hnemd_lanes.empty()) {
+      std::vector<double> fields(box.batch_count);
+      std::vector<int> axes(box.batch_count);
+      std::vector<int> intervals(box.batch_count);
+      lane_magnitudes_.resize(box.batch_count);
+      next_output_ = 0;
+      uniform_interval_ = atom.hnemd_lanes[0].output_interval;
+      for (int lane = 0; lane < box.batch_count; ++lane) {
+        const auto& settings = atom.hnemd_lanes[lane];
+        axes[lane] = settings.fe_x != 0.0 ? 0 : (settings.fe_y != 0.0 ? 1 : 2);
+        fields[lane] = axes[lane] == 0 ? settings.fe_x : (axes[lane] == 1 ? settings.fe_y : settings.fe_z);
+        lane_magnitudes_[lane] = fabs(fields[lane]);
+        intervals[lane] = settings.output_interval;
+        if (intervals[lane] != uniform_interval_) uniform_interval_ = 0;
+        if (intervals[lane] <= number_of_steps && (next_output_ == 0 || intervals[lane] < next_output_))
+          next_output_ = intervals[lane];
+      }
+      lane_fields_.resize(fields.size());
+      lane_fields_.copy_from_host(fields.data());
+      lane_axes_.resize(axes.size());
+      lane_axes_.copy_from_host(axes.data());
+      if (!uniform_interval_) {
+        lane_intervals_.resize(intervals.size());
+        lane_intervals_.copy_from_host(intervals.data());
+      }
+    } else {
+      fe = fe_x; // The legacy batch input supplies one positive magnitude for all three axes.
+      printf("HNEMD drives +x, +y, +z at %g /A; appending to kappa_x.out, kappa_y.out, kappa_z.out.\n", fe);
+    }
   } else {
     heat_all.resize(NUM_OF_HEAT_COMPONENTS * output_interval);
     atom.heat_per_atom.resize(atom.number_of_atoms * 5);
@@ -95,7 +122,9 @@ void HNEMD::post_force(
     force_sum_,
     box.hnemd_batch ? box.batch_count : 1,
     box.hnemd_batch ? &box : nullptr,
-    box.hnemd_batch ? batch_blocks_ : 0);
+    box.hnemd_batch ? batch_blocks_ : 0,
+    atom.hnemd_lanes.empty() ? nullptr : lane_fields_.data(),
+    atom.hnemd_lanes.empty() ? nullptr : lane_axes_.data());
 }
 
 static __global__ void
@@ -129,7 +158,7 @@ gpu_sum_heat(const int N, const int step, const double* g_heat, double* g_heat_s
 }
 
 static __global__ void gpu_batch_heat_blocks(
-  int N, Box box, int blocks, bool first_sample,
+  int N, Box box, int blocks, int step, bool first_sample, const int* intervals,
   const double* virial, const double* velocity, double* partial)
 {
   int lane = blockIdx.y;
@@ -157,9 +186,10 @@ static __global__ void gpu_batch_heat_blocks(
   }
   if (threadIdx.x == 0) {
     // Each block owns its window sums; the first step replaces the preceding window.
+    const bool first = intervals ? step % intervals[lane] == 0 : first_sample;
     for (int c = 0; c < 5; ++c) {
       const int index = (lane * 5 + c) * blocks + blockIdx.x;
-      partial[index] = first_sample ? values[c][0] : partial[index] + values[c][0];
+      partial[index] = first ? values[c][0] : partial[index] + values[c][0];
     }
   }
 }
@@ -196,6 +226,7 @@ void HNEMD::end_of_step(
   if (!compute)
     return;
   const int output_flag = ((step + 1) % output_interval == 0);
+  const int absolute_step = step;
   step %= output_interval;
 
   const int N = atom.number_of_atoms;
@@ -203,16 +234,27 @@ void HNEMD::end_of_step(
   if (box.hnemd_batch) {
     const int blocks = batch_blocks_;
     gpu_batch_heat_blocks<<<dim3(blocks, box.batch_count), 128>>>(
-      N, box, blocks, step == 0, atom.virial_per_atom.data(), atom.velocity_per_atom.data(), heat_blocks_.data());
+      N, box, blocks, absolute_step,
+      (atom.hnemd_lanes.empty() || uniform_interval_) &&
+        absolute_step % (atom.hnemd_lanes.empty() ? output_interval : uniform_interval_) == 0,
+      !atom.hnemd_lanes.empty() && !uniform_interval_ ? lane_intervals_.data() : nullptr,
+      atom.virial_per_atom.data(), atom.velocity_per_atom.data(), heat_blocks_.data());
     GPU_CHECK_KERNEL
-    if (output_flag) {
+    if (atom.hnemd_lanes.empty() ? output_flag : absolute_step + 1 == next_output_) {
       gpu_sum_batch_heat_window<<<NUM_OF_HEAT_COMPONENTS * box.batch_count, 128>>>(blocks, heat_blocks_.data(), heat_all.data());
       GPU_CHECK_KERNEL
       std::vector<double> heat_cpu(box.batch_count * NUM_OF_HEAT_COMPONENTS);
       heat_all.copy_to_host(heat_cpu.data());
       for (int lane = 0; lane < box.batch_count; ++lane) {
-        const double factor = KAPPA_UNIT_CONVERSION / output_interval /
-          (get_lane_box_host(box, lane).get_volume() * temperature * fe);
+        int interval = output_interval;
+        double magnitude = fe;
+        if (!atom.hnemd_lanes.empty()) {
+          interval = atom.hnemd_lanes[lane].output_interval;
+          if ((absolute_step + 1) % interval != 0) continue;
+          magnitude = lane_magnitudes_[lane];
+        }
+        const double factor = KAPPA_UNIT_CONVERSION / interval /
+          (get_lane_box_host(box, lane).get_volume() * temperature * magnitude);
         const std::string filename = hnemd_output_path(atom.batch_outputs[lane], "kappa");
         FILE* fid = my_fopen(filename.c_str(), "a");
         for (int n = 0; n < NUM_OF_HEAT_COMPONENTS; ++n) {
@@ -221,6 +263,15 @@ void HNEMD::end_of_step(
         fprintf(fid, "\n");
         int write_error = ferror(fid);
         if (fclose(fid) != 0 || write_error) PRINT_INPUT_ERROR("Cannot write HNEMD output file.\n");
+      }
+      if (!atom.hnemd_lanes.empty()) {
+        next_output_ = 0;
+        for (const auto& settings : atom.hnemd_lanes) {
+          const int remaining = number_of_steps - (absolute_step + 1);
+          const int delta = settings.output_interval - (absolute_step + 1) % settings.output_interval;
+          if (delta <= remaining && (next_output_ == 0 || absolute_step + 1 + delta < next_output_))
+            next_output_ = absolute_step + 1 + delta;
+        }
       }
     }
     return;

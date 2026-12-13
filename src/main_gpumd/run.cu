@@ -295,9 +295,13 @@ bool Run::same_wpe_binding(int a, int b) const
                atom.cpu_type.begin() + nvt_lane_offsets_[b]);
 }
 
-Run::Run(const RunInput& run_input, const Run& warmup, const std::vector<int>& source_lanes,
-         const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch)
+Run::Run(const Run& warmup, const std::vector<int>& source_lanes,
+          const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch,
+          const std::vector<HnemdLane>& lanes)
 {
+  if (!lanes.empty() && lanes.size() != source_lanes.size())
+    PRINT_INPUT_ERROR("HNEMD lane settings do not match the warmup mapping.");
+  atom.hnemd_lanes = lanes;
   if (!warmup.nvt_batch_ || source_lanes.empty() || source_lanes.size() != batch_outputs.size())
     PRINT_INPUT_ERROR("Invalid HNEMD warmup handoff.");
   const int first = source_lanes.front();
@@ -391,7 +395,6 @@ Run::Run(const RunInput& run_input, const Run& warmup, const std::vector<int>& s
   force.set_nve_batch_native(native_batch);
 #endif
   integrate.set_batch_temperature(batch_temperature);
-  first_potential_filename_ = get_first_potential_filename(run_input);
   allocate_memory_gpu(group, atom, thermo, false);
   GPU_Vector<int> sources_gpu(source_lanes.size());
   sources_gpu.copy_from_host(source_lanes.data());
@@ -400,6 +403,11 @@ Run::Run(const RunInput& run_input, const Run& warmup, const std::vector<int>& s
     nvt_lane_offsets_gpu_.data(), warmup.atom.position_per_atom.data(),
     warmup.atom.velocity_per_atom.data(), atom.position_per_atom.data(), atom.velocity_per_atom.data());
   GPU_CHECK_KERNEL
+}
+
+void Run::run_hnemd(const RunInput& run_input)
+{
+  first_potential_filename_ = get_first_potential_filename(run_input);
   execute_run_in(run_input);
 }
 

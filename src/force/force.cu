@@ -371,7 +371,7 @@ void Force::wpe_process_command(
       if (box.hnemd_batch) {
         batch_reference_stage_.ensemble_name = "nvt_nhc";
         // The queue supplies conservative forces and atomic virials only.
-        // GPUMD applies the three external fields after the queue completes.
+        // GPUMD applies each lane's external field after the queue completes.
         stage.facts &= ~static_cast<uint64_t>(WPE_STAGE_HAS_HNEMD);
       } else if (!box.npt_batch) {
         batch_reference_stage_.ensemble_name = nvt_batch_boxes_.empty() ? "nve" : "nvt_lan";
@@ -392,7 +392,7 @@ void Force::wpe_process_command(
       if (need_atom_virial)
         stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       if (box.hnemd_batch)
-        printf("Experimental WPE hnemd_batch: x, y, z drives using %d WPE force lanes (%d driven trajectories).\n",
+        printf("Experimental WPE hnemd_batch: using %d WPE force lanes (%d driven trajectories).\n",
                wpe_batch_request_count_, box.batch_count);
       else if (box.npt_batch)
         printf("npt_batch: single trajectory using the WPE dynamic library.\n");
@@ -407,7 +407,7 @@ void Force::wpe_process_command(
     }
     gpumd_wpe_activate_stage(potentials, stage);
     if (box.batch_mode) {
-      if (box.batch_count == 1 && nvt_batch_boxes_.empty())
+      if (box.batch_count == 1 && !box.hnemd_batch && nvt_batch_boxes_.empty())
         printf("Experimental WPE nve_batch: one independent NVE trajectory using ordinary WPE force evaluation.\n");
     }
   }
@@ -843,7 +843,7 @@ void Force::compute_wpe_batch(
   GPU_Vector<double>& pe, GPU_Vector<double>& force, GPU_Vector<double>& virial)
 {
   const int total = type.size(), n = total / box.batch_count;
-  if (box.batch_count == 1 && (!nvt_batch_boxes_.empty() || !wpe_queue_buffers_.lanes.empty())) {
+  if (box.batch_count == 1 && (box.hnemd_batch || !nvt_batch_boxes_.empty() || !wpe_queue_buffers_.lanes.empty())) {
     Box lane_box = box.batch_boxes_host ? box.batch_boxes_host[0] :
       (nvt_batch_boxes_.empty() ? box : nvt_batch_boxes_[0]);
     potentials[0]->compute(lane_box, type, position, pe, force, virial);

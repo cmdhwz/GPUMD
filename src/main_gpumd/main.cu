@@ -27,6 +27,10 @@
 #include <cerrno>
 #include <regex>
 #include <fstream>
+#include <iomanip>
+#include <map>
+#include <memory>
+#include <sstream>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -657,7 +661,28 @@ static bool execute_nve_batch(const RunInput& input)
   return true;
 }
 
-static double validate_hnemd_stage(const RunInput& batch_input, bool native_backend)
+static void parse_lane_drive(const std::vector<std::string>& t, size_t i, HnemdLane& lane)
+{
+  if (t.size() != i + 4 || !is_valid_int(t[i], &lane.output_interval) || lane.output_interval <= 0 ||
+      !is_valid_real(t[i+1], &lane.fe_x) || !is_valid_real(t[i+2], &lane.fe_y) ||
+      !is_valid_real(t[i+3], &lane.fe_z) || !std::isfinite(lane.fe_x) ||
+      !std::isfinite(lane.fe_y) || !std::isfinite(lane.fe_z) ||
+      (lane.fe_x != 0) + (lane.fe_y != 0) + (lane.fe_z != 0) != 1)
+    PRINT_INPUT_ERROR("Single-direction HNEMD requires a positive output interval and exactly one nonzero field component.");
+}
+
+static void parse_lane_shc(const std::vector<std::string>& t, size_t i, HnemdLane& lane)
+{
+  if (t.size() != i + 5 || !is_valid_int(t[i], &lane.sample_interval) ||
+      lane.sample_interval < 1 || lane.sample_interval > 50 ||
+      !is_valid_int(t[i+1], &lane.Nc) || lane.Nc < 100 || lane.Nc > 1000 ||
+      !is_valid_int(t[i+2], &lane.shc_direction) || lane.shc_direction < 0 || lane.shc_direction > 2 ||
+      !is_valid_int(t[i+3], &lane.num_omega) || lane.num_omega < 0 ||
+      !is_valid_real(t[i+4], &lane.max_omega) || !std::isfinite(lane.max_omega) || lane.max_omega <= 0)
+    PRINT_INPUT_ERROR("SHC requires interval 1-50, Nc 100-1000, direction 0-2, nonnegative frequency count and positive max_omega.");
+}
+
+static double validate_hnemd_stage(const RunInput& batch_input, bool native_backend, HnemdLane* defaults = nullptr)
 {
   int potentials = 0, ensembles = 0, runs = 0, hnemds = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
   bool has_shc = false, has_wpe_check_interval = false;
@@ -680,6 +705,10 @@ static double validate_hnemd_stage(const RunInput& batch_input, bool native_back
         PRINT_INPUT_ERROR("hnemd_batch requires ensemble nvt_nhc T T tau with T > 0 and tau >= 1.");
     } else if (t[0] == "compute_hnemd") {
       ++hnemds;
+      if (defaults) {
+        parse_lane_drive(t, 1, *defaults);
+        continue;
+      }
       int interval = 0;
       double field = 0, y = 0, z = 0;
       if (t.size() != 5 || !is_valid_int(t[1], &interval) || interval <= 0 ||
@@ -688,6 +717,11 @@ static double validate_hnemd_stage(const RunInput& batch_input, bool native_back
         PRINT_INPUT_ERROR("hnemd_batch requires compute_hnemd <positive interval> <positive F> 0 0.");
     } else if (t[0] == "compute_shc") {
       if (has_shc) PRINT_INPUT_ERROR("hnemd_batch accepts only one compute_shc per run.");
+      if (defaults) {
+        parse_lane_shc(t, 1, *defaults);
+        has_shc = true;
+        continue;
+      }
       int direction = -1;
       double omega = 0;
       if (t.size() != 6 || !is_valid_int(t[3], &direction) || direction != 0)
@@ -730,11 +764,37 @@ static double validate_hnemd_stage(const RunInput& batch_input, bool native_back
   return temperature;
 }
 
+// Measure creates one action per keyword. The action reads its per-lane values from Atom.
+static RunInput driven_input(const RunInput& input, const std::vector<HnemdLane>& lanes)
+{
+  std::vector<std::string> lines;
+  for (const auto& line : input.lines()) {
+    if (line.tokens.empty() || line.tokens[0] == "compute_shc") continue;
+    if (line.tokens[0] == "run") {
+      for (const auto& lane : lanes) {
+        if (!lane.sample_interval) continue;
+        std::ostringstream shc;
+        shc << "compute_shc " << lane.sample_interval << " " << lane.Nc << " " << lane.shc_direction
+            << " " << lane.num_omega << " " << std::setprecision(17) << lane.max_omega;
+        lines.push_back(shc.str());
+        break;
+      }
+    }
+    lines.push_back(line.raw_line);
+  }
+  return RunInput(lines);
+}
+
 static bool execute_hnemd_structure_batch(
   const RunInput& input, const RunInputLine& command, int maximum)
 {
-  if (maximum < 1 || maximum > 65535 / 3)
-    PRINT_INPUT_ERROR("hnemd_batch structure count must be in [1, 21845].");
+  const bool single = command.tokens.size() >= 4 && command.tokens[3] == "single";
+  const size_t backend_index = single ? 4 : 3;
+  if (command.tokens.size() > backend_index + 1)
+    PRINT_INPUT_ERROR("Use hnemd_batch <count> <source> [single] [wpe|native].");
+  const int directions = single ? 1 : 3;
+  if (maximum < 1 || maximum > 65535 / directions)
+    PRINT_INPUT_ERROR("hnemd_batch requires 1 to 65535 total driven trajectories per wave.");
   for (const auto& line : input.lines()) {
     if (line.tokens.empty()) continue;
     if (&line != &command)
@@ -743,8 +803,8 @@ static bool execute_hnemd_structure_batch(
   }
 
   const auto& source = command.tokens[2];
-  const bool explicit_backend = command.tokens.size() == 4;
-  bool native_backend = batch_native_backend(command.tokens, 3);
+  const bool explicit_backend = command.tokens.size() > backend_index;
+  bool native_backend = batch_native_backend(command.tokens, backend_index);
   const auto* potential = input.find_first("potential");
   if (potential && potential->tokens.size() == 3) {
 #ifndef USE_DEEPMD
@@ -757,6 +817,24 @@ static bool execute_hnemd_structure_batch(
   const bool group_wpe = explicit_backend && !native_backend;
 
   const auto cases = discover_batch_inputs(source);
+  std::map<std::string, int> case_ids;
+  std::vector<int> rng_ids(cases.size());
+  std::set<int> used_ids;
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const std::string name = batch_case_name(cases[i].output_dir);
+    case_ids.emplace(name, static_cast<int>(i));
+    // Stable FNV-1a case IDs keep a sample's RNG stream unchanged when regrouped or run alone.
+    unsigned int hash = 2166136261u;
+    for (unsigned char c : name) hash = (hash ^ c) * 16777619u;
+    rng_ids[i] = single ? static_cast<int>(hash & 0x7fffffffu) : static_cast<int>(i);
+    if (!used_ids.insert(rng_ids[i]).second)
+      PRINT_INPUT_ERROR(("HNEMD random stream ID collision. Rename case " + name).c_str());
+  }
+  std::map<std::pair<int, std::string>, const RunInputLine*> overrides;
+  size_t warmup_ensemble_line = 0;
+  int warmup_steps = 0;
+  double warmup_tau = 0;
+  bool driven_done = false;
   std::vector<std::string> warmup_lines, common, driven_lines;
   std::string inherited_time_step;
   std::vector<const RunInputLine*> temperature_lines;
@@ -766,7 +844,17 @@ static bool execute_hnemd_structure_batch(
   for (const auto& line : input.lines()) {
     if (&line == &command || line.tokens.empty()) continue;
     const auto& t = line.tokens;
+    if (single && (t[0] == "batch_hnemd" || t[0] == "batch_shc" || t[0] == "batch_nvt")) {
+      if ((t[0] == "batch_nvt") == warmup_done || driven_done)
+        PRINT_INPUT_ERROR("Use batch_nvt before the warmup run and batch_hnemd/batch_shc before the driven run.");
+      if (t.size() < 3 || !case_ids.count(t[1]))
+        PRINT_INPUT_ERROR(("Missing or unknown case in " + line.raw_line).c_str());
+      if (!overrides.emplace(std::make_pair(case_ids.at(t[1]), t[0]), &line).second)
+        PRINT_INPUT_ERROR(("Duplicate " + t[0] + " for " + t[1]).c_str());
+      continue;
+    }
     if (warmup_done) {
+      if (t[0] == "run") driven_done = true;
       driven_lines.push_back(line.raw_line);
       continue;
     }
@@ -797,6 +885,8 @@ static bool execute_hnemd_structure_batch(
           !is_valid_real(t[4], &tau) || !std::isfinite(start) || !std::isfinite(stop) ||
           !std::isfinite(tau) || start <= 0 || stop <= 0 || tau < 1)
         PRINT_INPUT_ERROR("HNEMD warmup requires ensemble nvt_lan T_start T_stop tau.");
+      warmup_ensemble_line = warmup_lines.size();
+      warmup_tau = tau;
     } else if (t[0] == "batch_temperature") {
       temperature_lines.push_back(&line);
       continue;
@@ -811,6 +901,7 @@ static bool execute_hnemd_structure_batch(
           !is_valid_int(t[1], &steps) || steps <= 0)
         PRINT_INPUT_ERROR("HNEMD warmup requires one potential, one ensemble, and a positive run length.");
       warmup_done = true;
+      warmup_steps = steps;
     } else {
       PRINT_INPUT_ERROR("Command is not supported in multi-structure HNEMD warmup.");
     }
@@ -823,8 +914,8 @@ static bool execute_hnemd_structure_batch(
     common.push_back(inherited_time_step);
   common.insert(common.end(), driven_lines.begin(), driven_lines.end());
   const RunInput batch_input(common);
-  const double temperature = validate_hnemd_stage(batch_input, native_backend);
-  const RunInput warmup_input(warmup_lines);
+  HnemdLane defaults;
+  const double temperature = validate_hnemd_stage(batch_input, native_backend, single ? &defaults : nullptr);
   BatchTemperatureSchedule temperatures(1);
   for (const auto* line : temperature_lines) {
     const auto& t = line->tokens;
@@ -832,15 +923,49 @@ static bool execute_hnemd_structure_batch(
     if (t.size() != 4 || !is_valid_real(t[2], &start) || !is_valid_real(t[3], &stop) ||
         !std::isfinite(start) || !std::isfinite(stop) || start <= 0 || stop <= 0)
       PRINT_INPUT_ERROR("Use batch_temperature <case> <positive start K> <positive stop K>.");
-    const auto item = std::find_if(cases.begin(), cases.end(), [&](const BatchInput& entry) {
-      return batch_case_name(entry.output_dir) == t[1];
-    });
-    if (item == cases.end())
+    const auto item = case_ids.find(t[1]);
+    if (item == case_ids.end())
       PRINT_INPUT_ERROR("Unknown batch_temperature case in HNEMD warmup.");
-    if (!temperatures[0].emplace(static_cast<int>(item - cases.begin()), std::make_pair(start, stop)).second)
+    if (!temperatures[0].emplace(rng_ids[item->second], std::make_pair(start, stop)).second)
       PRINT_INPUT_ERROR("Duplicate batch_temperature case in HNEMD warmup.");
   }
 
+  using Schedule = std::pair<int, double>;
+  std::vector<Schedule> schedules(cases.size(), {warmup_steps, warmup_tau});
+  std::vector<HnemdLane> settings(cases.size(), defaults);
+  for (const auto& entry : overrides) {
+    const int id = entry.first.first;
+    const auto& t = entry.second->tokens;
+    if (t[0] == "batch_nvt") {
+      auto& s = schedules[id];
+      if (t.size() != 4 || !is_valid_int(t[2], &s.first) || s.first <= 0 ||
+          !is_valid_real(t[3], &s.second) || !std::isfinite(s.second) || s.second < 1)
+        PRINT_INPUT_ERROR("Use batch_nvt <case> <positive steps> <tau >= 1>.");
+    } else if (t[0] == "batch_hnemd") {
+      parse_lane_drive(t, 2, settings[id]);
+    } else if (t.size() == 3 && t[2] == "off") {
+      settings[id].sample_interval = 0;
+    } else {
+      parse_lane_shc(t, 2, settings[id]);
+    }
+  }
+  int steps = 0;
+  is_valid_int(batch_input.find_first("run")->tokens[1], &steps);
+  double dt_fs = 1.0;
+  if (const auto* dt = batch_input.find_first("time_step")) is_valid_real(dt->tokens[1], &dt_fs);
+  std::map<Schedule, std::vector<int>> batches;
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const auto& lane = settings[i];
+    if (lane.sample_interval) {
+      if (steps / lane.sample_interval < lane.Nc)
+        PRINT_INPUT_ERROR(("Too few SHC frames for " + cases[i].output_dir).c_str());
+      const double nyquist = 1000.0 * PI / (lane.sample_interval * dt_fs);
+      if (lane.num_omega && lane.max_omega > nyquist)
+        printf("Warning: %s SHC max_omega exceeds the Nyquist limit of %g rad/ps.\n",
+               cases[i].output_dir.c_str(), nyquist);
+    }
+    batches[schedules[i]].push_back(static_cast<int>(i));
+  }
   if (cases.front().xyz_path == source) {
     ensure_batch_directory(source + ".frames");
     for (const auto& item : cases) ensure_batch_directory(item.output_dir);
@@ -848,33 +973,48 @@ static bool execute_hnemd_structure_batch(
   check_batch_output_directories(cases);
   const unsigned long long seed = chosen_seed ? chosen_seed :
     (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
-  const size_t width = native_backend ? maximum : std::min(maximum, WPE_MAX_QUEUE_LANES / 3);
+  const size_t width = native_backend ? maximum : std::min(maximum, WPE_MAX_QUEUE_LANES / directions);
   printf("hnemd_batch: %zu structures, up to %zu structures per GPU wave.\n", cases.size(), width);
-  for (size_t first = 0; first < cases.size(); first += width) {
-    const size_t last = std::min(first + width, cases.size());
-    const std::vector<BatchInput> selected(cases.begin() + first, cases.begin() + last);
+  auto run_wave = [&](const RunInput& warmup_input, const std::vector<int>& indices) {
+    std::vector<BatchInput> selected;
     std::vector<int> ids;
-    for (size_t i = first; i < last; ++i) ids.push_back(static_cast<int>(i));
-    Run warmup(warmup_input, selected, ids, seed, initial_temperature, {}, temperatures, native_backend);
+    for (int index : indices) {
+      selected.push_back(cases[index]);
+      ids.push_back(rng_ids[index]);
+    }
+    std::unique_ptr<Run> warmup(new Run(
+      warmup_input, selected, ids, seed, initial_temperature, {}, temperatures, native_backend));
 
     std::vector<std::vector<int>> groups(1);
     bool use_native = native_backend;
     for (int lane = 0; lane < static_cast<int>(selected.size()); ++lane) {
       if (group_wpe) {
         auto target = std::find_if(groups.begin(), groups.end(), [&](const std::vector<int>& group) {
-          return group.empty() || warmup.same_wpe_binding(group.front(), lane);
+          return group.empty() || warmup->same_wpe_binding(group.front(), lane);
         });
         if (target == groups.end()) groups.push_back({lane});
         else target->push_back(lane);
       } else {
-        if (lane > 0 && !use_native && !warmup.same_wpe_binding(0, lane)) use_native = true;
+        if (lane > 0 && !use_native && !warmup->same_wpe_binding(0, lane)) use_native = true;
         groups.front().push_back(lane);
       }
     }
     for (const auto& group : groups) {
       std::vector<int> source_lanes;
       std::vector<std::string> output_lanes;
+      std::vector<HnemdLane> lanes;
       for (int lane : group) {
+        if (single) {
+          const auto& cfg = settings[indices[lane]];
+          const char axis = cfg.fe_x != 0 ? 'x' : cfg.fe_y != 0 ? 'y' : 'z';
+          lanes.push_back(cfg);
+          source_lanes.push_back(lane);
+          output_lanes.push_back(selected[lane].output_dir + "/" + axis);
+          printf("HNEMD %s: field (%g %g %g) /A, interval %d, SHC interval %d.\n",
+                 selected[lane].output_dir.c_str(), cfg.fe_x, cfg.fe_y, cfg.fe_z,
+                 cfg.output_interval, cfg.sample_interval);
+          continue;
+        }
         for (char axis : {'x', 'y', 'z'}) {
           source_lanes.push_back(lane);
           output_lanes.push_back(selected[lane].output_dir + "/" + axis);
@@ -882,7 +1022,40 @@ static bool execute_hnemd_structure_batch(
       }
       printf("hnemd_batch: %zu equilibrated structures, %zu driven trajectories; force backend: %s.\n",
              group.size(), source_lanes.size(), use_native ? "native" : "wpe");
-      Run driven(batch_input, warmup, source_lanes, output_lanes, temperature, use_native);
+      Run driven(*warmup, source_lanes, output_lanes, temperature, use_native, lanes);
+      // Drop the warmup force model and RNG buffers before allocating production SHC histories.
+      if (&group == &groups.back()) warmup.reset();
+      if (single) driven.run_hnemd(driven_input(batch_input, lanes));
+      else driven.run_hnemd(batch_input);
+    }
+  };
+  const auto& ensemble = input.find_first("ensemble")->tokens;
+  for (auto& batch : batches) {
+    std::ostringstream lan;
+    lan << "ensemble nvt_lan " << ensemble[2] << " " << ensemble[3] << " "
+        << std::setprecision(17) << batch.first.second;
+    warmup_lines[warmup_ensemble_line] = lan.str();
+    warmup_lines.back() = "run " + std::to_string(batch.first.first);
+    const RunInput warmup_input(warmup_lines);
+    const auto& order = batch.second;
+    if (group_wpe && width > 1 && order.size() > width) {
+      // Align queue boundaries with compatible models before slicing the input into waves.
+      std::map<std::string, std::vector<int>> queues;
+      for (int id : order) {
+        auto& queue = queues[batch_binding_key(cases[id])];
+        queue.push_back(id);
+        if (queue.size() == width) {
+          run_wave(warmup_input, queue);
+          queue.clear();
+        }
+      }
+      for (const auto& entry : queues)
+        if (!entry.second.empty()) run_wave(warmup_input, entry.second);
+    } else {
+      for (size_t first = 0; first < order.size(); first += width) {
+        const auto last = std::min(first + width, order.size());
+        run_wave(warmup_input, std::vector<int>(order.begin() + first, order.begin() + last));
+      }
     }
   }
   return true;
@@ -893,11 +1066,11 @@ static bool execute_hnemd_batch(const RunInput& input)
   const auto* command = input.find_first("hnemd_batch");
   if (!command) return false;
   int maximum = 0;
-  if ((command->tokens.size() == 3 || command->tokens.size() == 4) &&
+  if (command->tokens.size() >= 3 && command->tokens.size() <= 5 &&
       is_valid_int(command->tokens[1], &maximum))
     return execute_hnemd_structure_batch(input, *command, maximum);
   if (command->tokens.size() != 2 && command->tokens.size() != 3)
-    PRINT_INPUT_ERROR("Use hnemd_batch <restart.xyz|current> [wpe|native] or hnemd_batch <count> <source> [wpe|native].");
+    PRINT_INPUT_ERROR("Use hnemd_batch <restart.xyz|current> [wpe|native] or hnemd_batch <count> <source> [single] [wpe|native].");
   const bool native_backend = batch_native_backend(command->tokens, 2);
   std::vector<std::string> lines;
   std::vector<std::string> warmup_lines;

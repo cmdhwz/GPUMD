@@ -33,6 +33,17 @@ with many-body potentials, Phys. Rev. B 99, 064308 (2019).
 const int BLOCK_SIZE_SHC = 128;
 const int SHC_ORIGIN_BLOCK = 32;
 
+struct SHC::LaneGroup {
+  int interval, nc, size, origins = 0, pending = 0, last = 0, frames;
+  bool blocked;
+  std::vector<int> lanes, starts, directions;
+  std::vector<HnemdLane> settings;
+  GPU_Vector<int> device_starts, device_directions;
+  GPU_Vector<double> sx, sy, sz, vx, vy, vz, kin, kon, kip, kop;
+  GPU_Vector<float> stress, velocity, products;
+};
+SHC::~SHC() = default;
+
 void SHC::pre_run(
   const int number_of_steps,
   const double time_step,
@@ -46,38 +57,18 @@ void SHC::pre_run(
     return;
   }
 
+  batch = box.hnemd_batch;
+  if (batch) {
+    pre_run_lanes(number_of_steps, atom, box);
+    return;
+  }
   if (Nc > number_of_steps / sample_interval) {
     PRINT_INPUT_ERROR(
       "The number of SHC correlation steps should not exceed the number of sampled frames.\n");
   }
 
   num_time_origins = 0;
-  batch = box.hnemd_batch;
-  if (batch && group_method != -1) {
-    PRINT_INPUT_ERROR("SHC in hnemd_batch requires the full system.");
-  }
-  if (batch) {
-    group_size = atom.number_of_atoms;
-    group_num = box.batch_count;
-    if (group_num < 1 || atom.batch_outputs.size() != size_t(group_num) ||
-        ((box.batch_lane_offsets_host == nullptr) != (box.batch_lane_offsets_device == nullptr)))
-      PRINT_INPUT_ERROR("Invalid SHC batch metadata.");
-    lane_offsets.resize(group_num + 1);
-    for (int lane = 0; lane <= group_num; ++lane)
-      lane_offsets[lane] = box.batch_lane_offsets_host ? box.batch_lane_offsets_host[lane]
-        : lane * (atom.number_of_atoms / group_num);
-    if (lane_offsets.front() != 0 || lane_offsets.back() != atom.number_of_atoms)
-      PRINT_INPUT_ERROR("Invalid SHC batch lane offsets.");
-    max_lane_size = 0;
-    equal_lanes = true;
-    for (int lane = 0; lane < group_num; ++lane) {
-      if (lane_offsets[lane + 1] <= lane_offsets[lane])
-        PRINT_INPUT_ERROR("SHC batch lanes must contain atoms.");
-      const int n = lane_offsets[lane + 1] - lane_offsets[lane];
-      if (n != lane_offsets[1] - lane_offsets[0]) equal_lanes = false;
-      if (n > max_lane_size) max_lane_size = n;
-    }
-  } else if (-1 == group_method) {
+  if (-1 == group_method) {
     group_size = atom.number_of_atoms;
     group_num = 1;
   } else {
@@ -90,40 +81,13 @@ void SHC::pre_run(
     }
   }
 
-  blocked = batch && number_of_steps / sample_interval - Nc + 1 >= SHC_ORIGIN_BLOCK;
-  block_pending = 0;
-  if (blocked) {
-    history_frames = Nc + SHC_ORIGIN_BLOCK - 1;
-    stress_history.resize(size_t(3) * atom.number_of_atoms * history_frames);
-    velocity_history.resize(size_t(3) * atom.number_of_atoms * history_frames);
-    block_products.resize(size_t(equal_lanes ? group_num : 1) * 4 * history_frames * SHC_ORIGIN_BLOCK);
-    if (gpublasCreate(&blas_handle) != GPUBLAS_STATUS_SUCCESS)
-      PRINT_INPUT_ERROR("Could not create SHC BLAS handle.");
-#ifndef USE_HIP
-#if CUDART_VERSION >= 11000
-    if (cublasSetMathMode(blas_handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
-      PRINT_INPUT_ERROR("Could not set SHC BLAS precision.");
-#else
-    if (cublasSetMathMode(blas_handle, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS)
-      PRINT_INPUT_ERROR("Could not set SHC BLAS precision.");
-#endif
-#endif
-  } else {
-    const size_t history_size = size_t(group_size) * Nc;
-    vx.resize(history_size);
-    vy.resize(history_size);
-    vz.resize(history_size);
-    sx.resize(history_size);
-    sy.resize(history_size);
-    sz.resize(history_size);
-  }
-  if (batch) {
-    if (blocked)
-      printf("    SHC batch correlation: FP32 blocked GEMM, FP64 accumulation, block %d, history %d, %s lanes.\n",
-        SHC_ORIGIN_BLOCK, history_frames, equal_lanes ? "equal-sized" : "variable-sized");
-    else
-      printf("    SHC batch correlation: FP64 direct.\n");
-  }
+  const size_t history_size = size_t(group_size) * Nc;
+  vx.resize(history_size);
+  vy.resize(history_size);
+  vz.resize(history_size);
+  sx.resize(history_size);
+  sy.resize(history_size);
+  sz.resize(history_size);
   ki_negative.resize(Nc * group_num, 0.0);
   ko_negative.resize(Nc * group_num, 0.0);
   ki_positive.resize(Nc * group_num, 0.0);
@@ -195,7 +159,7 @@ static __global__ void gpu_find_k(
 }
 
 static __global__ void gpu_find_k_pair(
-  int total, int nc, int current, const int* offsets,
+  int n, int nc, int current,
   const double* sx, const double* sy, const double* sz,
   const double* vx, const double* vy, const double* vz,
   double* kin, double* kon, double* kip, double* kop)
@@ -203,10 +167,7 @@ static __global__ void gpu_find_k_pair(
   const int tid = threadIdx.x;
   const int frame = blockIdx.x;
   const int lane = blockIdx.y;
-  const int start = offsets ? offsets[lane] : lane * (total / gridDim.y);
-  const int end = offsets ? offsets[lane + 1] : (lane + 1) * (total / gridDim.y);
-  const int n = end - start;
-  const size_t base = size_t(start) * nc;
+  const size_t base = size_t(lane) * n * nc;
   sx += base; sy += base; sz += base;
   vx += base; vy += base; vz += base;
   kin += size_t(lane) * nc; kon += size_t(lane) * nc;
@@ -236,57 +197,15 @@ static __global__ void gpu_find_k_pair(
   }
 }
 
-static __global__ void gpu_copy_batch_shc(
-  int total, int nc, int frame, const int* offsets,
-  const double* virial, const double* velocity,
-  double* sx, double* sy, double* sz, double* vx, double* vy, double* vz)
-{
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int lane = blockIdx.y;
-  const int start = offsets ? offsets[lane] : lane * (total / gridDim.y);
-  const int end = offsets ? offsets[lane + 1] : (lane + 1) * (total / gridDim.y);
-  const int n = end - start;
-  if (i >= n) return;
-  const int direction = lane % 3;
-  const int tensor[3][3] = {{0, 3, 4}, {6, 1, 5}, {7, 8, 2}};
-  const size_t source = size_t(start) + i;
-  const size_t target = size_t(start) * nc + size_t(frame) * n + i;
-  sx[target] = virial[size_t(tensor[direction][0]) * total + source];
-  sy[target] = virial[size_t(tensor[direction][1]) * total + source];
-  sz[target] = virial[size_t(tensor[direction][2]) * total + source];
-  vx[target] = velocity[source];
-  vy[target] = velocity[size_t(total) + source];
-  vz[target] = velocity[size_t(total) * 2 + source];
-}
-
-static __global__ void gpu_copy_block_shc(
-  int total, int history_frames, int frame, const int* offsets,
-  const double* virial, const double* velocity, float* stress, float* velocities)
-{
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int lane = blockIdx.y;
-  const int start = offsets ? offsets[lane] : lane * (total / gridDim.y);
-  const int end = offsets ? offsets[lane + 1] : (lane + 1) * (total / gridDim.y);
-  const int n = end - start;
-  if (i >= n) return;
-  const int tensor[3][3] = {{0, 3, 4}, {6, 1, 5}, {7, 8, 2}};
-  const size_t source = size_t(start) + i;
-  const size_t target = size_t(3) * start * history_frames + size_t(frame) * 3 * n + i;
-  for (int component = 0; component < 3; ++component) {
-    stress[target + size_t(component) * n] = float(virial[size_t(tensor[lane % 3][component]) * total + source]);
-    velocities[target + size_t(component) * n] = float(velocity[size_t(component) * total + source]);
-  }
-}
-
 static __global__ void gpu_accumulate_block_shc(
-  int nc, int history_frames, int origins, int first_lane, bool packed, const float* products,
+  int nc, int history_frames, int origins, const float* products,
   double* kin, double* kon, double* kip, double* kop)
 {
   const int lag = blockIdx.x * blockDim.x + threadIdx.x;
   if (lag >= nc) return;
   const size_t plane = size_t(history_frames) * SHC_ORIGIN_BLOCK;
-  const int lane = first_lane + blockIdx.y;
-  if (packed) products += size_t(blockIdx.y) * 4 * plane;
+  const int lane = blockIdx.y;
+  products += size_t(lane) * 4 * plane;
   double sums[4] = {0.0, 0.0, 0.0, 0.0};
   for (int origin = 0; origin < origins; ++origin) {
     const size_t index = size_t(origin) * history_frames + origin + nc - 1 - lag;
@@ -297,58 +216,254 @@ static __global__ void gpu_accumulate_block_shc(
   kip[index] += sums[2]; kop[index] += sums[3];
 }
 
-void SHC::flush_block()
+static __global__ void gpu_copy_lane_group(
+  int total, int n, int frames, int frame, const int* starts, const int* directions,
+  const double* virial, const double* velocity, double* sx, double* sy, double* sz,
+  double* vx, double* vy, double* vz, float* stress, float* velocities, bool blocked)
 {
-  const int origins = block_pending;
-  if (!origins) return;
-  const int first = block_last_sample - origins + 1;
-  const int history_count = Nc + origins - 1;
-  const int history_start = (first - Nc + 1) % history_frames;
-  const int origin_start = first % history_frames;
-  const size_t plane = size_t(history_frames) * SHC_ORIGIN_BLOCK;
-  const float alpha = 1.0f, beta = 0.0f;
-  for (int lane = 0; lane < (equal_lanes ? 1 : group_num); ++lane) {
-    const int n = lane_offsets[lane + 1] - lane_offsets[lane];
-    const size_t base = size_t(3) * lane_offsets[lane] * history_frames;
-    const float* stress = stress_history.data() + base;
-    const float* velocity = velocity_history.data() + base;
-    for (int row = 0; row < history_count;) {
-      const int hslot = (history_start + row) % history_frames;
-      const int rows = std::min(history_count - row, history_frames - hslot);
-      for (int col = 0; col < origins;) {
-        const int oslot = (origin_start + col) % history_frames;
-        const int cols = std::min(origins - col, history_frames - oslot);
-        for (int k = 0; k < 4; ++k) {
-          const bool out = k % 2 != 0;
-          const bool positive = k >= 2;
-          const int component_offset = out ? 2 * n : 0;
-          const int components = out ? n : 2 * n;
-          const float* a = (positive ? stress : velocity) + size_t(hslot) * 3 * n + component_offset;
-          const float* b = (positive ? velocity : stress) + size_t(oslot) * 3 * n + component_offset;
-          float* result = block_products.data() + size_t(k) * plane + row + size_t(col) * history_frames;
-          if (equal_lanes) {
-            const long long input_stride = static_cast<long long>(3) * n * history_frames;
-            const long long result_stride = static_cast<long long>(4) * plane;
-            if (gpublasSgemmStridedBatched(blas_handle, GPUBLAS_OP_T, GPUBLAS_OP_N,
-                rows, cols, components, &alpha, a, 3 * n, input_stride, b, 3 * n,
-                input_stride, &beta, result, history_frames, result_stride, group_num) != GPUBLAS_STATUS_SUCCESS)
-              PRINT_INPUT_ERROR("SHC blocked batched correlation GEMM failed.");
-          } else {
-            if (gpublasSgemm(blas_handle, GPUBLAS_OP_T, GPUBLAS_OP_N, rows, cols, components,
-                &alpha, a, 3 * n, b, 3 * n, &beta, result, history_frames) != GPUBLAS_STATUS_SUCCESS)
-              PRINT_INPUT_ERROR("SHC blocked correlation GEMM failed.");
-          }
-        }
-        col += cols;
-      }
-      row += rows;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = blockIdx.y;
+  if (i >= n) return;
+  const int tensor[3][3] = {{0, 3, 4}, {6, 1, 5}, {7, 8, 2}};
+  const size_t source = size_t(starts[lane]) + i;
+  const int direction = directions[lane];
+  if (blocked) {
+    const size_t target = size_t(lane) * 3 * n * frames + size_t(frame) * 3 * n + i;
+    for (int c = 0; c < 3; ++c) {
+      stress[target + size_t(c) * n] = float(virial[size_t(tensor[direction][c]) * total + source]);
+      velocities[target + size_t(c) * n] = float(velocity[size_t(c) * total + source]);
     }
-    gpu_accumulate_block_shc<<<dim3((Nc - 1) / BLOCK_SIZE_SHC + 1, equal_lanes ? group_num : 1), BLOCK_SIZE_SHC>>>(
-      Nc, history_frames, origins, lane, equal_lanes, block_products.data(),
-      ki_negative.data(), ko_negative.data(), ki_positive.data(), ko_positive.data());
-    GPU_CHECK_KERNEL
+  } else {
+    const size_t target = size_t(lane) * n * frames + size_t(frame) * n + i;
+    sx[target] = virial[size_t(tensor[direction][0]) * total + source];
+    sy[target] = virial[size_t(tensor[direction][1]) * total + source];
+    sz[target] = virial[size_t(tensor[direction][2]) * total + source];
+    vx[target] = velocity[source];
+    vy[target] = velocity[size_t(total) + source];
+    vz[target] = velocity[size_t(total) * 2 + source];
   }
-  block_pending = 0;
+}
+
+void SHC::pre_run_lanes(int steps, Atom& atom, Box& box)
+{
+  if (group_method != -1 || (!atom.hnemd_lanes.empty() &&
+      atom.hnemd_lanes.size() != size_t(box.batch_count)) ||
+      atom.batch_outputs.size() != size_t(box.batch_count) || box.batch_count < 1 ||
+      ((box.batch_lane_offsets_host == nullptr) != (box.batch_lane_offsets_device == nullptr)))
+    PRINT_INPUT_ERROR("Invalid SHC batch metadata.");
+  lane_groups.clear();
+  const int total = atom.number_of_atoms;
+  if (!box.batch_lane_offsets_host && total % box.batch_count != 0)
+    PRINT_INPUT_ERROR("Invalid SHC batch lane offsets.");
+  for (int lane = 0; lane < box.batch_count; ++lane) {
+    const int start = box.batch_lane_offsets_host ? box.batch_lane_offsets_host[lane] : lane * (total / box.batch_count);
+    const int end = box.batch_lane_offsets_host ? box.batch_lane_offsets_host[lane + 1] : (lane + 1) * (total / box.batch_count);
+    if (start < 0 || end <= start || end > total || (lane == 0 && start != 0) ||
+        (lane == box.batch_count - 1 && end != total)) PRINT_INPUT_ERROR("Invalid SHC batch lane offsets.");
+    HnemdLane cfg;
+    if (atom.hnemd_lanes.empty()) {
+      cfg.sample_interval = sample_interval;
+      cfg.Nc = Nc;
+      cfg.shc_direction = lane % 3;
+      cfg.num_omega = num_omega;
+      cfg.max_omega = max_omega;
+    } else {
+      cfg = atom.hnemd_lanes[lane];
+    }
+    if (!cfg.sample_interval) continue;
+    if (cfg.sample_interval < 1 || cfg.sample_interval > 50 || cfg.Nc < 100 || cfg.Nc > 1000 ||
+        cfg.shc_direction < 0 || cfg.shc_direction > 2 || cfg.num_omega < 0 || cfg.max_omega <= 0 ||
+        cfg.Nc > steps / cfg.sample_interval) PRINT_INPUT_ERROR("Invalid SHC lane parameters or insufficient frames.");
+    LaneGroup* g = nullptr;
+    for (auto& entry : lane_groups)
+      if (entry->interval == cfg.sample_interval && entry->nc == cfg.Nc && entry->size == end - start) {
+        g = entry.get();
+        break;
+      }
+    if (!g) {
+      lane_groups.emplace_back(new LaneGroup);
+      g = lane_groups.back().get();
+      g->interval = cfg.sample_interval;
+      g->nc = cfg.Nc;
+      g->size = end - start;
+    }
+    g->lanes.push_back(lane);
+    g->starts.push_back(start);
+    g->directions.push_back(cfg.shc_direction);
+    g->settings.push_back(cfg);
+  }
+  for (auto& entry : lane_groups) {
+    auto& g = *entry;
+    const int count = int(g.lanes.size());
+    g.device_starts.resize(count);
+    g.device_starts.copy_from_host(g.starts.data());
+    g.device_directions.resize(count);
+    g.device_directions.copy_from_host(g.directions.data());
+    g.kin.resize(size_t(g.nc) * count, 0.0);
+    g.kon.resize(size_t(g.nc) * count, 0.0);
+    g.kip.resize(size_t(g.nc) * count, 0.0);
+    g.kop.resize(size_t(g.nc) * count, 0.0);
+    g.blocked = steps / g.interval - g.nc + 1 >= SHC_ORIGIN_BLOCK;
+    g.frames = g.blocked ? g.nc + SHC_ORIGIN_BLOCK - 1 : g.nc;
+    const size_t history = size_t(count) * g.size * g.frames;
+    if (g.blocked) {
+      g.stress.resize(3 * history);
+      g.velocity.resize(3 * history);
+      g.products.resize(size_t(count) * 4 * g.frames * SHC_ORIGIN_BLOCK);
+      if (!blas_created) {
+        if (gpublasCreate(&blas_handle) != GPUBLAS_STATUS_SUCCESS)
+          PRINT_INPUT_ERROR("Could not create SHC BLAS handle.");
+#ifndef USE_HIP
+#if CUDART_VERSION >= 11000
+        if (cublasSetMathMode(blas_handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
+#else
+        if (cublasSetMathMode(blas_handle, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS)
+#endif
+          PRINT_INPUT_ERROR("Could not set SHC BLAS precision.");
+#endif
+        blas_created = true;
+      }
+      printf("    SHC batch correlation: FP32 blocked GEMM, FP64 accumulation, block %d, history %d, %d equal-sized lanes.\n",
+        SHC_ORIGIN_BLOCK, g.frames, count);
+    } else {
+      printf("    SHC batch correlation: FP64 direct, %d equal-sized lanes.\n", count);
+      g.sx.resize(history);
+      g.sy.resize(history);
+      g.sz.resize(history);
+      g.vx.resize(history);
+      g.vy.resize(history);
+      g.vz.resize(history);
+    }
+  }
+}
+
+void SHC::flush_lane_group(LaneGroup& g)
+{
+  const int origins = g.pending;
+  if (!origins) return;
+  const int first = g.last - origins + 1, history_count = g.nc + origins - 1;
+  const int history_start = (first - g.nc + 1) % g.frames, origin_start = first % g.frames;
+  const int n = g.size, count = int(g.lanes.size());
+  const size_t plane = size_t(g.frames) * SHC_ORIGIN_BLOCK;
+  const long long input_stride = static_cast<long long>(3) * n * g.frames;
+  const long long result_stride = static_cast<long long>(4) * plane;
+  const float alpha = 1.0f, beta = 0.0f;
+  for (int row = 0; row < history_count;) {
+    const int hslot = (history_start + row) % g.frames, rows = std::min(history_count - row, g.frames - hslot);
+    for (int col = 0; col < origins;) {
+      const int oslot = (origin_start + col) % g.frames, cols = std::min(origins - col, g.frames - oslot);
+      for (int k = 0; k < 4; ++k) {
+        const bool out = k % 2 != 0, positive = k >= 2;
+        const int offset = out ? 2 * n : 0, components = out ? n : 2 * n;
+        const float* a = (positive ? g.stress.data() : g.velocity.data()) + size_t(hslot) * 3 * n + offset;
+        const float* b = (positive ? g.velocity.data() : g.stress.data()) + size_t(oslot) * 3 * n + offset;
+        float* result = g.products.data() + size_t(k) * plane + row + size_t(col) * g.frames;
+        if (gpublasSgemmStridedBatched(blas_handle, GPUBLAS_OP_T, GPUBLAS_OP_N,
+              rows, cols, components, &alpha, a, 3 * n, input_stride, b, 3 * n,
+              input_stride, &beta, result, g.frames, result_stride, count) != GPUBLAS_STATUS_SUCCESS)
+          PRINT_INPUT_ERROR("SHC blocked batched correlation GEMM failed.");
+      }
+      col += cols;
+    }
+    row += rows;
+  }
+  gpu_accumulate_block_shc<<<dim3((g.nc - 1) / BLOCK_SIZE_SHC + 1, count), BLOCK_SIZE_SHC>>>(
+    g.nc, g.frames, origins, g.products.data(), g.kin.data(), g.kon.data(), g.kip.data(), g.kop.data());
+  GPU_CHECK_KERNEL
+  g.pending = 0;
+}
+
+void SHC::step_lanes(int step, Atom& atom)
+{
+  for (auto& entry : lane_groups) {
+    auto& g = *entry;
+    if ((step + 1) % g.interval) continue;
+    const int sample = step / g.interval, count = int(g.lanes.size());
+    gpu_copy_lane_group<<<dim3((g.size - 1) / BLOCK_SIZE_SHC + 1, count), BLOCK_SIZE_SHC>>>(
+      atom.number_of_atoms, g.size, g.frames, sample % g.frames, g.device_starts.data(), g.device_directions.data(),
+      atom.virial_per_atom.data(), atom.velocity_per_atom.data(),
+      g.blocked ? nullptr : g.sx.data(), g.blocked ? nullptr : g.sy.data(), g.blocked ? nullptr : g.sz.data(),
+      g.blocked ? nullptr : g.vx.data(), g.blocked ? nullptr : g.vy.data(), g.blocked ? nullptr : g.vz.data(),
+      g.blocked ? g.stress.data() : nullptr, g.blocked ? g.velocity.data() : nullptr, g.blocked);
+    GPU_CHECK_KERNEL
+    if (sample < g.nc - 1) continue;
+    ++g.origins;
+    if (g.blocked) {
+      ++g.pending;
+      g.last = sample;
+      if (g.pending == SHC_ORIGIN_BLOCK) flush_lane_group(g);
+    } else {
+      gpu_find_k_pair<<<dim3(g.nc, count), BLOCK_SIZE_SHC>>>(g.size, g.nc, sample % g.nc,
+        g.sx.data(), g.sy.data(), g.sz.data(), g.vx.data(), g.vy.data(), g.vz.data(),
+        g.kin.data(), g.kon.data(), g.kip.data(), g.kop.data());
+      GPU_CHECK_KERNEL
+    }
+  }
+}
+
+
+void SHC::post_run_lanes(Atom& atom, Box& box, double time_step)
+{
+  for (auto& entry : lane_groups) {
+    auto& g = *entry;
+    if (g.blocked) {
+      flush_lane_group(g);
+    }
+    const size_t count = g.lanes.size(), terms = size_t(g.nc) * count;
+    std::vector<double> kin(terms), kon(terms), kip(terms), kop(terms);
+    g.kin.copy_to_host(kin.data());
+    g.kon.copy_to_host(kon.data());
+    g.kip.copy_to_host(kip.data());
+    g.kop.copy_to_host(kop.data());
+    const double scalar = 1000.0 / TIME_UNIT_CONVERSION / g.origins;
+    const double dt = time_step * g.interval * TIME_UNIT_CONVERSION / 1000.0;
+    for (size_t j = 0; j < count; ++j) {
+      const int lane = g.lanes[j];
+      const auto& cfg = g.settings[j];
+      const double dw = cfg.num_omega ? cfg.max_omega / cfg.num_omega : 0.0;
+      std::vector<double> ki(2 * g.nc - 1), ko(2 * g.nc - 1);
+      for (int lag = 0; lag < g.nc; ++lag) {
+        const size_t at = j * g.nc + lag;
+        const double window = (cos(PI * lag / g.nc) + 1.0) * 0.5;
+        ki[g.nc - 1 + lag] = kip[at] * scalar * window;
+        ko[g.nc - 1 + lag] = kop[at] * scalar * window;
+        if (lag) {
+          ki[g.nc - 1 - lag] = kin[at] * scalar * window;
+          ko[g.nc - 1 - lag] = kon[at] * scalar * window;
+        }
+      }
+      const std::string filename = hnemd_output_path(atom.batch_outputs[lane], "shc");
+      FILE* fid = my_fopen(filename.c_str(), "a");
+      fprintf(fid, "# compute_shc %d %d %d %d %g\n", g.interval, g.nc, cfg.shc_direction, cfg.num_omega, cfg.max_omega);
+      fprintf(fid, "# format_version 1\n# num_atoms %d\n", g.size);
+      const Box& output_box = box.batch_boxes_host ? box.batch_boxes_host[lane] : box;
+      fprintf(fid, "# cell %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e\n",
+        output_box.cpu_h[0], output_box.cpu_h[3], output_box.cpu_h[6], output_box.cpu_h[1],
+        output_box.cpu_h[4], output_box.cpu_h[7], output_box.cpu_h[2], output_box.cpu_h[5], output_box.cpu_h[8]);
+      fprintf(fid, "# dt_output %.10e ps\n# num_correlation_rows %d\n# num_frequency_rows %d\n",
+        dt, 2 * g.nc - 1, cfg.num_omega);
+      fprintf(fid, "# columns_correlation time_ps ki ko\n# columns_shc omega_rad_per_ps shc_i shc_o\n");
+      for (int t = 0; t < 2 * g.nc - 1; ++t)
+        fprintf(fid, "%g %g %g\n", (t + 1 - g.nc) * dt, ki[t], ko[t]);
+      for (int w = 0; w < cfg.num_omega; ++w) {
+        double si = ki[g.nc - 1];
+        double so = ko[g.nc - 1];
+        for (int lag = 1; lag < g.nc; ++lag) {
+          const double c = cos((w + 1) * dw * lag * dt);
+          si += (ki[g.nc - 1 - lag] + ki[g.nc - 1 + lag]) * c;
+          so += (ko[g.nc - 1 - lag] + ko[g.nc - 1 + lag]) * c;
+        }
+        fprintf(fid, "%g %g %g\n", (w + 1) * dw, si * 2.0 * dt, so * 2.0 * dt);
+      }
+      const bool failed = ferror(fid) != 0;
+      if (fclose(fid) != 0 || failed) PRINT_INPUT_ERROR("Failed to write SHC output.");
+    }
+  }
+  lane_groups.clear();
+  if (blas_created) {
+    if (gpublasDestroy(blas_handle) != GPUBLAS_STATUS_SUCCESS)
+      PRINT_INPUT_ERROR("Could not destroy SHC BLAS handle.");
+    blas_created = false;
+  }
 }
 
 static __global__ void gpu_copy_data(
@@ -398,6 +513,10 @@ void SHC::end_of_step(
   if (!compute) {
     return;
   }
+  if (batch) {
+    step_lanes(step, atom);
+    return;
+  }
   if ((step + 1) % sample_interval != 0) {
     return;
   }
@@ -406,36 +525,6 @@ void SHC::end_of_step(
   const size_t offset = size_t(correlation_step) * group_size;
 
   const int N = atom.number_of_atoms;
-  if (batch) {
-    if (blocked) {
-      gpu_copy_block_shc<<<dim3((max_lane_size - 1) / BLOCK_SIZE_SHC + 1, group_num), BLOCK_SIZE_SHC>>>(
-        N, history_frames, sample_step % history_frames, box.batch_lane_offsets_device,
-        atom.virial_per_atom.data(), atom.velocity_per_atom.data(),
-        stress_history.data(), velocity_history.data());
-      GPU_CHECK_KERNEL
-      if (sample_step >= Nc - 1) {
-        ++num_time_origins;
-        ++block_pending;
-        block_last_sample = sample_step;
-        if (block_pending == SHC_ORIGIN_BLOCK) flush_block();
-      }
-      return;
-    }
-    if (sample_step >= Nc - 1) ++num_time_origins;
-    gpu_copy_batch_shc<<<dim3((max_lane_size - 1) / BLOCK_SIZE_SHC + 1, group_num), BLOCK_SIZE_SHC>>>(
-      N, Nc, correlation_step, box.batch_lane_offsets_device, atom.virial_per_atom.data(),
-      atom.velocity_per_atom.data(), sx.data(), sy.data(), sz.data(), vx.data(), vy.data(), vz.data());
-    GPU_CHECK_KERNEL
-    if (sample_step >= Nc - 1) {
-      gpu_find_k_pair<<<dim3(Nc, group_num), BLOCK_SIZE_SHC>>>(N, Nc, correlation_step,
-        box.batch_lane_offsets_device, sx.data(), sy.data(), sz.data(),
-        vx.data(), vy.data(), vz.data(), ki_negative.data(), ko_negative.data(),
-        ki_positive.data(), ko_positive.data());
-      GPU_CHECK_KERNEL
-    }
-    return;
-  }
-
   const int tensor[3][3] = {0, 3, 4, 6, 1, 5, 7, 8, 2};
   const double* sx_tmp = atom.virial_per_atom.data() + N * tensor[direction][0];
   const double* sy_tmp = atom.virial_per_atom.data() + N * tensor[direction][1];
@@ -572,7 +661,7 @@ void SHC::average_k()
   ko_positive.copy_to_host(ko_positive_cpu.data());
 
   const double scalar = 1000.0 / TIME_UNIT_CONVERSION / num_time_origins;
-  for (int n = !batch && group_id == -1 ? 1 : 0; n < group_num; ++n) {
+  for (int n = group_id == -1 ? 1 : 0; n < group_num; ++n) {
     const int offset_k = (Nc * 2 - 1) * n;
     const int offset_n = Nc * n;
     for (int nc = 0; nc < Nc - 1; ++nc) {
@@ -588,7 +677,7 @@ void SHC::average_k()
 
 void SHC::find_shc(const double dt_in_ps, const double d_omega)
 {
-  for (int n = !batch && group_id == -1 ? 1 : 0; n < group_num; ++n) {
+  for (int n = group_id == -1 ? 1 : 0; n < group_num; ++n) {
     const int offset_k = (Nc * 2 - 1) * n;
     for (int nc = 0; nc < Nc * 2 - 1; ++nc) {
       const double hann_window = (cos(PI * (nc + 1 - Nc) / Nc) + 1.0) * 0.5;
@@ -622,26 +711,27 @@ void SHC::post_run(
     return;
   }
 
+  if (batch) {
+    post_run_lanes(atom, box, time_step);
+    compute = 0;
+    group_method = -1;
+    return;
+  }
   const double dt_in_ps = time_step * sample_interval * TIME_UNIT_CONVERSION / 1000.0;
   const double d_omega = num_omega ? max_omega / num_omega : 0.0;
 
-  if (blocked) {
-    flush_block();
-    if (gpublasDestroy(blas_handle) != GPUBLAS_STATUS_SUCCESS)
-      PRINT_INPUT_ERROR("Could not destroy SHC BLAS handle.");
-  }
   average_k();
   find_shc(dt_in_ps, d_omega);
-  for (int lane = 0; lane < (batch ? group_num : 1); ++lane) {
-    const std::string filename = batch ? hnemd_output_path(atom.batch_outputs[lane], "shc") : "shc.out";
-    FILE* fid = my_fopen(filename.c_str(), "a");
-    fprintf(fid, "# compute_shc %d %d %d %d %g", sample_interval, Nc, batch ? lane % 3 : direction, num_omega, max_omega);
+  {
+    const int lane = 0;
+    FILE* fid = my_fopen("shc.out", "a");
+    fprintf(fid, "# compute_shc %d %d %d %d %g", sample_interval, Nc, direction, num_omega, max_omega);
     if (group_method >= 0)
       fprintf(fid, " group %d %d", group_method, group_id);
     fprintf(fid, "\n");
     fprintf(fid, "# format_version 1\n");
-    fprintf(fid, "# num_atoms %d\n", batch ? lane_offsets[lane + 1] - lane_offsets[lane] : atom.number_of_atoms);
-    const Box& output_box = batch && box.batch_boxes_host ? box.batch_boxes_host[lane] : box;
+    fprintf(fid, "# num_atoms %d\n", atom.number_of_atoms);
+    const Box& output_box = box;
     fprintf(
       fid,
       "# cell %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e\n",
@@ -654,7 +744,7 @@ void SHC::post_run(
     if (group_id == -1)
       fprintf(fid, "# num_output_groups %d\n", group_num - 1);
     fprintf(fid, "# columns_correlation time_ps ki ko\n");
-    fprintf(fid, batch ? "# columns_shc omega_rad_per_ps shc_i shc_o\n" : "# columns_shc omega_THz shc_i shc_o\n");
+    fprintf(fid, "# columns_shc omega_THz shc_i shc_o\n");
     const int first = group_id == -1 ? 1 : lane;
     const int limit = group_id == -1 ? group_num : lane + 1;
     for (int n = first; n < limit; ++n) {

@@ -36,7 +36,7 @@ static __global__ void initialize_batch_lan_states(
 
 static __global__ void gpu_batch_langevin(
   gpurandState* states, const int* offsets, const double* temperatures, double phase,
-  double c1, const double* mass, double* vx, double* vy, double* vz,
+  double c1, double c2, const double* mass, double* vx, double* vy, double* vz,
   const double* force, int number_of_atoms, double time_step)
 {
   const int lane = blockIdx.y;
@@ -44,9 +44,9 @@ static __global__ void gpu_batch_langevin(
   const int start = offsets[lane];
   if (local < offsets[lane + 1] - start) {
     const int n = start + local;
-    const double t = temperatures[2 * lane] +
-      (temperatures[2 * lane + 1] - temperatures[2 * lane]) * phase;
-    const double c2m = sqrt((1 - c1 * c1) * K_B * t) * sqrt(1.0 / mass[n]);
+    const double lane_c2 = temperatures ? sqrt((1 - c1 * c1) * K_B *
+      (temperatures[2 * lane] + (temperatures[2 * lane + 1] - temperatures[2 * lane]) * phase)) : c2;
+    const double c2m = lane_c2 * sqrt(1.0 / mass[n]);
     double x = vx[n], y = vy[n], z = vz[n];
     if (force) {
       const double mass_inv = 1.0 / mass[n];
@@ -373,9 +373,9 @@ void Ensemble_LAN::integrate_nvt_lan_half(
 
   c2 = sqrt((1 - c1 * c1) * K_B * temperature); // target temperature might change linearly
 
-  if (batch_temperature_pairs_) {
+  if (!batch_trajectory_ids_.empty()) {
     gpu_batch_langevin<<<dim3((batch_max_atoms_ - 1) / 128 + 1, batch_trajectory_ids_.size()), 128>>>(
-      batch_states_->data(), batch_lane_offsets_gpu_, batch_temperature_pairs_, phase, c1,
+      batch_states_->data(), batch_lane_offsets_gpu_, batch_temperature_pairs_, phase, c1, c2,
       mass.data(), velocity_per_atom.data(), velocity_per_atom.data() + number_of_atoms,
       velocity_per_atom.data() + 2 * number_of_atoms,
       fused_atom && !first ? fused_atom->force_per_atom.data() : nullptr,
@@ -594,7 +594,7 @@ void Ensemble_LAN::compute1(
   GPU_Vector<double>& thermo)
 {
   if (type == EnsembleType::NVT_LAN) {
-    if (batch_temperature_pairs_ && fixed_group == -1) {
+    if (!batch_trajectory_ids_.empty() && fixed_group == -1) {
       integrate_nvt_lan_half(
         atom.mass, atom.velocity_per_atom, double(step) / number_of_steps, &atom, true, time_step);
       return;
@@ -639,7 +639,7 @@ void Ensemble_LAN::compute2(
   Force& force)
 {
   if (type == EnsembleType::NVT_LAN) {
-    if (batch_temperature_pairs_ && fixed_group == -1) {
+    if (!batch_trajectory_ids_.empty() && fixed_group == -1) {
       integrate_nvt_lan_half(
         atom.mass, atom.velocity_per_atom, double(step) / number_of_steps, &atom, false, time_step);
       return;

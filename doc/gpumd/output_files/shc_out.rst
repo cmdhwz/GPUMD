@@ -117,7 +117,12 @@ single-trajectory reference evaluations, including the startup check. The
 keyword overrides ``GPUMD_WPE_BATCH_CHECK_INTERVAL``. Production forces and
 SHC sampling are independent of this setting.
 
-In batch mode the direction argument is 0. Each trajectory measures the
+In :ref:`single-direction mode <hnemd_batch_single>`, each case selects
+its own SHC direction and sampling parameters. Cases with the same atom
+count, sampling interval and correlation length share a matrix multiplication
+batch and retain separate histories and sums.
+
+In three-direction batch mode the direction argument is 0. Each trajectory measures the
 response parallel to its own applied field. At the end of the run the x, y
 and z trajectories append their respective blocks to ``shc_x.out``,
 ``shc_y.out`` and ``shc_z.out`` in the working directory. Each block has the

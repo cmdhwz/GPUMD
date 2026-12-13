@@ -33,6 +33,75 @@ According to Eq. (8) of [Fan2019]_:
 * Using a nonzero :math:`y` component of :math:`\boldsymbol{F}_e`, one can obtain the :math:`xy`, :math:`yy` and :math:`zy` components of the thermal conductivity tensor.
 * Using a nonzero :math:`z` component of :math:`\boldsymbol{F}_e`, one can obtain the :math:`xz`, :math:`yz` and :math:`zz` components of the thermal conductivity tensor.
 
+.. _hnemd_batch_single:
+
+One driven trajectory per structure
+-----------------------------------
+
+Use ``hnemd_batch <maximum_structures> <source> single [wpe|native]`` as the
+first command. Each case runs its own Langevin equilibration and starts one
+driven trajectory from its final positions and velocities. Omitting
+``single`` retains the three-direction mode.
+
+For example, place a ``model.xyz`` in each of ``sample_1``, ``sample_2`` and
+``sample_3`` and run the following input with a WPE build.
+
+.. code::
+
+   hnemd_batch 16 . single wpe
+   potential nep.txt
+   velocity 300 seed 123456
+   time_step 0.2
+   ensemble nvt_lan 300 300 100
+   batch_temperature sample_2 270 300
+   batch_nvt sample_3 60000 100
+   dump_thermo 500
+   run 50000
+
+   ensemble nvt_nhc 300 300 100
+   compute_hnemd 1000 0 0 0.001
+   compute_shc 10 1000 2 800 750
+   batch_hnemd sample_2 500 0.0005 0 0
+   batch_shc sample_2 5 500 0 800 750
+   batch_shc sample_3 off
+   run 500000
+
+The default field drives samples 1 and 3 along z. Sample 2 uses an x field
+and writes every 500 steps. Only sample 3 skips SHC. Each case writes its
+own files. Existing conductivity and SHC files are appended to on reruns.
+
+* Before the first ``run``, ``batch_temperature <case> <start_K> <end_K>``
+  overrides the warmup temperatures. ``batch_nvt <case> <steps> <tau>``
+  overrides its length and Langevin coupling time in steps. Different
+  lengths or coupling times run in separate batches. With a fixed seed,
+  the case directory name determines the random stream, independent of
+  batch width. Multiframe inputs use names such as ``frame_000001``.
+* Between runs, ``batch_hnemd <case> <interval> <Fx> <Fy> <Fz>`` overrides
+  the required ``compute_hnemd`` default. Exactly one field component must
+  be nonzero. Heat current is accumulated every step. Each full window
+  uses that case's volume, field magnitude and the shared production
+  temperature. A negative field retains the sign of the measured response.
+* ``batch_shc <case> <interval> <Nc> <direction> <num_omega> <max_omega>``
+  can also enable SHC when no global ``compute_shc`` is present.
+  ``batch_shc <case> off`` disables it. SHC measures the whole case.
+  Directions 0, 1 and 2 select x, y and z independently of the driving axis.
+  The suffix of both output files identifies the drive. Read the measurement
+  direction from the SHC header. The angular frequency unit is rad/ps.
+
+For the default z case above, take column 5 of ``sample_1/kappa_z.out``
+for the zz response. Sampling every 10 steps at 0.2 fs gives 0.002 ps
+between frames. With 1000 correlation points the longest lag is 1.998 ps.
+Each SHC block contains 1999 correlation rows and 800 frequency rows.
+GPUMD checks the available frame count before warmup and warns when
+the requested maximum angular frequency exceeds the Nyquist limit.
+
+All cases share the potential, production step count, time step and NHC
+settings. Each has its own thermostat chain. WPE accepts up to 128 real
+single-direction trajectories per queue. Explicit ``wpe`` groups compatible
+cells, periodic boundaries, atom counts and ordered species. Padding has
+no thermostat or output. Use ``native`` for a mixed batch without this
+queue restriction.
+
 Examples
 --------
 

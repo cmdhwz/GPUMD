@@ -43,6 +43,8 @@ heat-current response. All five values are in W/(m K).
 
 Multi-structure ``hnemd_batch <maximum_structures> <source>`` uses the same
 column definitions and writes the three direction files into each case directory.
+In :ref:`single-direction mode <hnemd_batch_single>` each case writes only
+the file corresponding to its applied field axis.
 
 .. list-table::
    :header-rows: 1

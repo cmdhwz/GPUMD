@@ -82,4 +82,10 @@ private:
   int batch_blocks_ = 0;
   GPU_Vector<double> force_sum_;
   GPU_Vector<double> heat_blocks_;
+  GPU_Vector<double> lane_fields_;
+  GPU_Vector<int> lane_axes_;
+  GPU_Vector<int> lane_intervals_;
+  std::vector<double> lane_magnitudes_;
+  int uniform_interval_ = 0;
+  int next_output_ = 0;
 };
