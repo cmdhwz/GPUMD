@@ -18,6 +18,8 @@
 #include "utilities/gpu_vector.cuh"
 #include "model/atom.cuh"
 #include "model/group.cuh"
+#include "model/box.cuh"
+#include "integrate/thermo.cuh"
 #include <memory>
 #include <string>
 #include <vector>
@@ -120,6 +122,8 @@ class Batch_Output
 public:
   enum Fields { positions = 1, forces = 2, thermodynamics = 4, atomic_energy_or_virial = 8 };
   int fields_at_step(int step) const;
+  static void write_batch_thermo(std::vector<std::unique_ptr<Batch_Output>>& outputs,
+    int step, Box& batch_box, const std::vector<Box>& boxes, const Atom& atom);
   Batch_Output(const std::vector<std::vector<std::string>>& commands, const std::string& directory,
     const Atom& batch_atom, int atom_offset, int atoms_in_trajectory,
     std::vector<Group>& frame_group);
@@ -132,6 +136,11 @@ private:
   Atom atom_;
   std::vector<Group>& group_;
   GPU_Vector<double> thermo_;
+  Thermo batch_thermo_calculator_;
+  GPU_Vector<double> batch_thermo_;
+  GPU_Vector<int> batch_thermo_offsets_;
+  GPU_Vector<Box> batch_thermo_boxes_;
+  std::vector<double> batch_thermo_host_;
   struct ScheduledAction {
     int interval, fields;
     std::unique_ptr<Action> action;

@@ -79,7 +79,7 @@ private:
   struct LaneGroup;
   std::vector<std::unique_ptr<LaneGroup>> lane_groups;
   void pre_run_lanes(int steps, Atom& atom, Box& box);
-  void step_lanes(int step, Atom& atom);
+  void step_lanes(int step, Atom& atom, Force& force);
   void flush_lane_group(LaneGroup& g);
   void post_run_lanes(Atom& atom, Box& box, double dt);
   bool batch = false;

@@ -287,6 +287,7 @@ void Ensemble_LAN::set_batch_rng(
   batch_lane_offsets_ = lane_offsets;
   batch_lane_offsets_gpu_ = lane_offsets_gpu;
   batch_max_atoms_ = 0;
+  batch_mass_initialized_ = false;
   for (size_t i = 0; i < trajectory_ids.size() && i + 1 < lane_offsets.size(); ++i) {
     const int count = lane_offsets[i + 1] - lane_offsets[i];
     if (count > batch_max_atoms_) batch_max_atoms_ = count;
@@ -393,19 +394,23 @@ void Ensemble_LAN::integrate_nvt_lan_half(
   }
   GPU_CHECK_KERNEL
 
-  const int replicas = batch_trajectory_ids_.empty() ? 1 : static_cast<int>(batch_trajectory_ids_.size());
-  const int n = batch_trajectory_ids_.empty() ? number_of_atoms : batch_max_atoms_;
-  if (replicas > 1 && batch_momentum_.size() != 4 * replicas)
+  const bool is_batch = !batch_trajectory_ids_.empty();
+  const int replicas = is_batch ? static_cast<int>(batch_trajectory_ids_.size()) : 1;
+  const int n = is_batch ? batch_max_atoms_ : number_of_atoms;
+  if (is_batch && batch_momentum_.size() != 4 * replicas) {
     batch_momentum_.resize(4 * replicas);
-  double* sums = replicas > 1 ? batch_momentum_.data() : nullptr;
-  const int* offsets = replicas > 1 ? batch_lane_offsets_gpu_ : nullptr;
-  gpu_find_momentum<<<dim3(4, replicas), 1024>>>(
+    batch_mass_initialized_ = false;
+  }
+  double* sums = is_batch ? batch_momentum_.data() : nullptr;
+  const int* offsets = is_batch ? batch_lane_offsets_gpu_ : nullptr;
+  gpu_find_momentum<<<dim3(is_batch && batch_mass_initialized_ ? 3 : 4, replicas), 1024>>>(
     n,
     mass.data(),
     velocity_per_atom.data(),
     velocity_per_atom.data() + number_of_atoms,
     velocity_per_atom.data() + 2 * number_of_atoms, sums, offsets);
   GPU_CHECK_KERNEL
+  if (is_batch) batch_mass_initialized_ = true;
 
   if (fused_atom && first) {
     gpu_batch_correct_and_verlet<<<dim3((n - 1) / 128 + 1, replicas), 128>>>(

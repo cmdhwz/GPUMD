@@ -345,8 +345,7 @@ NEP::NEP(const char* file_potential, const int num_atoms, const RunInput& run_in
   nep_data.Fp.resize(static_cast<size_t>(num_atoms) * annmb.dim);
   nep_data.sum_fxyz.resize(
     static_cast<size_t>(num_atoms) * (paramb.n_max_angular + 1) * ((paramb.L_max + 1) * (paramb.L_max + 1) - 1));
-  nep_data.cpu_NN_radial.resize(num_atoms);
-  nep_data.cpu_NN_angular.resize(num_atoms);
+  nep_data.neighbor_max.resize(2);
 
   initialize_dftd3(run_input);
 }
@@ -871,7 +870,37 @@ static __global__ void find_force_ZBL(
   }
 }
 
-// large box fo MD applications
+static __global__ void gpu_neighbor_max(int n, const int* radial, const int* angular, int* result)
+{
+  const int* counts = blockIdx.x ? angular : radial;
+  const int tid = threadIdx.x;
+  int value = 0;
+  for (int i = tid; i < n; i += blockDim.x) value = max(value, counts[i]);
+  __shared__ int values[256];
+  values[tid] = value;
+  __syncthreads();
+  for (int offset = 128; offset; offset >>= 1) {
+    if (tid < offset) values[tid] = max(values[tid], values[tid + offset]);
+    __syncthreads();
+  }
+  if (!tid) result[blockIdx.x] = values[0];
+}
+
+static void report_neighbors(int n, unsigned long long step, const NEP::ParaMB& p,
+  const int* radial, const int* angular, GPU_Vector<int>& maxima)
+{
+  gpu_neighbor_max<<<2, 256>>>(n, radial, angular, maxima.data());
+  GPU_CHECK_KERNEL
+  int actual[2];
+  maxima.copy_to_host(actual);
+  std::ofstream output_file("neighbor.out", std::ios_base::app);
+  output_file << "Neighbor info at step " << step << ": "
+              << "radial(max=" << p.MN_radial << ",actual=" << actual[0]
+              << "), angular(max=" << p.MN_angular << ",actual=" << actual[1] << ")."
+              << std::endl;
+}
+
+// large box for MD applications
 void NEP::compute_large_box(
   Box& box,
   const GPU_Vector<int>& type,
@@ -909,26 +938,9 @@ void NEP::compute_large_box(
     nep_data.NL_angular.data());
   GPU_CHECK_KERNEL
 
-  if (num_calls++ % 1000 == 0) {
-    nep_data.NN_radial.copy_to_host(nep_data.cpu_NN_radial.data());
-    nep_data.NN_angular.copy_to_host(nep_data.cpu_NN_angular.data());
-    int radial_actual = 0;
-    int angular_actual = 0;
-    for (int n = 0; n < N; ++n) {
-      if (radial_actual < nep_data.cpu_NN_radial[n]) {
-        radial_actual = nep_data.cpu_NN_radial[n];
-      }
-      if (angular_actual < nep_data.cpu_NN_angular[n]) {
-        angular_actual = nep_data.cpu_NN_angular[n];
-      }
-    }
-    std::ofstream output_file("neighbor.out", std::ios_base::app);
-    output_file << "Neighbor info at step " << num_calls - 1 << ": "
-                << "radial(max=" << paramb.MN_radial << ",actual=" << radial_actual
-                << "), angular(max=" << paramb.MN_angular << ",actual=" << angular_actual << ")."
-                << std::endl;
-    output_file.close();
-  }
+  if (num_calls++ % 1000 == 0)
+    report_neighbors(N, num_calls - 1, paramb, nep_data.NN_radial.data(),
+      nep_data.NN_angular.data(), nep_data.neighbor_max);
 
   find_descriptor<<<grid_size, BLOCK_SIZE>>>(
     paramb,
@@ -1080,28 +1092,9 @@ void NEP::compute_small_box(
     use_candidates ? neighbor_manager.get_candidate_NL().data() : nullptr);
   GPU_CHECK_KERNEL
 
-  if (num_calls++ % 1000 == 0) {
-    std::vector<int> cpu_NN_radial(type.size());
-    std::vector<int> cpu_NN_angular(type.size());
-    small_box_data.NN_radial.copy_to_host(cpu_NN_radial.data());
-    small_box_data.NN_angular.copy_to_host(cpu_NN_angular.data());
-    int radial_actual = 0;
-    int angular_actual = 0;
-    for (int n = 0; n < N; ++n) {
-      if (radial_actual < cpu_NN_radial[n]) {
-        radial_actual = cpu_NN_radial[n];
-      }
-      if (angular_actual < cpu_NN_angular[n]) {
-        angular_actual = cpu_NN_angular[n];
-      }
-    }
-    std::ofstream output_file("neighbor.out", std::ios_base::app);
-    output_file << "Neighbor info at step " << num_calls - 1 << ": "
-                << "radial(max=" << paramb.MN_radial << ",actual=" << radial_actual
-                << "), angular(max=" << paramb.MN_angular << ",actual=" << angular_actual << ")."
-                << std::endl;
-    output_file.close();
-  }
+  if (num_calls++ % 1000 == 0)
+    report_neighbors(N, num_calls - 1, paramb, small_box_data.NN_radial.data(),
+      small_box_data.NN_angular.data(), nep_data.neighbor_max);
 
   find_descriptor_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
@@ -1504,26 +1497,9 @@ void NEP::compute_large_box(
     nep_data.NL_angular.data());
   GPU_CHECK_KERNEL
 
-  if (num_calls++ % 1000 == 0) {
-    nep_data.NN_radial.copy_to_host(nep_data.cpu_NN_radial.data());
-    nep_data.NN_angular.copy_to_host(nep_data.cpu_NN_angular.data());
-    int radial_actual = 0;
-    int angular_actual = 0;
-    for (int n = 0; n < N; ++n) {
-      if (radial_actual < nep_data.cpu_NN_radial[n]) {
-        radial_actual = nep_data.cpu_NN_radial[n];
-      }
-      if (angular_actual < nep_data.cpu_NN_angular[n]) {
-        angular_actual = nep_data.cpu_NN_angular[n];
-      }
-    }
-    std::ofstream output_file("neighbor.out", std::ios_base::app);
-    output_file << "Neighbor info at step " << num_calls - 1 << ": "
-                << "radial(max=" << paramb.MN_radial << ",actual=" << radial_actual
-                << "), angular(max=" << paramb.MN_angular << ",actual=" << angular_actual << ")."
-                << std::endl;
-    output_file.close();
-  }
+  if (num_calls++ % 1000 == 0)
+    report_neighbors(N, num_calls - 1, paramb, nep_data.NN_radial.data(),
+      nep_data.NN_angular.data(), nep_data.neighbor_max);
 
   find_descriptor<<<grid_size, BLOCK_SIZE>>>(
     temperature,
@@ -1677,28 +1653,9 @@ void NEP::compute_small_box(
     use_candidates ? neighbor_manager.get_candidate_NL().data() : nullptr);
   GPU_CHECK_KERNEL
 
-  if (num_calls++ % 1000 == 0) {
-    std::vector<int> cpu_NN_radial(type.size());
-    std::vector<int> cpu_NN_angular(type.size());
-    small_box_data.NN_radial.copy_to_host(cpu_NN_radial.data());
-    small_box_data.NN_angular.copy_to_host(cpu_NN_angular.data());
-    int radial_actual = 0;
-    int angular_actual = 0;
-    for (int n = 0; n < N; ++n) {
-      if (radial_actual < cpu_NN_radial[n]) {
-        radial_actual = cpu_NN_radial[n];
-      }
-      if (angular_actual < cpu_NN_angular[n]) {
-        angular_actual = cpu_NN_angular[n];
-      }
-    }
-    std::ofstream output_file("neighbor.out", std::ios_base::app);
-    output_file << "Neighbor info at step " << num_calls - 1 << ": "
-                << "radial(max=" << paramb.MN_radial << ",actual=" << radial_actual
-                << "), angular(max=" << paramb.MN_angular << ",actual=" << angular_actual << ")."
-                << std::endl;
-    output_file.close();
-  }
+  if (num_calls++ % 1000 == 0)
+    report_neighbors(N, num_calls - 1, paramb, small_box_data.NN_radial.data(),
+      small_box_data.NN_angular.data(), nep_data.neighbor_max);
 
   find_descriptor_small_box<<<grid_size, BLOCK_SIZE>>>(
     temperature,

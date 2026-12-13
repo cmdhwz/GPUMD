@@ -148,6 +148,38 @@ int Batch_Output::fields_at_step(int step) const
   return fields;
 }
 
+void Batch_Output::write_batch_thermo(std::vector<std::unique_ptr<Batch_Output>>& outputs,
+  int step, Box& batch_box, const std::vector<Box>& boxes, const Atom& atom)
+{
+  Batch_Output& workspace = *outputs.front();
+  const int count = static_cast<int>(outputs.size());
+  if (workspace.batch_thermo_.size() != 8 * count) {
+    workspace.batch_thermo_.resize(8 * count);
+    workspace.batch_thermo_host_.resize(8 * count);
+    std::vector<int> offsets(count + 1);
+    for (int b = 0; b < count; ++b) offsets[b] = outputs[b]->atom_offset_;
+    offsets[count] = atom.number_of_atoms;
+    workspace.batch_thermo_offsets_.resize(count + 1);
+    workspace.batch_thermo_offsets_.copy_from_host(offsets.data());
+    workspace.batch_thermo_boxes_.resize(count);
+    workspace.batch_thermo_boxes_.copy_from_host(boxes.data());
+  }
+  Box thermo_box = batch_box;
+  thermo_box.batch_lane_offsets_device = workspace.batch_thermo_offsets_.data();
+  thermo_box.batch_boxes_device = workspace.batch_thermo_boxes_.data();
+  workspace.batch_thermo_calculator_.compute(atom.number_of_atoms, 0.0, atom.mass,
+    atom.potential_per_atom, atom.velocity_per_atom, atom.virial_per_atom,
+    workspace.batch_thermo_, &thermo_box);
+  workspace.batch_thermo_.copy_to_host(workspace.batch_thermo_host_.data(), 8 * count);
+  for (int b = 0; b < count; ++b) {
+    Batch_Output& output = *outputs[b];
+    for (auto& entry : output.actions_)
+      if ((step + 1) % entry.interval == 0 && entry.action->action_name == "dump_thermo")
+        static_cast<Dump_Thermo*>(entry.action.get())->write_batch_row(
+          workspace.batch_thermo_host_.data() + 8 * b, output.atom_.number_of_atoms, boxes[b]);
+  }
+}
+
 void Batch_Output::end_of_step(int steps, int step, double global_time, Integrate& integrate,
   Box& box, Atom& batch_atom, Force& force, int fields, const double* npt_thermo)
 {
@@ -471,6 +503,15 @@ void Measure::pre_run(
   }
   if (number_of_hnemd_methods > 1) {
     PRINT_INPUT_ERROR("Cannot have more than one HNEMD method within one run.");
+  }
+
+  if (box.hnemd_batch) {
+    size_t hnemd = actions_.size(), shc = actions_.size();
+    for (size_t i = 0; i < actions_.size(); ++i) {
+      if (actions_[i]->action_name == "compute_hnemd") hnemd = i;
+      if (actions_[i]->action_name == "compute_shc") shc = i;
+    }
+    if (hnemd < actions_.size() && shc < hnemd) std::swap(actions_[hnemd], actions_[shc]);
   }
 
   bool has_hnemd = false;

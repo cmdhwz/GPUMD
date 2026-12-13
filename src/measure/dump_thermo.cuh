@@ -39,6 +39,7 @@ public:
 
   Dump_Thermo(const std::vector<std::string>& tokens);
   void set_output_directory(const std::string& directory) { output_directory_ = directory; }
+  void write_batch_row(const double* thermo, int number_of_atoms, const Box& box);
 
   virtual void pre_run(
     const int number_of_steps,

@@ -37,6 +37,16 @@ class RunInput;
 
 using BatchTemperatureSchedule = std::vector<std::map<int, std::pair<double, double>>>;
 
+struct HnemdWarmupState
+{
+  Atom atom;
+  std::vector<Box> boxes;
+  std::vector<int> offsets;
+  std::vector<std::vector<Group>> groups;
+  int number_of_types;
+  bool same_binding(int a, const HnemdWarmupState& other, int b) const;
+};
+
 class Run
 {
 public:
@@ -44,12 +54,12 @@ public:
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
       const BatchTemperatureSchedule& temperatures, bool force_native = false);
-  Run(const Run& warmup, const std::vector<int>& source_lanes,
+  Run(const std::vector<const HnemdWarmupState*>& warmups, const std::vector<int>& source_lanes,
       const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch,
       const std::vector<HnemdLane>& lanes);
+  void take_hnemd_warmup(HnemdWarmupState& state);
   void run_hnemd(const RunInput& run_input);
   void snapshot(Atom& output, Box& output_box);
-  bool same_wpe_binding(int a, int b) const;
 
 private:
   void execute_run_in(const RunInput& run_input);

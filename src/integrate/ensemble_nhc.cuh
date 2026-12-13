@@ -113,7 +113,8 @@ protected:
     GPU_Vector<double>& velocity_per_atom);
 
 private:
-  int batch_blocks_per_lane_ = 0;
+  GPU_Vector<int> tile_offsets_, tile_lanes_;
+  bool kinetic_ready_ = false;
   GPU_Vector<double> batch_pos_nhc_;
   GPU_Vector<double> batch_vel_nhc_;
   GPU_Vector<double> batch_mas_nhc_;

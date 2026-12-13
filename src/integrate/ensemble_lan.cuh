@@ -70,6 +70,7 @@ protected:
   double c1, c2, c2_source, c2_sink;
   GPU_Vector<gpurandState> curand_states;
   GPU_Vector<double> batch_momentum_;
+  bool batch_mass_initialized_ = false;
   GPU_Vector<gpurandState> curand_states_source;
   GPU_Vector<gpurandState> curand_states_sink;
 

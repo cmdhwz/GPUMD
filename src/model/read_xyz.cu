@@ -735,8 +735,10 @@ void initialize_batch_position(
     reference_velocity = 1;
     reference_types = symbols.size();
   } else {
-    printf("Reading batch restart %s.\n", reference_file.c_str());
-    read_one_xyz(reference_file, symbols, reference_velocity, reference_types, reference_box, reference_group, reference_storage);
+    const bool first_batch = filenames.front() == reference_file;
+    if (first_batch) printf("Reading batch restart %s.\n", reference_file.c_str());
+    read_one_xyz(reference_file, symbols, reference_velocity, reference_types, reference_box,
+      reference_group, reference_storage, 0, first_batch);
   }
   if (!reference_velocity) PRINT_INPUT_ERROR("Every batch restart must contain velocities.");
   const int N = reference.number_of_atoms;
@@ -754,7 +756,6 @@ void initialize_batch_position(
     int frame_velocity = 0, frame_types = 0;
     const Atom* frame = &reference;
     if (filenames[b] != reference_file) {
-      printf("Reading batch restart %s.\n", filenames[b].c_str());
       read_one_xyz(filenames[b], symbols, frame_velocity, frame_types, frame_box, frame_group, frame_storage, 0, false);
       frame = &frame_storage;
       bool same_groups = frame_group.size() == reference_group.size();
@@ -774,6 +775,7 @@ void initialize_batch_position(
     std::copy(frame->cpu_type.begin(), frame->cpu_type.end(), atom.cpu_type.begin() + offset);
     std::copy(frame->cpu_mass.begin(), frame->cpu_mass.end(), atom.cpu_mass.begin() + offset);
     std::copy(frame->cpu_charge.begin(), frame->cpu_charge.end(), atom.cpu_charge.begin() + offset);
+    if (snapshot) continue; // hnemd_batch current clones the state directly on device.
     for (int d = 0; d < 3; ++d) {
       std::copy_n(frame->cpu_position_per_atom.begin() + d * N, N, atom.cpu_position_per_atom.begin() + d * total + offset);
       std::copy_n(frame->cpu_velocity_per_atom.begin() + d * N, N, atom.cpu_velocity_per_atom.begin() + d * total + offset);

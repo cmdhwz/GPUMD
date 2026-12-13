@@ -70,19 +70,49 @@ static __global__ void gpu_batch_energy(
   }
 }
 
+// All three directions start at the same state. Return only the COM diagnostics.
+static __global__ void gpu_clone_current(int n, int lanes, const double* mass,
+  const double* x, const double* v, double* positions, double* velocities, double* momentum)
+{
+  const int d = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ double sums[256];
+  double value = 0.0;
+  for (int i = tid; i < n; i += blockDim.x) {
+    const double pos = x[d * n + i], vel = v[d * n + i];
+    value += mass[i] * vel;
+    for (int lane = 0; lane < lanes; ++lane) {
+      const int dst = (d * lanes + lane) * n + i;
+      positions[dst] = pos;
+      velocities[dst] = vel;
+    }
+  }
+  sums[tid] = value;
+  __syncthreads();
+  for (int offset = 128; offset; offset >>= 1) {
+    if (tid < offset) sums[tid] += sums[tid + offset];
+    __syncthreads();
+  }
+  if (tid == 0) momentum[d] = sums[0];
+}
+
+struct HnemdClone {
+  const double *position, *velocity;
+  int stride, start;
+};
+
 static __global__ void gpu_clone_batch_state(
-  int old_total, int total, const int* source_lanes, const int* source_offsets,
-  const int* offsets, const double* old_position, const double* old_velocity,
-  double* position, double* velocity)
+  int total, const HnemdClone* sources, const int* offsets, double* position, double* velocity)
 {
   const int lane = blockIdx.y;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int dst = offsets[lane] + i;
   if (dst >= offsets[lane + 1]) return;
-  const int src = source_offsets[source_lanes[lane]] + i;
+  const auto source = sources[lane];
   for (int d = 0; d < 3; ++d) {
-    position[d * total + dst] = old_position[d * old_total + src];
-    velocity[d * total + dst] = old_velocity[d * old_total + src];
+    const int src = d * source.stride + source.start + i;
+    position[d * total + dst] = source.position[src];
+    velocity[d * total + dst] = source.velocity[src];
   }
 }
 
@@ -282,50 +312,53 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   execute_run_in(run_input);
 }
 
-bool Run::same_wpe_binding(int a, int b) const
+bool HnemdWarmupState::same_binding(int a, const HnemdWarmupState& other, int b) const
 {
-  const int na = nvt_lane_offsets_[a + 1] - nvt_lane_offsets_[a];
-  const int nb = nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b];
-  const Box& x = nvt_boxes_[a];
-  const Box& y = nvt_boxes_[b];
+  const int na = offsets[a + 1] - offsets[a];
+  const int nb = other.offsets[b + 1] - other.offsets[b];
+  const Box& x = boxes[a];
+  const Box& y = other.boxes[b];
   return na == nb && x.pbc_x == y.pbc_x && x.pbc_y == y.pbc_y && x.pbc_z == y.pbc_z &&
     std::equal(x.cpu_h, x.cpu_h + 9, y.cpu_h) &&
-    std::equal(atom.cpu_type.begin() + nvt_lane_offsets_[a],
-               atom.cpu_type.begin() + nvt_lane_offsets_[a + 1],
-               atom.cpu_type.begin() + nvt_lane_offsets_[b]);
+    std::equal(atom.cpu_type.begin() + offsets[a], atom.cpu_type.begin() + offsets[a + 1],
+               other.atom.cpu_type.begin() + other.offsets[b]);
 }
 
-Run::Run(const Run& warmup, const std::vector<int>& source_lanes,
+Run::Run(const std::vector<const HnemdWarmupState*>& warmups, const std::vector<int>& source_lanes,
           const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch,
           const std::vector<HnemdLane>& lanes)
 {
   if (!lanes.empty() && lanes.size() != source_lanes.size())
     PRINT_INPUT_ERROR("HNEMD lane settings do not match the warmup mapping.");
   atom.hnemd_lanes = lanes;
-  if (!warmup.nvt_batch_ || source_lanes.empty() || source_lanes.size() != batch_outputs.size())
+  if (source_lanes.empty() || source_lanes.size() != batch_outputs.size() || warmups.size() != source_lanes.size())
     PRINT_INPUT_ERROR("Invalid HNEMD warmup handoff.");
+  const auto& warmup = *warmups.front();
   const int first = source_lanes.front();
-  if (first < 0 || first >= static_cast<int>(warmup.nvt_boxes_.size()))
+  if (first < 0 || first >= static_cast<int>(warmup.boxes.size()))
     PRINT_INPUT_ERROR("Invalid HNEMD warmup lane.");
-  const int n = warmup.nvt_lane_offsets_[first + 1] - warmup.nvt_lane_offsets_[first];
+  const int n = warmup.offsets[first + 1] - warmup.offsets[first];
+  std::vector<HnemdClone> sources;
+  int max_atoms = 0;
   nvt_lane_offsets_.push_back(0);
   size_t group_count = 0;
-  for (int s : source_lanes) {
-    if (s < 0 || s >= static_cast<int>(warmup.nvt_boxes_.size()))
+  for (size_t b = 0; b < source_lanes.size(); ++b) {
+    const auto& warmup = *warmups[b];
+    const int s = source_lanes[b];
+    if (s < 0 || s >= static_cast<int>(warmup.boxes.size()))
       PRINT_INPUT_ERROR("Invalid HNEMD warmup lane.");
-    const int count = warmup.nvt_lane_offsets_[s + 1] - warmup.nvt_lane_offsets_[s];
+    const int count = warmup.offsets[s + 1] - warmup.offsets[s];
+    max_atoms = std::max(max_atoms, count);
+    sources.push_back({warmup.atom.position_per_atom.data(), warmup.atom.velocity_per_atom.data(),
+                       warmup.atom.number_of_atoms, warmup.offsets[s]});
     if (count > INT_MAX / 9 - nvt_lane_offsets_.back())
       PRINT_INPUT_ERROR("Invalid total number of batch atoms.");
     if (!native_batch && count != n)
       PRINT_INPUT_ERROR("WPE HNEMD lanes must have equal atom counts.");
     nvt_lane_offsets_.push_back(nvt_lane_offsets_.back() + count);
-    group_count = std::max(group_count, warmup.nvt_groups_[s].size());
+    group_count = std::max(group_count, warmup.groups[s].size());
   }
   const int total = nvt_lane_offsets_.back();
-  int max_atoms = 0;
-  for (size_t b = 0; b < source_lanes.size(); ++b)
-    max_atoms = std::max(max_atoms, nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b]);
-  const int old_total = warmup.atom.number_of_atoms;
   atom.number_of_atoms = total;
   atom.batch_outputs = batch_outputs;
   atom.cpu_atom_symbol.resize(total);
@@ -340,20 +373,21 @@ Run::Run(const Run& warmup, const std::vector<int>& source_lanes,
     group[g].cpu_label.resize(total);
   }
   for (size_t b = 0; b < source_lanes.size(); ++b) {
+    const auto& warmup = *warmups[b];
     const int s = source_lanes[b];
-    const int src = warmup.nvt_lane_offsets_[s], dst = nvt_lane_offsets_[b];
+    const int src = warmup.offsets[s], dst = nvt_lane_offsets_[b];
     const int count = nvt_lane_offsets_[b + 1] - dst;
     std::copy_n(warmup.atom.cpu_atom_symbol.begin() + src, count, atom.cpu_atom_symbol.begin() + dst);
     std::copy_n(warmup.atom.cpu_type.begin() + src, count, atom.cpu_type.begin() + dst);
     std::copy_n(warmup.atom.cpu_mass.begin() + src, count, atom.cpu_mass.begin() + dst);
     std::copy_n(warmup.atom.cpu_charge.begin() + src, count, atom.cpu_charge.begin() + dst);
     for (size_t g = 0; g < group.size(); ++g) {
-      if (g < warmup.nvt_groups_[s].size()) {
-        group[g].number = std::max(group[g].number, warmup.nvt_groups_[s][g].number);
-        std::copy_n(warmup.nvt_groups_[s][g].cpu_label.begin(), count, group[g].cpu_label.begin() + dst);
+      if (g < warmup.groups[s].size()) {
+        group[g].number = std::max(group[g].number, warmup.groups[s][g].number);
+        std::copy_n(warmup.groups[s][g].cpu_label.begin(), count, group[g].cpu_label.begin() + dst);
       }
     }
-    nvt_boxes_.push_back(warmup.nvt_boxes_[s]);
+    nvt_boxes_.push_back(warmup.boxes[s]);
   }
   for (size_t g = 0; g < group.size(); ++g) {
     group[g].find_size(total, g);
@@ -396,13 +430,28 @@ Run::Run(const Run& warmup, const std::vector<int>& source_lanes,
 #endif
   integrate.set_batch_temperature(batch_temperature);
   allocate_memory_gpu(group, atom, thermo, false);
-  GPU_Vector<int> sources_gpu(source_lanes.size());
-  sources_gpu.copy_from_host(source_lanes.data());
-  gpu_clone_batch_state<<<dim3((max_atoms + 255) / 256, source_lanes.size()), 256>>>(
-    old_total, total, sources_gpu.data(), warmup.nvt_lane_offsets_gpu_.data(),
-    nvt_lane_offsets_gpu_.data(), warmup.atom.position_per_atom.data(),
-    warmup.atom.velocity_per_atom.data(), atom.position_per_atom.data(), atom.velocity_per_atom.data());
+  GPU_Vector<HnemdClone> sources_gpu(sources.size());
+  sources_gpu.copy_from_host(sources.data());
+  gpu_clone_batch_state<<<dim3((max_atoms + 255) / 256, sources.size()), 256>>>(
+    total, sources_gpu.data(), nvt_lane_offsets_gpu_.data(),
+    atom.position_per_atom.data(), atom.velocity_per_atom.data());
   GPU_CHECK_KERNEL
+}
+
+// Keep just the final states while releasing each warmup model and its RNG workspace.
+void Run::take_hnemd_warmup(HnemdWarmupState& state)
+{
+  state.number_of_types = number_of_types;
+  state.boxes.swap(nvt_boxes_);
+  state.offsets.swap(nvt_lane_offsets_);
+  state.groups.swap(nvt_groups_);
+  state.atom.number_of_atoms = atom.number_of_atoms;
+  state.atom.cpu_atom_symbol.swap(atom.cpu_atom_symbol);
+  state.atom.cpu_type.swap(atom.cpu_type);
+  state.atom.cpu_mass.swap(atom.cpu_mass);
+  state.atom.cpu_charge.swap(atom.cpu_charge);
+  state.atom.position_per_atom.swap(atom.position_per_atom);
+  state.atom.velocity_per_atom.swap(atom.velocity_per_atom);
 }
 
 void Run::run_hnemd(const RunInput& run_input)
@@ -416,10 +465,13 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
 #ifdef GPUMD_WPE_ENABLED
   force.set_nve_batch_native(native_batch);
 #endif
-  print_line_1();
-  printf("Started initializing positions and related parameters.\n");
-  fflush(stdout);
-  print_line_2();
+  const bool nve_batch = !batch_files.empty() && !hnemd_batch;
+  if (!nve_batch) {
+    print_line_1();
+    printf("Started initializing positions and related parameters.\n");
+    fflush(stdout);
+    print_line_2();
+  }
 
   has_replicate_ = parse_initial_replicate(run_input, replicate_size_);
 
@@ -447,16 +499,29 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
   velocity.initialize_cpu(
     has_velocity_in_xyz, 300, atom, false, 123);
 
+  allocate_memory_gpu(group, atom, thermo, !snapshot);
   if (box.batch_mode) {
     printf("Initialized %d trajectories with their restart positions and velocities.\n", box.batch_count);
     const int total = atom.number_of_atoms;
     const int n = total / box.batch_count;
+    double snapshot_momentum[3] = {};
+    if (snapshot) {
+      GPU_Vector<double> momentum(3);
+      gpu_clone_current<<<3, 256>>>(n, box.batch_count, atom.mass.data(),
+        snapshot->position_per_atom.data(), snapshot->velocity_per_atom.data(),
+        atom.position_per_atom.data(), atom.velocity_per_atom.data(), momentum.data());
+      GPU_CHECK_KERNEL
+      momentum.copy_to_host(snapshot_momentum);
+    }
     for (int b = 0; b < box.batch_count; ++b) {
-      double mass = 0.0, momentum[3] = {0.0, 0.0, 0.0};
+      double mass = 0.0, momentum[3];
+      std::copy_n(snapshot_momentum, 3, momentum);
       for (int i = b * n; i < (b + 1) * n; ++i) {
         mass += atom.cpu_mass[i];
-        for (int d = 0; d < 3; ++d)
-          momentum[d] += atom.cpu_mass[i] * atom.cpu_velocity_per_atom[d * total + i];
+        if (!snapshot) {
+          for (int d = 0; d < 3; ++d)
+            momentum[d] += atom.cpu_mass[i] * atom.cpu_velocity_per_atom[d * total + i];
+        }
       }
       fprintf(batch_diagnostics_file(), "%s lane %d (%s): v_cm = (%.10g, %.10g, %.10g) A/fs\n",
         box.hnemd_batch ? "hnemd_batch" : "nve_batch", b + 1, atom.batch_outputs[b].c_str(), momentum[0] / mass / TIME_UNIT_CONVERSION,
@@ -468,12 +533,12 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
     printf("Initialized velocities with default T = 300 K.\n");
   }
 
-  allocate_memory_gpu(group, atom, thermo);
-
-  print_line_1();
-  printf("Finished initializing positions and related parameters.\n");
-  fflush(stdout);
-  print_line_2();
+  if (!nve_batch) {
+    print_line_1();
+    printf("Finished initializing positions and related parameters.\n");
+    fflush(stdout);
+    print_line_2();
+  }
 
   execute_run_in(run_input);
 }
@@ -485,19 +550,20 @@ void Run::snapshot(Atom& output, Box& output_box)
   output.cpu_type = atom.cpu_type;
   output.cpu_mass = atom.cpu_mass;
   output.cpu_charge = atom.cpu_charge;
-  output.cpu_position_per_atom.resize(3 * atom.number_of_atoms);
-  output.cpu_velocity_per_atom.resize(3 * atom.number_of_atoms);
-  atom.position_per_atom.copy_to_host(output.cpu_position_per_atom.data());
-  atom.velocity_per_atom.copy_to_host(output.cpu_velocity_per_atom.data());
+  output.position_per_atom.swap(atom.position_per_atom);
+  output.velocity_per_atom.swap(atom.velocity_per_atom);
   output_box = box;
 }
 
 void Run::execute_run_in(const RunInput& run_input)
 {
-  print_line_1();
-  printf("Started executing the commands in run.in.\n");
-  fflush(stdout);
-  print_line_2();
+  const bool nve_batch = box.batch_mode && !nvt_batch_ && !box.hnemd_batch;
+  if (!nve_batch) {
+    print_line_1();
+    printf("Started executing the commands in run.in.\n");
+    fflush(stdout);
+    print_line_2();
+  }
 
   bool first_effective_command = true;
   for (const auto& line : run_input.lines()) {
@@ -525,10 +591,12 @@ void Run::execute_run_in(const RunInput& run_input)
     PRINT_INPUT_ERROR("The last ensemble is not followed by a run.");
   }
 
-  print_line_1();
-  printf("Finished executing the commands in run.in.\n");
-  fflush(stdout);
-  print_line_2();
+  if (!nve_batch) {
+    print_line_1();
+    printf("Finished executing the commands in run.in.\n");
+    fflush(stdout);
+    print_line_2();
+  }
 
 }
 
@@ -697,9 +765,14 @@ void Run::perform_a_run(const int number_of_steps)
 
     if (nvt_batch_) {
       if (output_fields) {
-        for (int b = 0; b < box.batch_count; ++b)
-          batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields,
-            box.npt_batch ? npt_->thermo(b) : nullptr);
+        if (!box.npt_batch && output_fields == Batch_Output::thermodynamics &&
+            integrate.get_fixed_group() == -1 && integrate.get_move_group() == -1) {
+          Batch_Output::write_batch_thermo(batch_outputs, step, box, nvt_boxes_, atom);
+        } else {
+          for (int b = 0; b < box.batch_count; ++b)
+            batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields,
+              box.npt_batch ? npt_->thermo(b) : nullptr);
+        }
       }
     } else measure.end_of_step(
       number_of_steps,
@@ -716,7 +789,10 @@ void Run::perform_a_run(const int number_of_steps)
       force);
 
     int base = (10 <= number_of_steps) ? (number_of_steps / 10) : 1;
-    if (0 == (step + 1) % base) {
+    if (report_energy) {
+      printf("    NVE %d/%d steps (%lld%%)\n", step + 1, number_of_steps, 100LL * (step + 1) / number_of_steps);
+      fflush(stdout);
+    } else if (!nve_batch && (step + 1) % base == 0) {
       printf("    %d steps completed.\n", step + 1);
       fflush(stdout);
     }

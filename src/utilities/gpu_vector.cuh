@@ -17,6 +17,7 @@
 
 #include "error.cuh"
 #include "gpu_macro.cuh"
+#include <utility>
 
 namespace
 {
@@ -59,6 +60,15 @@ public:
   {
     allocated_ = false;
     resize(size, value, memory_type);
+  }
+
+  void swap(GPU_Vector& other) noexcept
+  {
+    std::swap(allocated_, other.allocated_);
+    std::swap(size_, other.size_);
+    std::swap(memory_, other.memory_);
+    std::swap(memory_type_, other.memory_type_);
+    std::swap(data_, other.data_);
   }
 
   // deallocate memory
@@ -203,5 +213,5 @@ private:
   size_t size_;             // number of elements
   size_t memory_;           // memory in bytes
   Memory_Type memory_type_; // global or unified memory
-  T* data_;                 // data pointer
+  T* data_ = nullptr;                 // data pointer
 };

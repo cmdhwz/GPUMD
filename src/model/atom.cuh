@@ -27,6 +27,7 @@ public:
   int number_of_atoms = 0;
   std::vector<std::string> batch_outputs;
   std::vector<HnemdLane> hnemd_lanes;
+  HnemdStep hnemd_step;
   std::vector<int> cpu_type;
   std::vector<int> cpu_type_size;
   std::vector<double> cpu_mass;

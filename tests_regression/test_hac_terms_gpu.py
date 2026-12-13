@@ -3,6 +3,7 @@
 
 import argparse
 import math
+import platform
 from pathlib import Path
 import random
 import shutil
@@ -75,7 +76,16 @@ def main():
             references.append(list(currents(root / f"dump{lane}.xyz")))
         (root / "run.in").write_text(f"nve_batch 3 inputs 300 {backend}\n" + common +
                                      "compute_hac 3 7 4\nhac_terms on\nrun 31\n")
-        subprocess.run([exe], cwd=root, check=True, timeout=120)
+        result = subprocess.run([exe], cwd=root, check=True, timeout=120, stdout=subprocess.PIPE, text=True)
+        log = result.stdout
+        assert log.count("NVE 31/31 steps (100%)") == 2, log
+        assert "nve_batch 2/2 complete. HAC written for 4/4 trajectories." in log, log
+        if platform.libc_ver()[0] == "glibc":
+            assert log.count("Use the NEP4 potential with ") == 1, log
+        diagnostics = (root / "batch_diagnostics.out").read_text()
+        for lane in range(len(references)):
+            mapping = f"inputs/{lane}.xyz -> hac_file_{lane}.out"
+            assert mapping in diagnostics and mapping not in log
         assert len(list(root.glob("hac_terms_*.out"))) == len(references)
         for lane, frames in enumerate(references):
             check(root / f"hac_terms_file_{lane}.out", frames)

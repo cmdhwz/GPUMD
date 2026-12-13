@@ -90,6 +90,9 @@ private:
   std::vector<double> signed_fields_;
   GPU_Vector<double> inverse_mean_mass_;
   std::vector<double> heat_cpu_;
+  int buffer_rows_ = 1;
+  int flushed_step_ = 0;
+  void write_windows(Atom& atom, Box& box, double temperature, int step);
   int uniform_interval_ = 0;
   int next_output_ = 0;
 };

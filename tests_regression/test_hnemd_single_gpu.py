@@ -11,9 +11,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "potentials/nep/Si_2022_NEP4_4body.txt"
-STEPS = 204
-# a/b/e share a wave: a/b share an SHC group, while e has different sampling.
-# c has a different warmup; g disables SHC in the final, two-lane wave.
+STEPS = 237  # more than 32 output windows for a, plus an incomplete window
+# a/b/c share production despite different warmups. Only a/b share an SHC group.
+# e/f/g share the second wave. g disables SHC.
 CASES = {
     "a": ("x", "7 0.0001 0 0", "1 100 0 8 20"),
     "b": ("y", "11 0 -0.0002 0", "1 100 1 11 25"),
@@ -75,6 +75,8 @@ def run(executable, work, names, wpe, terms, changed=False):
                             stderr=subprocess.STDOUT, timeout=1200)
     if result.returncode:
         raise AssertionError(f"GPUMD failed in {work}:\n{result.stdout}")
+    if len(names) == len(CASES):
+        assert result.stdout.count("3 equilibrated structures, 3 driven trajectories") == 2
     for name in names:
         thermo = (work / name / "thermo.out").read_text(encoding="utf-8").splitlines()
         rows = [line for line in thermo if line.strip() and not line.lstrip().startswith("#")]
@@ -103,6 +105,8 @@ def compare(left, right, count, columns, tolerance):
 def check_pair(reference, actual, name, terms):
     axis, drive, shc = CASES[name]
     interval = int(drive.split()[0])
+    compare(reference / name / "thermo.out", actual / name / "thermo.out",
+            4 if name == "c" else 3, 18, 2e-4)
     compare(reference / name / f"kappa_{axis}.out", actual / name / f"kappa_{axis}.out",
             STEPS // interval, 5, 2e-4)
     shc_path = actual / name / f"shc_{axis}.out"

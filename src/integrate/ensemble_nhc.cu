@@ -205,10 +205,13 @@ void Ensemble_NHC::initialize_run(
     if (box.hnemd_batch) {
       const int count = box.batch_count * NOSE_HOOVER_CHAIN_LENGTH;
       std::vector<double> pos(count), vel(count), mas(count);
-      int max_atoms = 0;
+      std::vector<int> offsets(1, 0);
+      bool uniform = true;
       for (int lane = 0; lane < box.batch_count; ++lane) {
         const int lane_atoms = get_lane_size_host(box, lane, atom.number_of_atoms);
-        if (lane_atoms > max_atoms) max_atoms = lane_atoms;
+        const int tiles = (lane_atoms + 255) / 256;
+        offsets.push_back(offsets.back() + tiles);
+        if (tiles != offsets[1]) uniform = false;
         for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
           const int j = lane * NOSE_HOOVER_CHAIN_LENGTH + i;
           pos[j] = pos_nhc1[i];
@@ -219,9 +222,26 @@ void Ensemble_NHC::initialize_run(
       batch_pos_nhc_.resize(count);
       batch_vel_nhc_.resize(count);
       batch_mas_nhc_.resize(count);
-      batch_blocks_per_lane_ = (max_atoms + 255) / 256;
-      batch_kinetic_parts_.resize(box.batch_count * batch_blocks_per_lane_);
+      atom.hnemd_step = {};
+      auto& grid = atom.hnemd_step.tiles;
+      grid.total = offsets.back();
+      grid.width = offsets[1];
+      if (!uniform) {
+        std::vector<int> lanes(grid.total);
+        for (int l = 0; l < box.batch_count; ++l)
+          for (int j = offsets[l]; j < offsets[l + 1]; ++j) lanes[j] = l;
+        tile_offsets_.resize(offsets.size());
+        tile_lanes_.resize(lanes.size());
+        tile_offsets_.copy_from_host(offsets.data());
+        tile_lanes_.copy_from_host(lanes.data());
+        grid.offsets = tile_offsets_.data();
+        grid.lanes = tile_lanes_.data();
+      }
+      kinetic_ready_ = false;
+      batch_kinetic_parts_.resize(grid.total);
       batch_factors_.resize(box.batch_count);
+      atom.hnemd_step.kinetic = batch_kinetic_parts_.data();
+      atom.hnemd_step.scales = batch_factors_.data();
       batch_pos_nhc_.copy_from_host(pos.data());
       batch_vel_nhc_.copy_from_host(vel.data());
       batch_mas_nhc_.copy_from_host(mas.data());
@@ -291,9 +311,12 @@ static __host__ __device__ double nhc(
       double G = vel_eta[M - 2] * vel_eta[M - 2] / mas_eta[M - 2] - kT;
       vel_eta[M - 1] += dt4 * G;
 
+      // Each upper thermostat is unchanged until its lower neighbour has
+      // completed both sweeps. Reuse the same exponent without changing the splitting.
+      double damping[NOSE_HOOVER_CHAIN_LENGTH - 1];
       // update thermostat velocities from M - 2 to 0:
       for (int m = M - 2; m >= 0; m--) {
-        double tmp = exp(-dt8 * vel_eta[m + 1] / mas_eta[m + 1]);
+        double tmp = damping[m] = exp(-dt8 * vel_eta[m + 1] / mas_eta[m + 1]);
         if (m == 0) {
           G = Ek2 - dN * kT;
         } else {
@@ -314,7 +337,7 @@ static __host__ __device__ double nhc(
 
       // update thermostat velocities from 0 to M - 2:
       for (int m = 0; m < M - 1; m++) {
-        double tmp = exp(-dt8 * vel_eta[m + 1] / mas_eta[m + 1]);
+        const double tmp = damping[m];
         if (m == 0) {
           G = Ek2 - dN * kT;
         } else {
@@ -332,11 +355,11 @@ static __host__ __device__ double nhc(
 }
 
 static __global__ void gpu_nhc_batch_kinetic(
-  const int n, Box box, const int blocks_per_lane, const double* mass,
-  double* velocity, double* parts, const double* force, const double time_step)
+  const int n, Box box, HnemdStep state, const double* mass,
+  double* velocity, double* force, const double time_step)
 {
-  const int lane = blockIdx.x / blocks_per_lane;
-  const int part = blockIdx.x % blocks_per_lane;
+  const int lane = state.tiles.lane(blockIdx.x);
+  const int part = blockIdx.x - state.tiles.begin(lane);
   const int tid = threadIdx.x;
   const int begin = get_lane_begin(box, lane, n);
   const int lane_n = get_lane_end(box, lane, n) - begin;
@@ -349,6 +372,9 @@ static __global__ void gpu_nhc_batch_kinetic(
     double vy = velocity[i + n];
     double vz = velocity[i + 2 * n];
     if (force) {
+      const double weight = state.inverse_mean_mass ? mass[i] * state.inverse_mean_mass[lane] : 1.0;
+      for (int d = 0; d < 3; ++d)
+        force[i + d * n] -= weight * state.mean_force[3 * lane + d];
       const double mass_inv = 1.0 / mass[i];
       const double ax = force[i] * mass_inv;
       const double ay = force[i + n] * mass_inv;
@@ -369,18 +395,18 @@ static __global__ void gpu_nhc_batch_kinetic(
     if (tid < stride) sum[tid] += sum[tid + stride];
     __syncthreads();
   }
-  if (tid == 0) parts[blockIdx.x] = sum[0];
+  if (tid == 0) state.kinetic[blockIdx.x] = sum[0];
 }
 
 static __global__ void gpu_nhc_batch_chains(
-  const int n, Box box, const int blocks_per_lane, const double kT, const double dt2,
+  const int n, Box box, HnemdTiles tiles, const double kT, const double dt2,
   const double* parts, double* pos, double* vel, const double* mas, double* factors)
 {
   const int lane = blockIdx.x * blockDim.x + threadIdx.x;
   if (lane < box.batch_count) {
     const int lane_n = get_lane_end(box, lane, n) - get_lane_begin(box, lane, n);
     double ek2 = 0.0;
-    for (int i = 0; i < blocks_per_lane; ++i) ek2 += parts[lane * blocks_per_lane + i];
+    for (int i = tiles.begin(lane); i < tiles.begin(lane + 1); ++i) ek2 += parts[i];
     double local_pos[NOSE_HOOVER_CHAIN_LENGTH];
     double local_vel[NOSE_HOOVER_CHAIN_LENGTH];
     double local_mas[NOSE_HOOVER_CHAIN_LENGTH];
@@ -399,25 +425,12 @@ static __global__ void gpu_nhc_batch_chains(
   }
 }
 
-static __global__ void gpu_nhc_batch_scale(
-  const int n, Box box, const double* factors, double* velocity)
-{
-  const int lane = blockIdx.y;
-  const int i = get_lane_begin(box, lane, n) + blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < get_lane_end(box, lane, n)) {
-    const double factor = factors[lane];
-    velocity[i] *= factor;
-    velocity[i + n] *= factor;
-    velocity[i + 2 * n] *= factor;
-  }
-}
-
 static __global__ void gpu_nhc_batch_scale_verlet(
-  const int n, Box box, const double time_step, const double* factors,
+  const int n, Box box, HnemdTiles tiles, const double time_step, const double* factors,
   const double* mass, const double* force, double* position, double* velocity)
 {
-  const int lane = blockIdx.y;
-  const int i = get_lane_begin(box, lane, n) + blockIdx.x * blockDim.x + threadIdx.x;
+  const int lane = tiles.lane(blockIdx.x);
+  const int i = get_lane_begin(box, lane, n) + (blockIdx.x - tiles.begin(lane)) * blockDim.x + threadIdx.x;
   if (i < get_lane_end(box, lane, n)) {
     const double factor = factors[lane];
     const double mass_inv = 1.0 / mass[i];
@@ -437,25 +450,29 @@ static __global__ void gpu_nhc_batch_scale_verlet(
 void Ensemble_NHC::thermostat_batch(const double time_step, Atom& atom, const Box& box, bool first)
 {
   const int n = atom.number_of_atoms;
-  const int blocks_per_lane = batch_blocks_per_lane_;
-  gpu_nhc_batch_kinetic<<<box.batch_count * blocks_per_lane, 256>>>(
-    n, box, blocks_per_lane, atom.mass.data(), atom.velocity_per_atom.data(), batch_kinetic_parts_.data(),
-    first ? nullptr : atom.force_per_atom.data(), time_step);
-  GPU_CHECK_KERNEL
+  const auto& state = atom.hnemd_step;
+  // From the second step on, the heat kernel has already reduced the exact
+  // scaled velocities using the same 256-thread tree.
+  if (!first || !kinetic_ready_) {
+    gpu_nhc_batch_kinetic<<<state.tiles.total, 256>>>(
+      n, box, state, atom.mass.data(), atom.velocity_per_atom.data(),
+      first ? nullptr : atom.force_per_atom.data(), time_step);
+    GPU_CHECK_KERNEL
+  }
   gpu_nhc_batch_chains<<<(box.batch_count + 31) / 32, 32>>>(
-    n, box, blocks_per_lane, K_B * temperature, time_step * 0.5,
+    n, box, state.tiles, K_B * temperature, time_step * 0.5,
     batch_kinetic_parts_.data(), batch_pos_nhc_.data(), batch_vel_nhc_.data(),
     batch_mas_nhc_.data(), batch_factors_.data());
   GPU_CHECK_KERNEL
   if (first) {
-    gpu_nhc_batch_scale_verlet<<<dim3(blocks_per_lane, box.batch_count), 256>>>(
-      n, box, time_step, batch_factors_.data(), atom.mass.data(), atom.force_per_atom.data(),
+    gpu_nhc_batch_scale_verlet<<<state.tiles.total, 256>>>(
+      n, box, state.tiles, time_step, batch_factors_.data(), atom.mass.data(), atom.force_per_atom.data(),
       atom.position_per_atom.data(), atom.velocity_per_atom.data());
+    GPU_CHECK_KERNEL
   } else {
-    gpu_nhc_batch_scale<<<dim3(blocks_per_lane, box.batch_count), 256>>>(
-      n, box, batch_factors_.data(), atom.velocity_per_atom.data());
+    // HNEMD applies the scale before sampling and before SHC reads velocities.
+    kinetic_ready_ = true;
   }
-  GPU_CHECK_KERNEL
 }
 
 void Ensemble_NHC::integrate_nvt_nhc_1(

@@ -32,16 +32,21 @@ class RunInput;
 // The WPE PIMD interface accepts at most this many bindings per force queue.
 constexpr int WPE_MAX_QUEUE_LANES = 128;
 
-#ifdef GPUMD_WPE_ENABLED
 struct WpeBatchPointers {
   double *position, *potential, *force, *virial;
 };
-#endif
 
 class Force
 {
 public:
   Force(void);
+  const WpeBatchPointers* hnemd_wpe_lanes() {
+#ifdef GPUMD_WPE_ENABLED
+    if (!use_native_batch_ && wpe_batch_request_count_ > 1)
+      return wpe_queue_buffers_.pointers.data();
+#endif
+    return nullptr;
+  }
   void set_deepmd_batch(bool enabled);
 
   void parse_potential(

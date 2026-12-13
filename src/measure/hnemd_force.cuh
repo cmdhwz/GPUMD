@@ -17,6 +17,9 @@
 
 #include "utilities/gpu_vector.cuh"
 #include "model/box.cuh"
+#include "model/hnemd_lane.cuh"
+
+struct WpeBatchPointers;
 
 struct HnemdEnergyDrive {
   const double* mass = nullptr;
@@ -24,6 +27,9 @@ struct HnemdEnergyDrive {
   const double* potential = nullptr;
   const double* inverse_mean_mass = nullptr;
   double kT = 0.0;
+  const WpeBatchPointers* wpe = nullptr;
+  HnemdTiles tiles;
+  bool defer_correction = false;
 };
 
 void apply_hnemd_force(

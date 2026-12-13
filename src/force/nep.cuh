@@ -34,8 +34,7 @@ struct NEP_Data {
   GPU_Vector<int> NN_angular;   // angular neighbor list
   GPU_Vector<int> NL_angular;   // angular neighbor list
   GPU_Vector<float> parameters; // parameters to be optimized
-  std::vector<int> cpu_NN_radial;
-  std::vector<int> cpu_NN_angular;
+  GPU_Vector<int> neighbor_max;
 };
 
 class NEP : public Potential

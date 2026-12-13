@@ -18,6 +18,7 @@
 #include "pimd_batch.cuh"
 #include "run.cuh"
 #include "utilities/error.cuh"
+#include "utilities/batch_diagnostics.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/main_common.cuh"
 #include "utilities/run_input.cuh"
@@ -54,8 +55,8 @@
 
 void print_welcome_information();
 
-#if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
-// WPE writes mesh and model information directly to libc stdout.
+#if defined(__GLIBC__)
+// GPUMD and WPE write mesh and model information directly to libc stdout.
 class BatchMeshLog {
   FILE* destination = stdout;
   FILE* filter = nullptr;
@@ -114,6 +115,12 @@ class BatchMeshLog {
         if (std::fwrite(log.summary.data(), 1, log.summary.size(), log.destination) != log.summary.size()) return 0;
         log.summary.clear();
       }
+      constexpr char engine[] = "Potential engine: Wisevolve Potential Engine ";
+      if (log.filter_summaries && log.line_start && newline && length >= sizeof(engine) &&
+          std::memcmp(data, engine, sizeof(engine) - 1) == 0 && !log.summaries.emplace(data, length).second) {
+        data += length;
+        continue;
+      }
       constexpr char prefix[] = "PPPM mesh: ";
       bool duplicate = log.line_start && newline && length >= sizeof(prefix) &&
         std::memcmp(data, prefix, sizeof(prefix) - 1) == 0 &&
@@ -126,7 +133,7 @@ class BatchMeshLog {
   }
 
 public:
-  explicit BatchMeshLog(bool enabled, bool hnemd) : filter_summaries(hnemd)
+  explicit BatchMeshLog(bool enabled, bool deduplicate_models) : filter_summaries(deduplicate_models)
   {
     if (!enabled) return;
     cookie_io_functions_t io{};
@@ -652,7 +659,6 @@ static bool execute_nve_batch(const RunInput& input)
     }
     if (output.size() > name_limit || duplicate)
       output = "hac_index_" + std::to_string(files.size()) + ".out";
-    printf("nve_batch: %s -> %s\n", path.c_str(), output.c_str());
     outputs.push_back(output);
     files.push_back(path);
   }
@@ -660,11 +666,24 @@ static bool execute_nve_batch(const RunInput& input)
 #ifdef GPUMD_WPE_ENABLED
   if (!native_backend) batch_size = std::min(batch_size, WPE_MAX_QUEUE_LANES);
 #endif
+  const size_t batches = (files.size() - 1) / batch_size + 1;
+  printf("nve_batch: %zu trajectories, %zu batches, T_ref %g K, hac_terms %s. Details in batch_diagnostics.out.\n",
+    files.size(), batches, temperature, terms_enabled ? "on" : "off");
+  FILE* diagnostics = batch_diagnostics_file();
   for (size_t first = 0; first < files.size(); first += batch_size) {
     const size_t last = std::min(first + static_cast<size_t>(batch_size), files.size());
     std::vector<std::string> paths(files.begin() + first, files.begin() + last);
     std::vector<std::string> output_names(outputs.begin() + first, outputs.begin() + last);
+    const size_t batch = first / batch_size + 1;
+    printf("nve_batch %zu/%zu: trajectories %zu-%zu of %zu.\n", batch, batches, first + 1, last, files.size());
+    fflush(stdout);
+    fprintf(diagnostics, "nve_batch %zu/%zu\n", batch, batches);
+    for (size_t i = first; i < last; ++i)
+      fprintf(diagnostics, "nve_batch: %s -> %s\n", files[i].c_str(), outputs[i].c_str());
+    fflush(diagnostics);
     Run run(batch_input, paths, output_names, temperature, files.front(), native_backend);
+    printf("nve_batch %zu/%zu complete. HAC written for %zu/%zu trajectories.\n", batch, batches, last, files.size());
+    fflush(stdout);
   }
   return true;
 }
@@ -965,7 +984,6 @@ static bool execute_hnemd_structure_batch(
   is_valid_int(batch_input.find_first("run")->tokens[1], &steps);
   double dt_fs = 1.0;
   if (const auto* dt = batch_input.find_first("time_step")) is_valid_real(dt->tokens[1], &dt_fs);
-  std::map<Schedule, std::vector<int>> batches;
   for (size_t i = 0; i < cases.size(); ++i) {
     const auto& lane = settings[i];
     if (lane.sample_interval) {
@@ -976,7 +994,6 @@ static bool execute_hnemd_structure_batch(
         printf("Warning: %s SHC max_omega exceeds the Nyquist limit of %g rad/ps.\n",
                cases[i].output_dir.c_str(), nyquist);
     }
-    batches[schedules[i]].push_back(static_cast<int>(i));
   }
   if (cases.front().xyz_path == source) {
     ensure_batch_directory(source + ".frames");
@@ -987,31 +1004,52 @@ static bool execute_hnemd_structure_batch(
     (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
   const size_t width = native_backend ? maximum : std::min(maximum, WPE_MAX_QUEUE_LANES / directions);
   printf("hnemd_batch: %zu structures, up to %zu structures per GPU wave.\n", cases.size(), width);
-  auto run_wave = [&](const RunInput& warmup_input, const std::vector<int>& indices) {
-    std::vector<BatchInput> selected;
-    std::vector<int> ids;
-    for (int index : indices) {
-      selected.push_back(cases[index]);
-      ids.push_back(rng_ids[index]);
+  const auto& ensemble = input.find_first("ensemble")->tokens;
+  auto run_wave = [&](const std::vector<int>& indices) {
+    // Only the warmup needs equal schedules. Preserve case IDs across both stages.
+    std::map<Schedule, std::vector<int>> scheduled;
+    for (size_t i = 0; i < indices.size(); ++i) scheduled[schedules[indices[i]]].push_back(i);
+    std::vector<std::unique_ptr<HnemdWarmupState>> storage;
+    std::vector<const HnemdWarmupState*> states(indices.size());
+    std::vector<int> local(indices.size());
+    for (const auto& batch : scheduled) {
+      std::ostringstream lan;
+      lan << "ensemble nvt_lan " << ensemble[2] << " " << ensemble[3] << " "
+          << std::setprecision(17) << batch.first.second;
+      warmup_lines[warmup_ensemble_line] = lan.str();
+      warmup_lines.back() = "run " + std::to_string(batch.first.first);
+      storage.emplace_back(new HnemdWarmupState);
+      std::vector<BatchInput> selected;
+      std::vector<int> ids;
+      for (int lane : batch.second) {
+        const int index = indices[lane];
+        states[lane] = storage.back().get();
+        local[lane] = selected.size();
+        selected.push_back(cases[index]);
+        ids.push_back(rng_ids[index]);
+      }
+      Run warmup(RunInput(warmup_lines), selected, ids, seed, initial_temperature, {}, temperatures, native_backend);
+      warmup.take_hnemd_warmup(*storage.back());
     }
-    std::unique_ptr<Run> warmup(new Run(
-      warmup_input, selected, ids, seed, initial_temperature, {}, temperatures, native_backend));
-
+    auto same_binding = [&](int a, int b) {
+      return states[a]->same_binding(local[a], *states[b], local[b]);
+    };
     std::vector<std::vector<int>> groups(1);
     bool use_native = native_backend;
-    for (int lane = 0; lane < static_cast<int>(selected.size()); ++lane) {
+    for (int lane = 0; lane < static_cast<int>(indices.size()); ++lane) {
       if (group_wpe) {
         auto target = std::find_if(groups.begin(), groups.end(), [&](const std::vector<int>& group) {
-          return group.empty() || warmup->same_wpe_binding(group.front(), lane);
+          return group.empty() || same_binding(group.front(), lane);
         });
         if (target == groups.end()) groups.push_back({lane});
         else target->push_back(lane);
       } else {
-        if (lane > 0 && !use_native && !warmup->same_wpe_binding(0, lane)) use_native = true;
+        if (lane > 0 && !use_native && !same_binding(0, lane)) use_native = true;
         groups.front().push_back(lane);
       }
     }
     for (const auto& group : groups) {
+      std::vector<const HnemdWarmupState*> warmups;
       std::vector<int> source_lanes;
       std::vector<std::string> output_lanes;
       std::vector<HnemdLane> lanes;
@@ -1020,54 +1058,46 @@ static bool execute_hnemd_structure_batch(
           const auto& cfg = settings[indices[lane]];
           const char axis = cfg.fe_x != 0 ? 'x' : cfg.fe_y != 0 ? 'y' : 'z';
           lanes.push_back(cfg);
-          source_lanes.push_back(lane);
-          output_lanes.push_back(selected[lane].output_dir + "/" + axis);
+          warmups.push_back(states[lane]);
+          source_lanes.push_back(local[lane]);
+          output_lanes.push_back(cases[indices[lane]].output_dir + "/" + axis);
           printf("HNEMD %s: field (%g %g %g) /A, interval %d, SHC interval %d.\n",
-                 selected[lane].output_dir.c_str(), cfg.fe_x, cfg.fe_y, cfg.fe_z,
+                 cases[indices[lane]].output_dir.c_str(), cfg.fe_x, cfg.fe_y, cfg.fe_z,
                  cfg.output_interval, cfg.sample_interval);
           continue;
         }
         for (char axis : {'x', 'y', 'z'}) {
-          source_lanes.push_back(lane);
-          output_lanes.push_back(selected[lane].output_dir + "/" + axis);
+          warmups.push_back(states[lane]);
+          source_lanes.push_back(local[lane]);
+          output_lanes.push_back(cases[indices[lane]].output_dir + "/" + axis);
         }
       }
       printf("hnemd_batch: %zu equilibrated structures, %zu driven trajectories; force backend: %s.\n",
              group.size(), source_lanes.size(), use_native ? "native" : "wpe");
-      Run driven(*warmup, source_lanes, output_lanes, temperature, use_native, lanes);
-      // Drop the warmup force model and RNG buffers before allocating production SHC histories.
-      if (&group == &groups.back()) warmup.reset();
+      Run driven(warmups, source_lanes, output_lanes, temperature, use_native, lanes);
+      if (&group == &groups.back()) storage.clear();
       if (single) driven.run_hnemd(driven_input(batch_input, lanes));
       else driven.run_hnemd(batch_input);
     }
   };
-  const auto& ensemble = input.find_first("ensemble")->tokens;
-  for (auto& batch : batches) {
-    std::ostringstream lan;
-    lan << "ensemble nvt_lan " << ensemble[2] << " " << ensemble[3] << " "
-        << std::setprecision(17) << batch.first.second;
-    warmup_lines[warmup_ensemble_line] = lan.str();
-    warmup_lines.back() = "run " + std::to_string(batch.first.first);
-    const RunInput warmup_input(warmup_lines);
-    const auto& order = batch.second;
-    if (group_wpe && width > 1 && order.size() > width) {
-      // Align queue boundaries with compatible models before slicing the input into waves.
-      std::map<std::string, std::vector<int>> queues;
-      for (int id : order) {
-        auto& queue = queues[batch_binding_key(cases[id])];
-        queue.push_back(id);
-        if (queue.size() == width) {
-          run_wave(warmup_input, queue);
-          queue.clear();
-        }
+  if (group_wpe && width > 1 && cases.size() > width) {
+    // Align queue boundaries with compatible models before slicing the input into waves.
+    std::map<std::string, std::vector<int>> queues;
+    for (size_t id = 0; id < cases.size(); ++id) {
+      auto& queue = queues[batch_binding_key(cases[id])];
+      queue.push_back(id);
+      if (queue.size() == width) {
+        run_wave(queue);
+        queue.clear();
       }
-      for (const auto& entry : queues)
-        if (!entry.second.empty()) run_wave(warmup_input, entry.second);
-    } else {
-      for (size_t first = 0; first < order.size(); first += width) {
-        const auto last = std::min(first + width, order.size());
-        run_wave(warmup_input, std::vector<int>(order.begin() + first, order.begin() + last));
-      }
+    }
+    for (const auto& entry : queues)
+      if (!entry.second.empty()) run_wave(entry.second);
+  } else {
+    for (size_t first = 0; first < cases.size(); first += width) {
+      std::vector<int> indices;
+      for (size_t i = first; i < std::min(first + width, cases.size()); ++i) indices.push_back(i);
+      run_wave(indices);
     }
   }
   return true;
@@ -1147,10 +1177,15 @@ int main(int argc, char* argv[])
   const auto time_begin = std::chrono::high_resolution_clock::now();
 
   RunInput run_input("run.in");
-#if defined(GPUMD_WPE_ENABLED) && defined(__GLIBC__)
-  const bool hnemd_batch = run_input.contains("hnemd_batch");
-  BatchMeshLog mesh_log(hnemd_batch || run_input.contains("nve_batch") ||
-    run_input.contains("nvt_batch") || run_input.contains("npt_batch"), hnemd_batch);
+#if defined(__GLIBC__)
+  const bool nve_batch = run_input.contains("nve_batch");
+#ifdef GPUMD_WPE_ENABLED
+  const bool transport = nve_batch || run_input.contains("hnemd_batch");
+  BatchMeshLog mesh_log(transport || run_input.contains("nvt_batch") ||
+    run_input.contains("npt_batch"), transport);
+#else
+  BatchMeshLog mesh_log(nve_batch, nve_batch);
+#endif
 #endif
   Deposition deposition;
   if (execute_pimd_batch(run_input) || execute_hnemd_batch(run_input) || execute_structure_batch(run_input) || execute_nve_batch(run_input)) {

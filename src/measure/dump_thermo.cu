@@ -48,16 +48,14 @@ void Dump_Thermo::parse(const std::vector<std::string>& tokens)
   printf("Dump thermo every %d steps.\n", dump_interval_);
 }
 
-void write_thermo_row(
+static void write_thermo_values(
   FILE* fid,
-  GPU_Vector<double>& gpu_thermo,
+  const double* thermo,
   const bool thermo_holds_kinetic_energy,
   const double temperature_target,
   const int number_of_atoms_for_temperature,
   const Box& box)
 {
-  double thermo[8];
-  gpu_thermo.copy_to_host(thermo, 8);
   double energy_kin, temperature;
   if (thermo_holds_kinetic_energy) {
     energy_kin = thermo[0];
@@ -94,6 +92,21 @@ void write_thermo_row(
     box.cpu_h[5],
     box.cpu_h[8]);
   fflush(fid);
+}
+
+void write_thermo_row(
+  FILE* fid, GPU_Vector<double>& gpu_thermo, const bool thermo_holds_kinetic_energy,
+  const double temperature_target, const int number_of_atoms_for_temperature, const Box& box)
+{
+  double thermo[8];
+  gpu_thermo.copy_to_host(thermo, 8);
+  write_thermo_values(fid, thermo, thermo_holds_kinetic_energy, temperature_target,
+    number_of_atoms_for_temperature, box);
+}
+
+void Dump_Thermo::write_batch_row(const double* thermo, int number_of_atoms, const Box& box)
+{
+  write_thermo_values(fid_, thermo, false, 0.0, number_of_atoms, box);
 }
 
 void Dump_Thermo::pre_run(

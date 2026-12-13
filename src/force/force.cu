@@ -915,6 +915,8 @@ void Force::compute_wpe_batch(
     const char* mode = box.hnemd_batch ? "hnemd_batch" : (nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch");
     check_wpe_batch(buffers, box.batch_count, n, mode);
   }
+  // HNEMD reads the real queue slots directly in the drive, heat and SHC kernels.
+  if (box.hnemd_batch) return;
   wpe_batch_unpack<<<dim3((n + 127) / 128, box.batch_count), 128>>>(
     n, total, buffers.pointers.data(), copy_potential, box.batch_sample_virial,
     pe.data(), force.data(), virial.data());

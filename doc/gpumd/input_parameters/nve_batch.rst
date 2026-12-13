@@ -24,7 +24,8 @@ the final batch may be smaller. ``restart_step_XXXXXXXXXX.xyz`` produces
 ``hac_step_XXXXXXXXXX.out``; other files produce ``hac_file_<stem>.out`` in the
 working directory. Existing output files with the same names are overwritten.
 If an output name exceeds 255 bytes, ``hac_index_<index>.out`` is used instead;
-the input-to-output mapping is printed, with indices starting at zero.
+indices start at zero. The working directory's ``batch_diagnostics.out``
+records the input-to-output mapping for each batch.
 
 All restarts must contain velocities and have identical atom count, species and
 order, masses, charges, groups, lattice and periodic boundaries. The first
@@ -45,6 +46,9 @@ Force, per-atom potential and atomic virial errors are compared in parallel on
 the GPU. The working directory's ``batch_diagnostics.out`` records these
 comparisons, initial center-of-mass velocities and per-trajectory energy
 reports for all batches in the invocation. Each new invocation starts a new
-diagnostics file. Step progress is printed to the main log.
+diagnostics file. The main log shows batch and trajectory ranges, step
+progress at approximately 10% intervals, and completion after the HAC files
+have been written. On glibc systems, identical NEP4 summaries appear once
+per invocation, including when WPE reference checks are enabled.
 This mode uses one GPU. The cell is
 shared but interactions and HAC are computed independently for each trajectory.

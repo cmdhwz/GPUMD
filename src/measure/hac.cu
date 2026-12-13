@@ -266,8 +266,14 @@ void HAC::post_run(
 {
   if (!compute)
     return;
-  print_line_1();
-  printf("Start to calculate HAC and related quantities.\n");
+  if (box.batch_mode) {
+    printf("    Computing HAC%s for %d trajectories (%d lags).\n",
+      hac_terms ? " and heat-current terms" : "", box.batch_count, Nc);
+    fflush(stdout);
+  } else {
+    print_line_1();
+    printf("Start to calculate HAC and related quantities.\n");
+  }
 
   const int Nd = number_of_steps / sample_interval;
   const double dt = time_step * sample_interval;
@@ -355,10 +361,18 @@ void HAC::post_run(
       const bool terms_failed = ferror(term_file) != 0;
       if (fclose(term_file) != 0 || terms_failed) PRINT_INPUT_ERROR("Failed to write HAC terms output.");
     }
+    // Report only completed files, at most three intermediate updates per batch.
+    if (box.batch_count >= 8 && lane + 1 < box.batch_count &&
+        4 * (lane + 1) / box.batch_count > 4 * lane / box.batch_count) {
+      printf("    HAC written for %d/%d trajectories in this batch.\n", lane + 1, box.batch_count);
+      fflush(stdout);
+    }
   }
 
-  printf("HAC and related quantities are calculated.\n");
-  print_line_2();
+  if (!box.batch_mode) {
+    printf("HAC and related quantities are calculated.\n");
+    print_line_2();
+  }
 
   compute = 0;
 }

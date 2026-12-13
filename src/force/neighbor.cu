@@ -831,21 +831,8 @@ __global__ void gpu_check_atom_distance(
       if (active_lanes && !already_marked) active_lanes[atomicAdd(g_sum, 1)] = lane;
     }
   }
-  if (active_lanes) return;
-  __shared__ int s_sum[128];
-  s_sum[tid] = moved;
-  __syncthreads();
-
-  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-    if (tid < offset) {
-      s_sum[tid] += s_sum[tid + offset];
-    }
-    __syncthreads();
-  }
-
-  if (tid == 0) {
-    atomicAdd(g_sum, s_sum[0]);
-  }
+  // The non-compacted path only tests whether a rebuild is necessary.
+  if (!active_lanes && moved) atomicExch(g_sum, 1);
 }
 
 __global__ void
