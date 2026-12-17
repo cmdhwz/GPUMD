@@ -115,7 +115,6 @@ protected:
 private:
   GPU_Vector<int> tile_offsets_, tile_lanes_;
   bool kinetic_ready_ = false;
-  GPU_Vector<double> batch_pos_nhc_;
   GPU_Vector<double> batch_vel_nhc_;
   GPU_Vector<double> batch_mas_nhc_;
   GPU_Vector<double> batch_kinetic_parts_;

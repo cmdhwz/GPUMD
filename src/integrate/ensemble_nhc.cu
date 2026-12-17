@@ -204,7 +204,7 @@ void Ensemble_NHC::initialize_run(
     mas_nhc1[0] *= dN;
     if (box.hnemd_batch) {
       const int count = box.batch_count * NOSE_HOOVER_CHAIN_LENGTH;
-      std::vector<double> pos(count), vel(count), mas(count);
+      std::vector<double> vel(count), mas(count);
       std::vector<int> offsets(1, 0);
       bool uniform = true;
       for (int lane = 0; lane < box.batch_count; ++lane) {
@@ -214,12 +214,10 @@ void Ensemble_NHC::initialize_run(
         if (tiles != offsets[1]) uniform = false;
         for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
           const int j = lane * NOSE_HOOVER_CHAIN_LENGTH + i;
-          pos[j] = pos_nhc1[i];
           vel[j] = vel_nhc1[i];
           mas[j] = kT * tau * tau * (i == 0 ? DIM * lane_atoms : 1.0);
         }
       }
-      batch_pos_nhc_.resize(count);
       batch_vel_nhc_.resize(count);
       batch_mas_nhc_.resize(count);
       atom.hnemd_step = {};
@@ -242,7 +240,6 @@ void Ensemble_NHC::initialize_run(
       batch_factors_.resize(box.batch_count);
       atom.hnemd_step.kinetic = batch_kinetic_parts_.data();
       atom.hnemd_step.scales = batch_factors_.data();
-      batch_pos_nhc_.copy_from_host(pos.data());
       batch_vel_nhc_.copy_from_host(vel.data());
       batch_mas_nhc_.copy_from_host(mas.data());
     }
@@ -325,9 +322,12 @@ static __host__ __device__ double nhc(
         vel_eta[m] = tmp * (tmp * vel_eta[m] + dt4 * G);
       }
 
-      // update thermostat positions from M - 1 to 0:
-      for (int m = M - 1; m >= 0; m--) {
-        pos_eta[m] += dt2 * vel_eta[m] / mas_eta[m];
+      // HNEMD batches never read thermostat coordinates. Only the chain
+      // momenta feed back into the particle velocities.
+      if (pos_eta) {
+        for (int m = M - 1; m >= 0; m--) {
+          pos_eta[m] += dt2 * vel_eta[m] / mas_eta[m];
+        }
       }
 
       // compute the scale factor
@@ -400,26 +400,23 @@ static __global__ void gpu_nhc_batch_kinetic(
 
 static __global__ void gpu_nhc_batch_chains(
   const int n, Box box, HnemdTiles tiles, const double kT, const double dt2,
-  const double* parts, double* pos, double* vel, const double* mas, double* factors)
+  const double* parts, double* vel, const double* mas, double* factors)
 {
   const int lane = blockIdx.x * blockDim.x + threadIdx.x;
   if (lane < box.batch_count) {
     const int lane_n = get_lane_end(box, lane, n) - get_lane_begin(box, lane, n);
     double ek2 = 0.0;
     for (int i = tiles.begin(lane); i < tiles.begin(lane + 1); ++i) ek2 += parts[i];
-    double local_pos[NOSE_HOOVER_CHAIN_LENGTH];
     double local_vel[NOSE_HOOVER_CHAIN_LENGTH];
     double local_mas[NOSE_HOOVER_CHAIN_LENGTH];
     const int offset = lane * NOSE_HOOVER_CHAIN_LENGTH;
     for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
-      local_pos[i] = pos[offset + i];
       local_vel[i] = vel[offset + i];
       local_mas[i] = mas[offset + i];
     }
-    factors[lane] = nhc(NOSE_HOOVER_CHAIN_LENGTH, local_pos, local_vel,
+    factors[lane] = nhc(NOSE_HOOVER_CHAIN_LENGTH, nullptr, local_vel,
                         local_mas, ek2, kT, DIM * lane_n, dt2);
     for (int i = 0; i < NOSE_HOOVER_CHAIN_LENGTH; ++i) {
-      pos[offset + i] = local_pos[i];
       vel[offset + i] = local_vel[i];
     }
   }
@@ -461,7 +458,7 @@ void Ensemble_NHC::thermostat_batch(const double time_step, Atom& atom, const Bo
   }
   gpu_nhc_batch_chains<<<(box.batch_count + 31) / 32, 32>>>(
     n, box, state.tiles, K_B * temperature, time_step * 0.5,
-    batch_kinetic_parts_.data(), batch_pos_nhc_.data(), batch_vel_nhc_.data(),
+    batch_kinetic_parts_.data(), batch_vel_nhc_.data(),
     batch_mas_nhc_.data(), batch_factors_.data());
   GPU_CHECK_KERNEL
   if (first) {
