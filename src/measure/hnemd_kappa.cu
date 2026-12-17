@@ -25,6 +25,7 @@ with many-body potentials, Phys. Rev. B 99, 064308 (2019).
 #include "force/force.cuh"
 #include <algorithm>
 #include "hnemd_kappa.cuh"
+#include "shc.cuh"
 #include "hnemd_force.cuh"
 #include "integrate/integrate.cuh"
 #include "utilities/common.cuh"
@@ -214,7 +215,7 @@ template <int components>
 static __global__ void gpu_batch_heat_blocks(
   int N, Box box, HnemdStep state, int step, bool first_sample, const int* intervals,
   const WpeBatchPointers* wpe, const double* virial, double* velocity, const double* mass,
-  const double* potential, double* partial)
+  const double* potential, double* partial, ShcLaneFrame shc)
 {
   const int tid = threadIdx.x;
   const int lane = state.tiles.lane(blockIdx.x);
@@ -242,6 +243,16 @@ static __global__ void gpu_batch_heat_blocks(
     j[2] = w[6 * stride] * vx + w[stride] * vy;
     j[3] = w[5 * stride] * vz;
     j[4] = w[7 * stride] * vx + w[8 * stride] * vy + w[2 * stride] * vz;
+    if (shc.stress) {
+      const int d = shc.directions[lane];
+      const size_t target = size_t(lane) * shc.lane_stride + atom;
+      shc.stress[target] = float(d == 0 ? w[0] : d == 1 ? w[6 * stride] : w[7 * stride]);
+      shc.stress[target + lane_atoms] = float(d == 0 ? w[3 * stride] : d == 1 ? w[stride] : w[8 * stride]);
+      shc.stress[target + 2 * lane_atoms] = float(d == 0 ? w[4 * stride] : d == 1 ? w[5 * stride] : w[2 * stride]);
+      shc.velocity[target] = float(vx);
+      shc.velocity[target + lane_atoms] = float(vy);
+      shc.velocity[target + 2 * lane_atoms] = float(vz);
+    }
     if (components == full_components) {
       const double k = 0.5 * kinetic;
       const double u = wpe ? wpe[lane].potential[atom] : potential[i];
@@ -330,14 +341,15 @@ void HNEMD::end_of_step(
     const int common_interval = atom.hnemd_lanes.empty() ? output_interval : uniform_interval_;
     const bool first = common_interval && absolute_step % common_interval == 0;
     const int* intervals = common_interval ? nullptr : lane_intervals_.data();
+    const ShcLaneFrame shc_frame = box.hnemd_batch && shc ? shc->claim_lane_frame(absolute_step, box.batch_count) : ShcLaneFrame{};
     if (full_current) {
       gpu_batch_heat_blocks<full_components><<<state.tiles.total, 256>>>(
         N, box, state, absolute_step, first, intervals, wpe, atom.virial_per_atom.data(),
-        atom.velocity_per_atom.data(), atom.mass.data(), atom.potential_per_atom.data(), heat_blocks_.data());
+        atom.velocity_per_atom.data(), atom.mass.data(), atom.potential_per_atom.data(), heat_blocks_.data(), shc_frame);
     } else {
       gpu_batch_heat_blocks<NUM_OF_HEAT_COMPONENTS><<<state.tiles.total, 256>>>(
         N, box, state, absolute_step, first, intervals, wpe, atom.virial_per_atom.data(),
-        atom.velocity_per_atom.data(), atom.mass.data(), nullptr, heat_blocks_.data());
+        atom.velocity_per_atom.data(), atom.mass.data(), nullptr, heat_blocks_.data(), shc_frame);
     }
     GPU_CHECK_KERNEL
     if (atom.hnemd_lanes.empty() ? output_flag : absolute_step + 1 == next_output_) {

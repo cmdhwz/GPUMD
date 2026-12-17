@@ -20,6 +20,7 @@ Oxford University Press, 2010.
 ------------------------------------------------------------------------------*/
 
 #include "ensemble_nhc.cuh"
+#include "measure/hnemd_force.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
@@ -296,6 +297,18 @@ static __host__ __device__ double nhc(
     0.235573213359357,
     0.784513610477560};
 
+#if defined(__CUDA_ARCH__) && !defined(USE_HIP)
+  // Device division uses a rounded reciprocal followed by a rounded multiplication.
+  double inv_mass[NOSE_HOOVER_CHAIN_LENGTH];
+  for (int m = 0; m < M; ++m) inv_mass[m] = 1.0 / mas_eta[m];
+#endif
+  auto divide_mass = [&](double numerator, int m) {
+#if defined(__CUDA_ARCH__) && !defined(USE_HIP)
+    return __dmul_rn(numerator, inv_mass[m]);
+#else
+    return numerator / mas_eta[m];
+#endif
+  };
   double factor = 1.0; // to be accumulated
 
   for (int n1 = 0; n1 < n_sy; n1++) {
@@ -305,19 +318,22 @@ static __host__ __device__ double nhc(
     for (int n2 = 0; n2 < n_respa; n2++) {
 
       // update velocity of the last (M - 1) thermostat:
-      double G = vel_eta[M - 2] * vel_eta[M - 2] / mas_eta[M - 2] - kT;
+      double G = divide_mass(vel_eta[M - 2] * vel_eta[M - 2], M - 2) - kT;
       vel_eta[M - 1] += dt4 * G;
 
       // Each upper thermostat is unchanged until its lower neighbour has
       // completed both sweeps. Reuse the same exponent without changing the splitting.
       double damping[NOSE_HOOVER_CHAIN_LENGTH - 1];
       // update thermostat velocities from M - 2 to 0:
+#ifdef __CUDA_ARCH__
+#pragma unroll 3
+#endif
       for (int m = M - 2; m >= 0; m--) {
-        double tmp = damping[m] = exp(-dt8 * vel_eta[m + 1] / mas_eta[m + 1]);
+        double tmp = damping[m] = exp(divide_mass(-dt8 * vel_eta[m + 1], m + 1));
         if (m == 0) {
           G = Ek2 - dN * kT;
         } else {
-          G = vel_eta[m - 1] * vel_eta[m - 1] / mas_eta[m - 1] - kT;
+          G = divide_mass(vel_eta[m - 1] * vel_eta[m - 1], m - 1) - kT;
         }
         vel_eta[m] = tmp * (tmp * vel_eta[m] + dt4 * G);
       }
@@ -331,7 +347,7 @@ static __host__ __device__ double nhc(
       }
 
       // compute the scale factor
-      double factor_local = exp(-dt2 * vel_eta[0] / mas_eta[0]);
+      double factor_local = exp(divide_mass(-dt2 * vel_eta[0], 0));
       Ek2 *= factor_local * factor_local;
       factor *= factor_local;
 
@@ -341,13 +357,13 @@ static __host__ __device__ double nhc(
         if (m == 0) {
           G = Ek2 - dN * kT;
         } else {
-          G = vel_eta[m - 1] * vel_eta[m - 1] / mas_eta[m - 1] - kT;
+          G = divide_mass(vel_eta[m - 1] * vel_eta[m - 1], m - 1) - kT;
         }
         vel_eta[m] = tmp * (tmp * vel_eta[m] + dt4 * G);
       }
 
       // update velocity of the last (M - 1) thermostat:
-      G = vel_eta[M - 2] * vel_eta[M - 2] / mas_eta[M - 2] - kT;
+      G = divide_mass(vel_eta[M - 2] * vel_eta[M - 2], M - 2) - kT;
       vel_eta[M - 1] += dt4 * G;
     }
   }
@@ -364,6 +380,21 @@ static __global__ void gpu_nhc_batch_kinetic(
   const int begin = get_lane_begin(box, lane, n);
   const int lane_n = get_lane_end(box, lane, n) - begin;
   __shared__ double sum[256];
+  __shared__ double fused_mean[3];
+#ifndef USE_HIP
+  if (force && hnemd_fused_mean(state.tiles)) {
+    const int component = tid / 32, element = tid % 32;
+    if (component < 3) {
+      const int length = 2 * state.tiles.width;
+      const double* partial = state.mean_force + 3 * box.batch_count + (3 * lane + component) * length;
+      double value = element < length ? partial[element] : 0.0;
+      for (int offset = 16; offset > 0; offset /= 2)
+        value += __shfl_down_sync(0xffffffff, value, offset);
+      if (element == 0) fused_mean[component] = value / lane_n;
+    }
+    __syncthreads();
+  }
+#endif
   double ek2 = 0.0;
   const int j = part * blockDim.x + tid;
   if (j < lane_n) {
@@ -374,7 +405,7 @@ static __global__ void gpu_nhc_batch_kinetic(
     if (force) {
       const double weight = state.inverse_mean_mass ? mass[i] * state.inverse_mean_mass[lane] : 1.0;
       for (int d = 0; d < 3; ++d)
-        force[i + d * n] -= weight * state.mean_force[3 * lane + d];
+        force[i + d * n] -= weight * (hnemd_fused_mean(state.tiles) ? fused_mean[d] : state.mean_force[3 * lane + d]);
       const double mass_inv = 1.0 / mass[i];
       const double ax = force[i] * mass_inv;
       const double ay = force[i + n] * mass_inv;

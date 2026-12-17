@@ -17,9 +17,12 @@
 #include "action.cuh"
 #include "utilities/gpu_vector.cuh"
 
+class SHC;
+
 class HNEMD : public Action
 {
 public:
+  SHC* shc = nullptr;
   int compute = 0;
   bool full_current = false;
   int output_interval; // average the data every so many time steps

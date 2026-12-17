@@ -226,6 +226,7 @@ void apply_hnemd_force(
       number_of_atoms, box, blocks, fe_x, lane_fields, lane_axes,
       virial_per_atom.data(), force_per_atom.data(), force_sum.data() + 3 * lane_count, energy);
     GPU_CHECK_KERNEL
+    if (energy.defer_correction && hnemd_fused_mean(energy.tiles)) return;
     gpu_batch_mean_force<<<3 * lane_count, 128>>>(
       number_of_atoms, box, blocks, energy.tiles, force_sum.data() + 3 * lane_count, force_sum.data());
     GPU_CHECK_KERNEL

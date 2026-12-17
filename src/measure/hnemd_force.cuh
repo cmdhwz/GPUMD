@@ -19,6 +19,15 @@
 #include "model/box.cuh"
 #include "model/hnemd_lane.cuh"
 
+__host__ __device__ inline bool hnemd_fused_mean(const HnemdTiles& tiles)
+{
+#ifdef USE_HIP
+  return false;
+#else
+  return tiles.total > 0 && tiles.offsets == nullptr && tiles.width <= 16;
+#endif
+}
+
 struct WpeBatchPointers;
 
 struct HnemdEnergyDrive {

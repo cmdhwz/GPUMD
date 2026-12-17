@@ -511,7 +511,10 @@ void Measure::pre_run(
       if (actions_[i]->action_name == "compute_hnemd") hnemd = i;
       if (actions_[i]->action_name == "compute_shc") shc = i;
     }
-    if (hnemd < actions_.size() && shc < hnemd) std::swap(actions_[hnemd], actions_[shc]);
+    if (hnemd < actions_.size() && shc < actions_.size()) {
+      static_cast<HNEMD*>(actions_[hnemd].get())->shc = static_cast<SHC*>(actions_[shc].get());
+      if (shc < hnemd) std::swap(actions_[hnemd], actions_[shc]);
+    }
   }
 
   bool has_hnemd = false;

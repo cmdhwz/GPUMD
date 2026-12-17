@@ -35,8 +35,9 @@ const int BLOCK_SIZE_SHC = 128;
 const int SHC_ORIGIN_BLOCK = 32;
 
 struct SHC::LaneGroup {
-  int interval, nc, size, origins = 0, pending = 0, last = 0, frames;
+  int interval, nc, size, origins = 0, pending = 0, last = 0, frames, block, shift;
   bool blocked;
+  int claimed_step = -1;
   std::vector<int> lanes, starts, directions;
   std::vector<HnemdLane> settings;
   GPU_Vector<int> device_starts, device_directions;
@@ -199,12 +200,11 @@ static __global__ void gpu_find_k_pair(
 }
 
 static __global__ void gpu_accumulate_block_shc(
-  int nc, int history_frames, int origins, int origin_start, const float* products,
+  int nc, int history_frames, int origins, int origin_start, size_t plane, const float* products,
   double* kin, double* kon, double* kip, double* kop)
 {
   const int lag = blockIdx.x * blockDim.x + threadIdx.x;
   if (lag >= nc) return;
-  const size_t plane = size_t(history_frames) * SHC_ORIGIN_BLOCK;
   const int lane = blockIdx.y;
   products += size_t(lane) * 4 * plane;
   double sums[4] = {0.0, 0.0, 0.0, 0.0};
@@ -306,13 +306,17 @@ void SHC::pre_run_lanes(int steps, Atom& atom, Box& box)
     g.kon.resize(size_t(g.nc) * count, 0.0);
     g.kip.resize(size_t(g.nc) * count, 0.0);
     g.kop.resize(size_t(g.nc) * count, 0.0);
-    g.blocked = steps / g.interval - g.nc + 1 >= SHC_ORIGIN_BLOCK;
-    g.frames = g.blocked ? ((g.nc + SHC_ORIGIN_BLOCK - 2) / SHC_ORIGIN_BLOCK + 1) * SHC_ORIGIN_BLOCK : g.nc;
+    // Larger blocks amortize history reads for long correlations. The shift keeps origins contiguous.
+    const int available = steps / g.interval - g.nc + 1;
+    g.block = g.nc >= 512 && available >= 128 ? 128 : SHC_ORIGIN_BLOCK;
+    g.blocked = available >= SHC_ORIGIN_BLOCK;
+    g.frames = g.blocked ? ((g.nc + g.block - 2) / g.block + 1) * g.block : g.nc;
+    g.shift = g.blocked ? g.frames - g.block - (g.nc - 1) : 0;
     const size_t history = size_t(count) * g.size * g.frames;
     if (g.blocked) {
       g.stress.resize(3 * history, 0.0f);
       g.velocity.resize(3 * history, 0.0f);
-      g.products.resize(size_t(count) * 4 * g.frames * SHC_ORIGIN_BLOCK);
+      g.products.resize(size_t(count) * 4 * g.frames * g.block);
       if (!blas_created) {
         if (gpublasCreate(&blas_handle) != GPUBLAS_STATUS_SUCCESS)
           PRINT_INPUT_ERROR("Could not create SHC BLAS handle.");
@@ -327,7 +331,7 @@ void SHC::pre_run_lanes(int steps, Atom& atom, Box& box)
         blas_created = true;
       }
       printf("    SHC batch correlation: FP32 blocked GEMM, FP64 accumulation, block %d, history %d, %d equal-sized lanes.\n",
-        SHC_ORIGIN_BLOCK, g.frames, count);
+        g.block, g.frames, count);
     } else {
       printf("    SHC batch correlation: FP64 direct, %d equal-sized lanes.\n", count);
       g.sx.resize(history);
@@ -345,10 +349,9 @@ void SHC::flush_lane_group(LaneGroup& g)
   const int origins = g.pending;
   if (!origins) return;
   const int first = g.last - origins + 1;
-  const int shift = (SHC_ORIGIN_BLOCK - (g.nc - 1) % SHC_ORIGIN_BLOCK) % SHC_ORIGIN_BLOCK;
-  const int origin_start = (first + shift) % g.frames;
+  const int origin_start = (first + g.shift) % g.frames;
   const int n = g.size, count = int(g.lanes.size());
-  const size_t plane = size_t(g.frames) * SHC_ORIGIN_BLOCK;
+  const size_t plane = size_t(g.frames) * g.block;
   const long long input_stride = static_cast<long long>(3) * n * g.frames;
   const long long result_stride = static_cast<long long>(4) * plane;
   const float alpha = 1.0f, beta = 0.0f;
@@ -364,9 +367,24 @@ void SHC::flush_lane_group(LaneGroup& g)
       PRINT_INPUT_ERROR("SHC blocked batched correlation GEMM failed.");
   }
   gpu_accumulate_block_shc<<<dim3((g.nc - 1) / BLOCK_SIZE_SHC + 1, count), BLOCK_SIZE_SHC>>>(
-    g.nc, g.frames, origins, origin_start, g.products.data(), g.kin.data(), g.kon.data(), g.kip.data(), g.kop.data());
+    g.nc, g.frames, origins, origin_start, plane, g.products.data(), g.kin.data(), g.kon.data(), g.kip.data(), g.kop.data());
   GPU_CHECK_KERNEL
   g.pending = 0;
+}
+
+ShcLaneFrame SHC::claim_lane_frame(int step, int lane_count)
+{
+  if (!compute || !batch || lane_groups.size() != 1) return {};
+  auto& g = *lane_groups[0];
+  if (!g.blocked || int(g.lanes.size()) != lane_count || (step + 1) % g.interval) return {};
+  const size_t offset = size_t((step / g.interval + g.shift) % g.frames) * 3 * g.size;
+  g.claimed_step = step;
+  ShcLaneFrame frame;
+  frame.stress = g.stress.data() + offset;
+  frame.velocity = g.velocity.data() + offset;
+  frame.directions = g.device_directions.data();
+  frame.lane_stride = size_t(3) * g.size * g.frames;
+  return frame;
 }
 
 void SHC::step_lanes(int step, Atom& atom, Force& force)
@@ -375,21 +393,23 @@ void SHC::step_lanes(int step, Atom& atom, Force& force)
     auto& g = *entry;
     if ((step + 1) % g.interval) continue;
     const int sample = step / g.interval, count = int(g.lanes.size());
-    gpu_copy_lane_group<<<dim3((g.size - 1) / BLOCK_SIZE_SHC + 1, count), BLOCK_SIZE_SHC>>>(
-      atom.number_of_atoms, g.size, g.frames,
-      (sample + (g.blocked ? (SHC_ORIGIN_BLOCK - (g.nc - 1) % SHC_ORIGIN_BLOCK) % SHC_ORIGIN_BLOCK : 0)) % g.frames,
-      g.device_starts.data(), g.device_directions.data(),
-      atom.virial_per_atom.data(), atom.velocity_per_atom.data(), force.hnemd_wpe_lanes(),
-      g.blocked ? nullptr : g.sx.data(), g.blocked ? nullptr : g.sy.data(), g.blocked ? nullptr : g.sz.data(),
-      g.blocked ? nullptr : g.vx.data(), g.blocked ? nullptr : g.vy.data(), g.blocked ? nullptr : g.vz.data(),
-      g.blocked ? g.stress.data() : nullptr, g.blocked ? g.velocity.data() : nullptr, g.blocked);
-    GPU_CHECK_KERNEL
+    if (g.claimed_step != step) {
+      gpu_copy_lane_group<<<dim3((g.size - 1) / BLOCK_SIZE_SHC + 1, count), BLOCK_SIZE_SHC>>>(
+        atom.number_of_atoms, g.size, g.frames,
+        (sample + g.shift) % g.frames,
+        g.device_starts.data(), g.device_directions.data(),
+        atom.virial_per_atom.data(), atom.velocity_per_atom.data(), force.hnemd_wpe_lanes(),
+        g.blocked ? nullptr : g.sx.data(), g.blocked ? nullptr : g.sy.data(), g.blocked ? nullptr : g.sz.data(),
+        g.blocked ? nullptr : g.vx.data(), g.blocked ? nullptr : g.vy.data(), g.blocked ? nullptr : g.vz.data(),
+        g.blocked ? g.stress.data() : nullptr, g.blocked ? g.velocity.data() : nullptr, g.blocked);
+      GPU_CHECK_KERNEL
+    }
     if (sample < g.nc - 1) continue;
     ++g.origins;
     if (g.blocked) {
       ++g.pending;
       g.last = sample;
-      if (g.pending == SHC_ORIGIN_BLOCK) flush_lane_group(g);
+      if (g.pending == g.block) flush_lane_group(g);
     } else {
       gpu_find_k_pair<<<dim3(g.nc, count), BLOCK_SIZE_SHC>>>(g.size, g.nc, sample % g.nc,
         g.sx.data(), g.sy.data(), g.sz.data(), g.vx.data(), g.vy.data(), g.vz.data(),

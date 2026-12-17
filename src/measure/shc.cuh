@@ -24,6 +24,13 @@
 #include <memory>
 class Group;
 
+struct ShcLaneFrame {
+  float* stress = nullptr;
+  float* velocity = nullptr;
+  const int* directions = nullptr;
+  size_t lane_stride = 0;
+};
+
 class SHC : public Action
 {
 public:
@@ -37,6 +44,7 @@ public:
   int num_omega;         // number of frequency points
   double max_omega;      // maximum angular frequency
 
+  ShcLaneFrame claim_lane_frame(int step, int lane_count);
   SHC(const std::vector<std::string>& tokens, const std::vector<Group>& group);
   ~SHC();
   

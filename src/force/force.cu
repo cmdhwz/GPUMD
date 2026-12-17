@@ -679,9 +679,11 @@ static __global__ void wpe_batch_pack(
     position[2 * total + j] = z;
   }
   auto fill_lane = [&](const WpeBatchPointers& lane) {
-    lane.position[i] = x;
-    lane.position[n + i] = y;
-    lane.position[2 * n + i] = z;
+    if (lane.position) {
+      lane.position[i] = x;
+      lane.position[n + i] = y;
+      lane.position[2 * n + i] = z;
+    }
     lane.force[i] = 0.0;
     lane.force[n + i] = 0.0;
     lane.force[2 * n + i] = 0.0;
@@ -873,7 +875,7 @@ void Force::compute_wpe_batch(
     buffers.shared_type.copy_from_device(type.data(), n);
     for (int b = 0; b < wpe_batch_request_count_; ++b) {
       std::unique_ptr<WpeBatchLane> lane(new WpeBatchLane);
-      lane->position.resize(3 * n);
+      if (!box.hnemd_batch || b < box.batch_count) lane->position.resize(3 * n);
       lane->potential.resize(n);
       lane->force.resize(3 * n);
       lane->virial.resize(9 * n);
@@ -905,8 +907,9 @@ void Force::compute_wpe_batch(
   GPU_CHECK_KERNEL
   for (int b = 0; b < wpe_batch_request_count_; ++b) {
     auto& lane = *buffers.lanes[b];
+    auto& lane_position = box.hnemd_batch && b >= box.batch_count ? buffers.lanes[box.batch_count - 1]->position : lane.position;
     if (nvt_batch_boxes_.empty())
-      potentials[0]->compute(box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
+      potentials[0]->compute(box, buffers.shared_type, lane_position, lane.potential, lane.force, lane.virial);
     else
       potentials[0]->compute(lane.box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
   }
