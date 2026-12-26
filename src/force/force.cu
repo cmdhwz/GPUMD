@@ -260,6 +260,7 @@ void Force::parse_potential(
       std::ifstream model(tokens[1]);
       std::string kind;
       model >> kind;
+      wpe_qnep_batch_ = kind.find("charge") != std::string::npos;
       if (kind != "nep4" && kind != "nep4_zbl" && kind != "nep4_charge1" &&
           kind != "nep4_charge2" && kind != "nep4_charge3" &&
           kind != "nep4_zbl_charge1" && kind != "nep4_zbl_charge2" && kind != "nep4_zbl_charge3")
@@ -384,19 +385,30 @@ void Force::wpe_process_command(
       if (need_atom_virial)
         batch_reference_stage_.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       const bool queued = box.batch_count > 1;
+      const bool separate = queued && wpe_qnep_batch_;
       if (queued && box.batch_count > WPE_MAX_QUEUE_LANES)
         PRINT_INPUT_ERROR("WPE PIMD force queue capacity exceeded.");
-      wpe_batch_request_count_ = queued ? box.batch_count + box.batch_count % 2 : 1;
-      if (queued) stage.ensemble_name = "pimd";
+      wpe_batch_request_count_ = queued && !separate ? box.batch_count + box.batch_count % 2 : box.batch_count;
+      if (queued && !separate) stage.ensemble_name = "pimd";
+      else if (separate) stage = batch_reference_stage_;
       else if (nvt_batch_boxes_.empty()) stage.ensemble_name = "nve";
-      stage.pimd_beads = queued ? wpe_batch_request_count_ : 0;
+      stage.pimd_beads = queued && !separate ? wpe_batch_request_count_ : 0;
       if (need_atom_virial)
         stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+      if (separate) {
+        while (wpe_lane_potentials_.size() + 1 < static_cast<size_t>(box.batch_count))
+          wpe_lane_potentials_.emplace_back(new WpePotential(batch_model_file_.c_str(), n));
+        for (auto& potential : wpe_lane_potentials_)
+          static_cast<WpePotential*>(potential.get())->activate_wpe_stage(stage);
+      }
       if (box.hnemd_batch)
         printf("Experimental WPE hnemd_batch: using %d WPE force lanes (%d driven trajectories).\n",
                wpe_batch_request_count_, box.batch_count);
       else if (box.npt_batch)
         printf("npt_batch: single trajectory using the WPE dynamic library.\n");
+      else if (separate)
+        printf("Experimental WPE %s: %d independent trajectories using separate WPE instances.\n",
+               nvt_batch_boxes_.empty() ? "nve_batch" : "nvt_batch", box.batch_count);
       else if (!nvt_batch_boxes_.empty() && queued)
         printf("Experimental WPE nvt_batch: %d independent NVT trajectories requesting %d WPE PIMD force lanes.\n",
                box.batch_count, wpe_batch_request_count_);
@@ -933,13 +945,15 @@ void Force::compute_wpe_batch(
     n, total, box.batch_count, has_pad_lane, wpe_fused_pbc_, pbc_box,
     zero_potential, zero_virial, position.data(), buffers.pointers.data());
   GPU_CHECK_KERNEL
+  const bool separate = !wpe_lane_potentials_.empty();
   for (int b = 0; b < wpe_batch_request_count_; ++b) {
     auto& lane = *buffers.lanes[b];
     auto& lane_position = box.hnemd_batch && b >= box.batch_count ? buffers.lanes[box.batch_count - 1]->position : lane.position;
-    if (nvt_batch_boxes_.empty())
-      potentials[0]->compute(box, buffers.shared_type, lane_position, lane.potential, lane.force, lane.virial);
+    Potential& potential = separate && b > 0 ? *wpe_lane_potentials_[b - 1] : *potentials[0];
+    if (!separate && nvt_batch_boxes_.empty())
+      potential.compute(box, buffers.shared_type, lane_position, lane.potential, lane.force, lane.virial);
     else
-      potentials[0]->compute(lane.box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
+      potential.compute(lane.box, buffers.shared_type, lane.position, lane.potential, lane.force, lane.virial);
   }
   if (compare_batch) {
     CHECK(gpuDeviceSynchronize());

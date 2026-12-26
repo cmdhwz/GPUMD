@@ -251,7 +251,8 @@ public:
     const double rc,
     Box& box, 
     const GPU_Vector<int>& type, 
-    const GPU_Vector<double>& position_per_atom);
+    const GPU_Vector<double>& position_per_atom,
+    bool allow_npt_reuse = false);
   void find_local_neighbor_from_global(
     const double rc,
     Box& box, 
@@ -266,6 +267,8 @@ private:
   GPU_Vector<char> scan_storage;
   BatchCellCache cell_cache;
   BatchBoxSnapshot box_snapshot;
+  GPU_Vector<double> npt_transforms;
+  bool previous_npt_reuse = false;
   int previous_batch_count = 0;
   bool previous_candidate_mask = false;
   bool previous_candidate_fallback = false;
@@ -295,7 +298,8 @@ public:
   void update(
     Box& box,
     const GPU_Vector<int>& type,
-    const GPU_Vector<double>& position_per_atom);
+    const GPU_Vector<double>& position_per_atom,
+    bool allow_npt_reuse = false);
   const GPU_Vector<int>& get_candidate_NN() const;
   const GPU_Vector<int>& get_candidate_NL() const;
   void set_candidate_capacity(const int capacity);

@@ -25,6 +25,8 @@ neighbor list.
 #include <thrust/scan.h>
 #include <cstring>
 #include <climits>
+#include <cmath>
+#include <algorithm>
 #ifdef USE_HIP
 #include <hipcub/hipcub.hpp>
 namespace scan_backend = hipcub;
@@ -835,6 +837,21 @@ __global__ void gpu_check_atom_distance(
   if (!active_lanes && moved) atomicExch(g_sum, 1);
 }
 
+__global__ void gpu_check_npt_distance(
+  Box box, int N, const double* transforms, const double* x0, const double* y0,
+  const double* z0, const double* x, const double* y, const double* z, int* changed)
+{
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= N) return;
+  const double* a = transforms + 10 * get_batch_lane(box, n, N);
+  const Box& b = get_atom_box(box, n, N);
+  double dx = x[n] - (a[0] * x0[n] + a[1] * y0[n] + a[2] * z0[n]);
+  double dy = y[n] - (a[3] * x0[n] + a[4] * y0[n] + a[5] * z0[n]);
+  double dz = z[n] - (a[6] * x0[n] + a[7] * y0[n] + a[8] * z0[n]);
+  apply_mic(b, dx, dy, dz);
+  if (!(dx * dx + dy * dy + dz * dz < a[9] * a[9])) atomicExch(changed, 1);
+}
+
 __global__ void
 gpu_update_xyz0(int N, const double* x, const double* y, const double* z, double* x0, double* y0,
                 double* z0, const int* rebuild_lane, int lane_size, const int* atom_lane = nullptr,
@@ -942,7 +959,8 @@ void Neighbor::find_neighbor_global(
   const double rc,
   Box& box, 
   const GPU_Vector<int>& type, 
-  const GPU_Vector<double>& position_per_atom)
+  const GPU_Vector<double>& position_per_atom,
+  bool allow_npt_reuse)
 {
   const int N = type.size();
   const double* x = position_per_atom.data();
@@ -968,22 +986,80 @@ void Neighbor::find_neighbor_global(
     active_lanes.resize(box.batch_count);
 
   // A changing lattice can bring periodic images inside the cutoff even at zero atomic displacement.
+  bool npt_reuse = allow_npt_reuse && box.npt_batch && box.batch_mode &&
+    box.native_force_batch && box.batch_count > 0 && !box.candidate_lane_mask &&
+    !box.candidate_lane_mask_host && !box.candidate_overflow_fallback &&
+    box.batch_boxes_host && box.batch_boxes_device && box.batch_atom_lane &&
+    box.batch_lane_offsets_host && box.batch_lane_offsets_device;
   const bool mask_mode_changed = previous_candidate_mask != (box.candidate_lane_mask != nullptr) ||
     previous_candidate_fallback != box.candidate_overflow_fallback;
   const bool batch_geometry_changed = box.batch_mode && !box.npt_batch &&
     ((box.batch_atom_lane != nullptr && box.batch_lane_offsets_host == nullptr) ||
      previous_batch_count != box.batch_count || mask_mode_changed || !box_snapshot.matches(box));
-  const bool rebuild_all = is_first_time || box.npt_batch || batch_geometry_changed;
-  if (box.batch_mode && !box.npt_batch && rebuild_all) {
+  bool rebuild_all = is_first_time || batch_geometry_changed ||
+    (box.npt_batch && (!npt_reuse || !previous_npt_reuse)) ||
+    (!box.npt_batch && previous_npt_reuse);
+  int active_count = 0;
+  if (npt_reuse && !rebuild_all) {
+    if (previous_batch_count != box.batch_count || !box_snapshot.heterogeneous ||
+        box_snapshot.boxes.size() != static_cast<size_t>(box.batch_count) ||
+        box_snapshot.offsets.size() != static_cast<size_t>(box.batch_count + 1) ||
+        !std::equal(box_snapshot.offsets.begin(), box_snapshot.offsets.end(), box.batch_lane_offsets_host))
+      rebuild_all = true;
+    std::vector<double> transforms(box.batch_count * 10);
+    for (int b = 0; !rebuild_all && b < box.batch_count; ++b) {
+      const Box& now = box.batch_boxes_host[b];
+      const auto& old = box_snapshot.boxes[b];
+      if (now.pbc_x != old.pbc_x || now.pbc_y != old.pbc_y || now.pbc_z != old.pbc_z ||
+          now.is_orthogonal != old.is_orthogonal) { rebuild_all = true; break; }
+      // With thickness > 2.5 * list radius, every image inside it has |fractional| < 0.4;
+      // fractional MIC therefore selects that image even for a sheared cell.
+      for (int i = 0; i < 3; ++i) {
+        double old_norm = 0.0, now_norm = 0.0;
+        for (int j = 0; j < 3; ++j) {
+          old_norm += old.cpu_h[9 + 3 * i + j] * old.cpu_h[9 + 3 * i + j];
+          now_norm += now.cpu_h[9 + 3 * i + j] * now.cpu_h[9 + 3 * i + j];
+        }
+        const double limit = 1.0 / (2.5 * (rc + skin));
+        if (!(old_norm < limit * limit && now_norm < limit * limit)) rebuild_all = true;
+      }
+      double norm2 = 0.0;
+      double* a = transforms.data() + b * 10;
+      for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        double v = 0.0;
+        for (int k = 0; k < 3; ++k) v += now.cpu_h[i * 3 + k] * old.cpu_h[9 + k * 3 + j];
+        a[i * 3 + j] = v;
+        const double d = v - (i == j ? 1.0 : 0.0);
+        norm2 += d * d;
+      }
+      // ||A-I||_F bounds contraction; two atom residuals share the remaining distance.
+      // Reserve 0.01 A for floating-point differences in candidate construction.
+      a[9] = 0.5 * ((1.0 - std::sqrt(norm2)) * (rc + skin) - rc - 0.01);
+      if (!(a[9] > 0.0) || !std::isfinite(a[9])) rebuild_all = true;
+    }
+    if (!rebuild_all) {
+      if (npt_transforms.size() != transforms.size()) npt_transforms.resize(transforms.size());
+      npt_transforms.copy_from_host(transforms.data());
+      gpu_check_npt_distance<<<(N - 1) / 128 + 1, 128>>>(
+        box, N, npt_transforms.data(), x0.data(), y0.data(), z0.data(), x, y, z, distance_count.data());
+      GPU_CHECK_KERNEL
+      int changed = 0;
+      distance_count.copy_to_host(&changed);
+      rebuild_all = changed != 0;
+    }
+  } else if (!rebuild_all) {
+    active_count = check_atom_distance(box, x, y, z);
+  }
+  if (box.batch_mode && rebuild_all && (!box.npt_batch || npt_reuse)) {
     box_snapshot.save(box);
     previous_batch_count = box.batch_count;
     previous_candidate_mask = box.candidate_lane_mask != nullptr;
     previous_candidate_fallback = box.candidate_overflow_fallback;
     cell_cache.snapshot.boxes.clear();
-  } else if (!box.batch_mode || box.npt_batch) {
+  } else if (!box.batch_mode || (box.npt_batch && !npt_reuse)) {
     previous_batch_count = 0;
   }
-  const int active_count = rebuild_all ? 0 : check_atom_distance(box, x, y, z);
+  previous_npt_reuse = npt_reuse;
   if (rebuild_all || active_count) {
     const int* flags = rebuild_all || box.batch_count == 1 ? nullptr : rebuild_lane.data();
     const int* compact_lanes = nullptr;
@@ -1020,7 +1096,7 @@ void Neighbor::find_neighbor_global(
       y0.data(), 
       z0.data(), flags, N / box.batch_count, box.batch_atom_lane, compact_lanes, active_count);
     GPU_CHECK_KERNEL
-    if (active_count) {
+    if (active_count || rebuild_all) {
       CHECK(gpuMemset(distance_count.data(), 0, sizeof(int)));
       if (box.batch_count > 1)
         CHECK(gpuMemset(rebuild_lane.data(), 0, sizeof(int) * box.batch_count));
@@ -1096,9 +1172,10 @@ void NeighborManager::initialize(const double rc, const int num_atoms, const int
 void NeighborManager::update(
   Box& box,
   const GPU_Vector<int>& type,
-  const GPU_Vector<double>& position_per_atom)
+  const GPU_Vector<double>& position_per_atom,
+  bool allow_npt_reuse)
 {
-  neighbor.find_neighbor_global(requirement.rc, box, type, position_per_atom);
+  neighbor.find_neighbor_global(requirement.rc, box, type, position_per_atom, allow_npt_reuse);
 }
 
 const GPU_Vector<int>& NeighborManager::get_candidate_NN() const

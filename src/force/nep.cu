@@ -870,36 +870,6 @@ static __global__ void find_force_ZBL(
   }
 }
 
-static __global__ void gpu_neighbor_max(int n, const int* radial, const int* angular, int* result)
-{
-  const int* counts = blockIdx.x ? angular : radial;
-  const int tid = threadIdx.x;
-  int value = 0;
-  for (int i = tid; i < n; i += blockDim.x) value = max(value, counts[i]);
-  __shared__ int values[256];
-  values[tid] = value;
-  __syncthreads();
-  for (int offset = 128; offset; offset >>= 1) {
-    if (tid < offset) values[tid] = max(values[tid], values[tid + offset]);
-    __syncthreads();
-  }
-  if (!tid) result[blockIdx.x] = values[0];
-}
-
-static void report_neighbors(int n, unsigned long long step, const NEP::ParaMB& p,
-  const int* radial, const int* angular, GPU_Vector<int>& maxima)
-{
-  gpu_neighbor_max<<<2, 256>>>(n, radial, angular, maxima.data());
-  GPU_CHECK_KERNEL
-  int actual[2];
-  maxima.copy_to_host(actual);
-  std::ofstream output_file("neighbor.out", std::ios_base::app);
-  output_file << "Neighbor info at step " << step << ": "
-              << "radial(max=" << p.MN_radial << ",actual=" << actual[0]
-              << "), angular(max=" << p.MN_angular << ",actual=" << actual[1] << ")."
-              << std::endl;
-}
-
 // large box for MD applications
 void NEP::compute_large_box(
   Box& box,

@@ -105,8 +105,10 @@ the requested maximum angular frequency exceeds the Nyquist limit.
 All cases share the potential, production step count, time step and NHC
 settings. Each has its own thermostat chain. WPE accepts up to 128 real
 single-direction trajectories per queue. Explicit ``wpe`` groups compatible
-cells, periodic boundaries, atom counts and ordered species. Padding has
-no thermostat or output. Use ``native`` for a mixed batch without this
+cells, periodic boundaries, atom counts and ordered species. For ordinary NEP,
+padding has no thermostat or output. qNEP evaluates each real trajectory
+sequentially with a separate WPE instance, including the NVT warmup queue.
+Use ``native`` for a mixed batch without this
 queue restriction.
 
 Full energy current and separate responses

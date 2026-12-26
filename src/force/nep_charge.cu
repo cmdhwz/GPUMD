@@ -38,6 +38,7 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 const std::string ELEMENTS[NUM_ELEMENTS] = {
@@ -445,8 +446,7 @@ NEP_Charge::NEP_Charge(
   nep_data.Fp.resize(num_atoms * annmb.dim);
   nep_data.sum_fxyz.resize(
     num_atoms * (paramb.n_max_angular + 1) * ((paramb.L_max + 1) * (paramb.L_max + 1) - 1));
-  nep_data.cpu_NN_radial.resize(num_atoms);
-  nep_data.cpu_NN_angular.resize(num_atoms);
+  nep_data.neighbor_max.resize(2);
   neighbor_manager.initialize(rc, num_atoms, paramb.MN_radial);
 
   initialize_dftd3(run_input);
@@ -530,6 +530,104 @@ static __global__ void find_neighbor_list_large_box(
   g_NN_angular[n1] = count_angular;
 }
 
+#if !defined(USE_HIP)
+static __global__ void find_neighbor_list_compact_warp(
+  NEP_Charge::ParaMB paramb, const int N, const Box box,
+  const double* __restrict__ g_x, const double* __restrict__ g_y,
+  const double* __restrict__ g_z, const int* __restrict__ g_NN_global,
+  const int* __restrict__ g_NL_global, int* g_NN_radial, int* g_NL_radial,
+  int* g_NN_angular, int* g_NL_angular)
+{
+  const int lane = threadIdx.x % 32;
+  // Even and odd lanes filter separate atoms; lane-prefix counts preserve candidate order.
+  const int group = lane % 2;
+  const int neighbor_lane = lane / 2;
+  const int n1 = blockIdx.x * 8 + (threadIdx.x / 32) * 2 + group;
+  const unsigned int mask = 0x55555555u << group;
+  const unsigned int active = __ballot_sync(0xffffffffu, n1 < N);
+  if (n1 >= N) return;
+  const Box& atom_box = get_atom_box(box, n1, N);
+  const double x1 = g_x[n1], y1 = g_y[n1], z1 = g_z[n1];
+  const int neighbors = g_NN_global[n1];
+  int count_radial = 0, count_angular = 0;
+  for (int base = 0; __any_sync(active, base < neighbors); base += 16) {
+    const int i1 = base + neighbor_lane;
+    int n2 = 0;
+    bool radial = false, angular = false;
+    if (i1 < neighbors) {
+      n2 = g_NL_global[n1 + size_t(N) * i1];
+      float x12 = g_x[n2] - x1;
+      float y12 = g_y[n2] - y1;
+      float z12 = g_z[n2] - z1;
+      apply_mic(atom_box, x12, y12, z12);
+      float d12_square = x12 * x12 + y12 * y12 + z12 * z12;
+      float rc_radial = paramb.rc_radial;
+      float rc_angular = paramb.rc_angular;
+      radial = !(d12_square >= rc_radial * rc_radial);
+      angular = radial && d12_square < rc_angular * rc_angular;
+    }
+    const unsigned int radial_mask = __ballot_sync(active, radial) & mask;
+    const unsigned int angular_mask = __ballot_sync(active, angular) & mask;
+    const unsigned int lower = (1u << lane) - 1u;
+    if (radial) {
+      const int index = count_radial + __popc(radial_mask & lower);
+      check_neighbor_capacity(index, paramb.MN_radial);
+      g_NL_radial[static_cast<size_t>(index) * N + n1] = n2;
+    }
+    if (angular) {
+      const int index = count_angular + __popc(angular_mask & lower);
+      check_neighbor_capacity(index, paramb.MN_angular);
+      g_NL_angular[static_cast<size_t>(index) * N + n1] = n2;
+    }
+    count_radial += __popc(radial_mask);
+    count_angular += __popc(angular_mask);
+  }
+  if (neighbor_lane == 0) {
+    g_NN_radial[n1] = count_radial;
+    g_NN_angular[n1] = count_angular;
+  }
+}
+#endif
+
+template <bool compact>
+static __device__ __forceinline__ void descriptor_ann(
+  NEP_Charge::ANN annmb, const int N, const int n1, const int t1,
+  float* q, double* g_pe, float* g_Fp, float* g_charge,
+  float* g_charge_derivative)
+{
+  const int dim = compact ? 42 : annmb.dim;
+  // normalize descriptor
+  for (int d = 0; d < dim; ++d) {
+    q[d] = q[d] * annmb.q_scaler[d];
+  }
+
+  float F = 0.0f, Fp[compact ? 42 : MAX_DIM] = {0.0f};
+  float charge = 0.0f;
+  float charge_derivative[compact ? 42 : MAX_DIM] = {0.0f};
+
+  apply_ann_one_layer_charge(
+    dim,
+    annmb.num_neurons1,
+    annmb.w0[t1],
+    annmb.b0[t1],
+    annmb.w1[t1],
+    annmb.b1,
+    q,
+    F,
+    Fp,
+    charge,
+    charge_derivative);
+
+  if (g_pe) g_pe[n1] += F;
+  g_charge[n1] = charge;
+
+  for (int d = 0; d < dim; ++d) {
+    g_Fp[d * N + n1] = Fp[d] * annmb.q_scaler[d];
+    g_charge_derivative[d * N + n1] = charge_derivative[d] * annmb.q_scaler[d];
+  }
+}
+
+template <bool compact>
 static __global__ void find_descriptor(
   NEP_Charge::ParaMB paramb,
   NEP_Charge::ANN annmb,
@@ -554,43 +652,57 @@ static __global__ void find_descriptor(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const int n_max_radial = compact ? 6 : paramb.n_max_radial;
+    const int basis_radial = compact ? 8 : paramb.basis_size_radial;
+    const int n_max_angular = compact ? 6 : paramb.n_max_angular;
+    const int basis_angular = compact ? 8 : paramb.basis_size_angular;
+    const int L_max = compact ? 4 : paramb.L_max;
+    const int num_abc = (L_max + 1) * (L_max + 1) - 1;
     const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     double x1 = g_x[n1];
     double y1 = g_y[n1];
     double z1 = g_z[n1];
-    float q[MAX_DIM] = {0.0f};
+    float q[compact ? 7 : MAX_DIM] = {0.0f};
 
+    // Compact y=0 computes radial and y=1..7 angular descriptors into temporary Fp.
     // get radial descriptors
-    for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int n2 = g_NL[n1 + N * i1];
-      float x12 = g_x[n2] - x1;
-      float y12 = g_y[n2] - y1;
-      float z12 = g_z[n2] - z1;
-      apply_mic(atom_box, x12, y12, z12);
-      float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
-      float fc12;
-      int t2 = g_type[n2];
-      float rc = paramb.rc_radial;
-      float rcinv = 1.0f / rc;
-      find_fc(rc, rcinv, d12, fc12);
-      float fn12[MAX_NUM_N];
+    if (!compact || blockIdx.y == 0) {
+      for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
+        int n2 = g_NL[n1 + N * i1];
+        float x12 = g_x[n2] - x1;
+        float y12 = g_y[n2] - y1;
+        float z12 = g_z[n2] - z1;
+        apply_mic(atom_box, x12, y12, z12);
+        float d12 = sqrt(x12 * x12 + y12 * y12 + z12 * z12);
+        float fc12;
+        int t2 = g_type[n2];
+        float rc = paramb.rc_radial;
+        float rcinv = 1.0f / rc;
+        find_fc(rc, rcinv, d12, fc12);
+        float fn12[MAX_NUM_N];
 
-      find_fn(paramb.basis_size_radial, rcinv, d12, fc12, fn12);
-      for (int n = 0; n <= paramb.n_max_radial; ++n) {
-        float gn12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_radial; ++k) {
-          int c_index = get_c_index(
-            t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
-          gn12 += fn12[k] * annmb.c_type_pair[c_index];
+        find_fn(basis_radial, rcinv, d12, fc12, fn12);
+        for (int n = 0; n <= n_max_radial; ++n) {
+          float gn12 = 0.0f;
+          for (int k = 0; k <= basis_radial; ++k) {
+            int c_index = get_c_index(
+              t1 * paramb.num_types + t2, n, k, n_max_radial, basis_radial);
+            gn12 += fn12[k] * annmb.c_type_pair[c_index];
+          }
+          q[n] += gn12;
         }
-        q[n] += gn12;
+      }
+
+      if (compact) {
+        for (int d = 0; d <= n_max_radial; ++d) g_Fp[d * N + n1] = q[d];
       }
     }
 
     // get angular descriptors
-    for (int n = 0; n <= paramb.n_max_angular; ++n) {
-      float s[NUM_OF_ABC] = {0.0f};
+    const int first_n = compact ? int(blockIdx.y) - 1 : 0;
+    for (int n = first_n; n >= 0 && n <= n_max_angular; n += compact ? 7 : 1) {
+      float s[compact ? 24 : NUM_OF_ABC] = {0.0f};
       for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
         int n2 = g_NL_angular[n1 + N * i1];
         float x12 = g_x[n2] - x1;
@@ -604,57 +716,54 @@ static __global__ void find_descriptor(
         float rcinv = 1.0f / rc;
         find_fc(rc, rcinv, d12, fc12);
         float fn12[MAX_NUM_N];
-        find_fn(paramb.basis_size_angular, rcinv, d12, fc12, fn12);
+        find_fn(basis_angular, rcinv, d12, fc12, fn12);
         float gn12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_angular; ++k) {
+        for (int k = 0; k <= basis_angular; ++k) {
           int c_index = get_c_index(
             t1 * paramb.num_types + t2,
             n,
             k,
-            paramb.n_max_angular,
-            paramb.basis_size_angular,
+            n_max_angular,
+            basis_angular,
             paramb.num_c_radial);
           gn12 += fn12[k] * annmb.c_type_pair[c_index];
         }
-        accumulate_s(paramb.L_max, d12, x12, y12, z12, gn12, s);
+        accumulate_s(L_max, d12, x12, y12, z12, gn12, s);
       }
-      find_q(
-        paramb.L_max, paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134,
-        paramb.n_max_angular + 1, n, s, q + (paramb.n_max_radial + 1));
-      for (int abc = 0; abc < (paramb.L_max + 1) * (paramb.L_max + 1) - 1; ++abc) {
-        g_sum_fxyz[(n * ((paramb.L_max + 1) * (paramb.L_max + 1) - 1) + abc) * N + n1] = s[abc];
+      if (compact) {
+        float q_local[5] = {0.0f};
+        find_q(
+          L_max, paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134,
+          1, 0, s, q_local);
+        for (int l = 0; l < 5; ++l) {
+          const int d = n_max_radial + 1 + l * (n_max_angular + 1) + n;
+          g_Fp[d * N + n1] = q_local[l];
+        }
+      } else {
+        find_q(
+          L_max, paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134,
+          n_max_angular + 1, n, s, q + (n_max_radial + 1));
+      }
+      for (int abc = 0; abc < num_abc; ++abc) {
+        g_sum_fxyz[(n * num_abc + abc) * N + n1] = s[abc];
       }
     }
 
-    // normalize descriptor
-    for (int d = 0; d < annmb.dim; ++d) {
-      q[d] = q[d] * annmb.q_scaler[d];
+    if (!compact) {
+      descriptor_ann<false>(annmb, N, n1, t1, q, g_pe, g_Fp, g_charge, g_charge_derivative);
     }
+  }
+}
 
-      float F = 0.0f, Fp[MAX_DIM] = {0.0f};
-      float charge = 0.0f;
-      float charge_derivative[MAX_DIM] = {0.0f};
-
-      apply_ann_one_layer_charge(
-        annmb.dim,
-        annmb.num_neurons1,
-        annmb.w0[t1],
-        annmb.b0[t1],
-        annmb.w1[t1],
-        annmb.b1,
-        q,
-        F,
-        Fp,
-        charge,
-        charge_derivative);
-
-      if (g_pe) g_pe[n1] += F;
-      g_charge[n1] = charge;
-
-      for (int d = 0; d < annmb.dim; ++d) {
-        g_Fp[d * N + n1] = Fp[d] * annmb.q_scaler[d];
-        g_charge_derivative[d * N + n1] = charge_derivative[d] * annmb.q_scaler[d];
-      }
+static __global__ void descriptor_channels_ann(
+  NEP_Charge::ANN annmb, int N, int N1, int N2, const int* g_type,
+  double* g_pe, float* g_Fp, float* g_charge, float* g_charge_derivative)
+{
+  int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
+  if (n1 < N2) {
+    float q[42];
+    for (int d = 0; d < 42; ++d) q[d] = g_Fp[d * N + n1];
+    descriptor_ann<true>(annmb, N, n1, g_type[n1], q, g_pe, g_Fp, g_charge, g_charge_derivative);
   }
 }
 
@@ -961,6 +1070,50 @@ static __global__ void scale_bec(const int N, const float* sqrt_epsilon_inf, flo
   }
 }
 
+static __global__ void combine_radial_fp(
+  int N, int N1, int N2, int n_radial, float* Fp, const float* charge_derivative, const float* D_real)
+{
+  int atom = blockIdx.x * blockDim.x + threadIdx.x + N1;
+  if (atom < N2) {
+    for (int n = 0; n < n_radial; ++n) {
+      int index = atom + n * N;
+      Fp[index] += charge_derivative[index] * D_real[atom];
+    }
+  }
+}
+
+static __global__ void build_radial_u(
+  NEP_Charge::ParaMB paramb,
+  NEP_Charge::ANN annmb,
+  int N,
+  const int* type,
+  const float* fp,
+  const float* charge_derivative,
+  const float* D_real,
+  float* u)
+{
+  int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom < N) {
+    int ti = type[atom];
+    float corrected_fp[7];
+    for (int n = 0; n < 7; ++n) {
+      int index = atom + n * N;
+      corrected_fp[n] = fp[index] + charge_derivative[index] * D_real[atom];
+    }
+    for (int t = 0; t < paramb.num_types; ++t) {
+      for (int k = 0; k < 9; ++k) {
+        double value = 0.0;
+        for (int n = 0; n < 7; ++n) {
+          int ci = get_c_index(ti * paramb.num_types + t, n, k, 6, 8);
+          value += double(corrected_fp[n]) * double(annmb.c_type_pair[ci]);
+        }
+        u[atom + N * (t * 9 + k)] = value;
+      }
+    }
+  }
+}
+
+template <bool compact, bool contracted>
 static __global__ void find_force_radial(
   NEP_Charge::ParaMB paramb,
   NEP_Charge::ANN annmb,
@@ -975,8 +1128,7 @@ static __global__ void find_force_radial(
   const double* __restrict__ g_y,
   const double* __restrict__ g_z,
   const float* __restrict__ g_Fp,
-  const float* g_charge_derivative,
-  const float* g_D_real,
+  const float* __restrict__ g_U,
   double* g_fx,
   double* g_fy,
   double* g_fz,
@@ -984,6 +1136,8 @@ static __global__ void find_force_radial(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    const int n_max_radial = compact ? 6 : paramb.n_max_radial;
+    const int basis_radial = compact ? 8 : paramb.basis_size_radial;
     const Box& atom_box = get_atom_box(box, n1, N);
     int t1 = g_type[n1];
     float s_fx = 0.0f;
@@ -998,62 +1152,121 @@ static __global__ void find_force_radial(
     float s_szx = 0.0f;
     float s_szy = 0.0f;
     float s_szz = 0.0f;
+    float s_fx_first = 0.0f;
+    float s_fy_first = 0.0f;
+    float s_fz_first = 0.0f;
+    float s_sxx_first = 0.0f;
+    float s_sxy_first = 0.0f;
+    float s_sxz_first = 0.0f;
+    float s_syx_first = 0.0f;
+    float s_syy_first = 0.0f;
+    float s_syz_first = 0.0f;
+    float s_szx_first = 0.0f;
+    float s_szy_first = 0.0f;
+    float s_szz_first = 0.0f;
     double x1 = g_x[n1];
     double y1 = g_y[n1];
     double z1 = g_z[n1];
-    for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
-      int n2 = g_NL[n1 + N * i1];
-      int t2 = g_type[n2];
-      float x12 = g_x[n2] - x1;
-      float y12 = g_y[n2] - y1;
-      float z12 = g_z[n2] - z1;
-      apply_mic(atom_box, x12, y12, z12);
-      float r12[3] = {x12, y12, z12};
-      float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
-      float d12inv = 1.0f / d12;
-      float f12[3] = {0.0f};
-      float f21[3] = {0.0f};
-      float fc12, fcp12;
-      float rc = paramb.rc_radial;
-      float rcinv = 1.0f / rc;
-      find_fc_and_fcp(rc, rcinv, d12, fc12, fcp12);
-      float fn12[MAX_NUM_N];
-      float fnp12[MAX_NUM_N];
-      find_fn_and_fnp(paramb.basis_size_radial, rcinv, d12, fc12, fcp12, fn12, fnp12);
-      for (int n = 0; n <= paramb.n_max_radial; ++n) {
-        float gnp12 = 0.0f;
-        float gnp21 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_radial; ++k) {
-          int c_index_12 = get_c_index(
-            t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
-          int c_index_21 = get_c_index(
-            t2 * paramb.num_types + t1, n, k, paramb.n_max_radial, paramb.basis_size_radial);
-          gnp12 += fnp12[k] * annmb.c_type_pair[c_index_12];
-          gnp21 += fnp12[k] * annmb.c_type_pair[c_index_21];
+    const int count = g_NN[n1];
+    for (int part = 0; part < (contracted ? 2 : 1); ++part) {
+      const int begin = part ? count / 2 : 0;
+      const int end = contracted && part == 0 ? count / 2 : count;
+      for (int i1 = begin; i1 < end; ++i1) {
+        int n2 = g_NL[n1 + N * i1];
+        int t2 = g_type[n2];
+        float x12 = g_x[n2] - x1;
+        float y12 = g_y[n2] - y1;
+        float z12 = g_z[n2] - z1;
+        apply_mic(atom_box, x12, y12, z12);
+        float r12[3] = {x12, y12, z12};
+        float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
+        float d12inv = 1.0f / d12;
+        float f12[3] = {0.0f};
+        float f21[3] = {0.0f};
+        float fc12, fcp12;
+        float rc = paramb.rc_radial;
+        float rcinv = 1.0f / rc;
+        find_fc_and_fcp(rc, rcinv, d12, fc12, fcp12);
+        float fn12[MAX_NUM_N];
+        float fnp12[MAX_NUM_N];
+        find_fn_and_fnp(basis_radial, rcinv, d12, fc12, fcp12, fn12, fnp12);
+        if (contracted) {
+          float gnp12 = 0.0f, gnp21 = 0.0f;
+          for (int k = 0; k < 9; ++k) {
+            gnp12 += fnp12[k] * g_U[n1 + N * (t2 * 9 + k)];
+            gnp21 += fnp12[k] * g_U[n2 + N * (t1 * 9 + k)];
+          }
+          float tmp12 = gnp12 * d12inv;
+          float tmp21 = gnp21 * d12inv;
+          for (int d = 0; d < 3; ++d) {
+            f12[d] += tmp12 * r12[d];
+            f21[d] -= tmp21 * r12[d];
+          }
+        } else {
+          for (int n = 0; n <= n_max_radial; ++n) {
+            float gnp12 = 0.0f;
+            float gnp21 = 0.0f;
+            for (int k = 0; k <= basis_radial; ++k) {
+              int c_index_12 = get_c_index(
+                t1 * paramb.num_types + t2, n, k, n_max_radial, basis_radial);
+              int c_index_21 = get_c_index(
+                t2 * paramb.num_types + t1, n, k, n_max_radial, basis_radial);
+              gnp12 += fnp12[k] * annmb.c_type_pair[c_index_12];
+              gnp21 += fnp12[k] * annmb.c_type_pair[c_index_21];
+            }
+            float tmp12 = g_Fp[n1 + n * N];
+            float tmp21 = g_Fp[n2 + n * N];
+            tmp12 *= gnp12 * d12inv;
+            tmp21 *= gnp21 * d12inv;
+            for (int d = 0; d < 3; ++d) {
+              f12[d] += tmp12 * r12[d];
+              f21[d] -= tmp21 * r12[d];
+            }
+          }
         }
-        float tmp12 = g_Fp[n1 + n * N] + g_charge_derivative[n1 + n * N] * g_D_real[n1];
-        float tmp21 = g_Fp[n2 + n * N] + g_charge_derivative[n2 + n * N] * g_D_real[n2];
-        tmp12 *= gnp12 * d12inv;
-        tmp21 *= gnp21 * d12inv;
-        for (int d = 0; d < 3; ++d) {
-          f12[d] += tmp12 * r12[d];
-          f21[d] -= tmp21 * r12[d];
+        s_fx += f12[0] - f21[0];
+        s_fy += f12[1] - f21[1];
+        s_fz += f12[2] - f21[2];
+        if (g_virial) {
+          s_sxx += r12[0] * f21[0];
+          s_syy += r12[1] * f21[1];
+          s_szz += r12[2] * f21[2];
+          s_sxy += r12[0] * f21[1];
+          s_sxz += r12[0] * f21[2];
+          s_syx += r12[1] * f21[0];
+          s_syz += r12[1] * f21[2];
+          s_szx += r12[2] * f21[0];
+          s_szy += r12[2] * f21[1];
         }
       }
-      s_fx += f12[0] - f21[0];
-      s_fy += f12[1] - f21[1];
-      s_fz += f12[2] - f21[2];
-      if (g_virial) {
-        s_sxx += r12[0] * f21[0];
-        s_syy += r12[1] * f21[1];
-        s_szz += r12[2] * f21[2];
-        s_sxy += r12[0] * f21[1];
-        s_sxz += r12[0] * f21[2];
-        s_syx += r12[1] * f21[0];
-        s_syz += r12[1] * f21[2];
-        s_szx += r12[2] * f21[0];
-        s_szy += r12[2] * f21[1];
+      if (contracted && part == 0) {
+        s_fx_first = s_fx; s_fx = 0.0f;
+        s_fy_first = s_fy; s_fy = 0.0f;
+        s_fz_first = s_fz; s_fz = 0.0f;
+        s_sxx_first = s_sxx; s_sxx = 0.0f;
+        s_sxy_first = s_sxy; s_sxy = 0.0f;
+        s_sxz_first = s_sxz; s_sxz = 0.0f;
+        s_syx_first = s_syx; s_syx = 0.0f;
+        s_syy_first = s_syy; s_syy = 0.0f;
+        s_syz_first = s_syz; s_syz = 0.0f;
+        s_szx_first = s_szx; s_szx = 0.0f;
+        s_szy_first = s_szy; s_szy = 0.0f;
+        s_szz_first = s_szz; s_szz = 0.0f;
       }
+    }
+    if (contracted) {
+      s_fx = s_fx_first + s_fx;
+      s_fy = s_fy_first + s_fy;
+      s_fz = s_fz_first + s_fz;
+      s_sxx = s_sxx_first + s_sxx;
+      s_sxy = s_sxy_first + s_sxy;
+      s_sxz = s_sxz_first + s_sxz;
+      s_syx = s_syx_first + s_syx;
+      s_syy = s_syy_first + s_syy;
+      s_syz = s_syz_first + s_syz;
+      s_szx = s_szx_first + s_szx;
+      s_szy = s_szy_first + s_szy;
+      s_szz = s_szz_first + s_szz;
     }
     g_fx[n1] += s_fx;
     g_fy[n1] += s_fy;
@@ -1076,7 +1289,8 @@ static __global__ void find_force_radial(
   }
 }
 
-static __global__ void find_partial_force_angular(
+template <bool compact, bool fused>
+static __global__ __launch_bounds__(fused ? 192 : 256, fused ? 2 : 1) void find_partial_force_angular(
   NEP_Charge::ParaMB paramb,
   NEP_Charge::ANN annmb,
   const int N,
@@ -1095,22 +1309,47 @@ static __global__ void find_partial_force_angular(
   const float* __restrict__ g_sum_fxyz,
   float* g_f12x,
   float* g_f12y,
-  float* g_f12z)
+  float* g_f12z,
+  double* g_force,
+  double* g_virial)
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
-  if (n1 < N2) {
-
-    float Fp[MAX_DIM_ANGULAR] = {0.0f};
-    float sum_fxyz[NUM_OF_ABC * MAX_NUM_N];
-    for (int d = 0; d < paramb.dim_angular; ++d) {
-      float tmp = g_Fp[(paramb.n_max_radial + 1 + d) * N + n1] 
-        + g_charge_derivative[(paramb.n_max_radial + 1 + d) * N + n1] * g_D_real[n1];
-      Fp[d] = tmp;
+  // 203 x 32 holds 35 Fp + 7 x 24 sums; warps split neighbors.
+  __shared__ float tile[compact ? 203 * 32 : 1];
+  if (compact) {
+    if (n1 < N2) {
+      for (int row = threadIdx.y; row < 203; row += blockDim.y) {
+        if (row < 35) {
+          int offset = (paramb.n_max_radial + 1 + row) * N + n1;
+          tile[row * 32 + threadIdx.x] =
+            g_Fp[offset] + g_charge_derivative[offset] * g_D_real[n1];
+        } else {
+          tile[row * 32 + threadIdx.x] = g_sum_fxyz[(row - 35) * N + n1];
+        }
+      }
     }
-    for (int n = 0; n < paramb.n_max_angular + 1; ++n) {
-      for (int abc = 0; abc < (paramb.L_max + 1) * (paramb.L_max + 1) - 1; ++abc) {
-        sum_fxyz[n * NUM_OF_ABC + abc] =
-          g_sum_fxyz[(n * ((paramb.L_max + 1) * (paramb.L_max + 1) - 1) + abc) * N + n1];
+    __syncthreads();
+  }
+  if (n1 < N2) {
+    const int n_max_angular = compact ? 6 : paramb.n_max_angular;
+    const int basis_angular = compact ? 8 : paramb.basis_size_angular;
+    const int L_max = compact ? 4 : paramb.L_max;
+    const int num_abc = (L_max + 1) * (L_max + 1) - 1;
+    const int stride = compact ? 24 : NUM_OF_ABC;
+
+    float Fp[compact ? 5 : MAX_DIM_ANGULAR] = {0.0f};
+    float sum_fxyz[compact ? 24 : NUM_OF_ABC * MAX_NUM_N];
+    if (!compact) {
+      for (int d = 0; d < paramb.dim_angular; ++d) {
+        float tmp = g_Fp[(paramb.n_max_radial + 1 + d) * N + n1]
+          + g_charge_derivative[(paramb.n_max_radial + 1 + d) * N + n1] * g_D_real[n1];
+        Fp[d] = tmp;
+      }
+      for (int n = 0; n < n_max_angular + 1; ++n) {
+        for (int abc = 0; abc < num_abc; ++abc) {
+          sum_fxyz[n * stride + abc] =
+            g_sum_fxyz[(n * num_abc + abc) * N + n1];
+        }
       }
     }
 
@@ -1119,7 +1358,8 @@ static __global__ void find_partial_force_angular(
     double x1 = g_x[n1];
     double y1 = g_y[n1];
     double z1 = g_z[n1];
-    for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
+    for (int i1 = compact ? threadIdx.y : 0; i1 < g_NN_angular[n1];
+         i1 += compact ? blockDim.y : 1) {
       int index = i1 * N + n1;
       int n2 = g_NL_angular[n1 + N * i1];
       float x12 = g_x[n2] - x1;
@@ -1137,27 +1377,35 @@ static __global__ void find_partial_force_angular(
 
       float fn12[MAX_NUM_N];
       float fnp12[MAX_NUM_N];
-      find_fn_and_fnp(paramb.basis_size_angular, rcinv, d12, fc12, fcp12, fn12, fnp12);
-      for (int n = 0; n <= paramb.n_max_angular; ++n) {
+      find_fn_and_fnp(basis_angular, rcinv, d12, fc12, fcp12, fn12, fnp12);
+      for (int n = 0; n <= n_max_angular; ++n) {
         float gn12 = 0.0f;
         float gnp12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_angular; ++k) {
+        for (int k = 0; k <= basis_angular; ++k) {
           int c_index = get_c_index(
             t1 * paramb.num_types + t2,
             n,
             k,
-            paramb.n_max_angular,
-            paramb.basis_size_angular,
+            n_max_angular,
+            basis_angular,
             paramb.num_c_radial);
           gn12 += fn12[k] * annmb.c_type_pair[c_index];
           gnp12 += fnp12[k] * annmb.c_type_pair[c_index];
         }
-        accumulate_f12(
-          paramb.L_max,
+        if (compact) {
+          for (int d = 0; d < 5; ++d) {
+            Fp[d] = tile[(d * 7 + n) * 32 + threadIdx.x];
+          }
+          for (int abc = 0; abc < 24; ++abc) {
+            sum_fxyz[abc] = tile[(35 + n * 24 + abc) * 32 + threadIdx.x];
+          }
+        }
+        accumulate_f12<compact ? 24 : NUM_OF_ABC>(
+          L_max,
           paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134,
           paramb.num_L,
-          n,
-          paramb.n_max_angular + 1,
+          compact ? 0 : n,
+          compact ? 1 : n_max_angular + 1,
           d12,
           r12,
           gn12,
@@ -1166,9 +1414,33 @@ static __global__ void find_partial_force_angular(
           sum_fxyz,
           f12);
       }
-      g_f12x[index] = f12[0];
-      g_f12y[index] = f12[1];
-      g_f12z[index] = f12[2];
+      if (fused) {
+        atomicAdd(&g_force[n1], double(f12[0]));
+        atomicAdd(&g_force[n1 + N], double(f12[1]));
+        atomicAdd(&g_force[n1 + 2 * N], double(f12[2]));
+        atomicAdd(&g_force[n2], -double(f12[0]));
+        atomicAdd(&g_force[n2 + N], -double(f12[1]));
+        atomicAdd(&g_force[n2 + 2 * N], -double(f12[2]));
+        if (!g_virial) continue;
+        // The reverse contribution uses f12 and the displacement from n2 to n1.
+        // Its per-atom virial belongs to n2.
+        double dx = x1 - g_x[n2], dy = y1 - g_y[n2], dz = z1 - g_z[n2];
+        apply_mic(atom_box, dx, dy, dz);
+        float x = float(dx), y = float(dy), z = float(dz);
+        atomicAdd(&g_virial[n2 + 0 * N], double(x) * double(f12[0]));
+        atomicAdd(&g_virial[n2 + 1 * N], double(y) * double(f12[1]));
+        atomicAdd(&g_virial[n2 + 2 * N], double(z) * double(f12[2]));
+        atomicAdd(&g_virial[n2 + 3 * N], double(x) * double(f12[1]));
+        atomicAdd(&g_virial[n2 + 4 * N], double(x) * double(f12[2]));
+        atomicAdd(&g_virial[n2 + 5 * N], double(y) * double(f12[2]));
+        atomicAdd(&g_virial[n2 + 6 * N], double(y) * double(f12[0]));
+        atomicAdd(&g_virial[n2 + 7 * N], double(z) * double(f12[0]));
+        atomicAdd(&g_virial[n2 + 8 * N], double(z) * double(f12[1]));
+      } else {
+        g_f12x[index] = f12[0];
+        g_f12y[index] = f12[1];
+        g_f12z[index] = f12[2];
+      }
     }
   }
 }
@@ -1388,6 +1660,7 @@ static __global__ void find_force_charge_real_space(
 }
 
 // large box fo MD applications
+template <bool compact>
 void NEP_Charge::compute_large_box(
   Box& box,
   const GPU_Vector<int>& type,
@@ -1402,51 +1675,45 @@ void NEP_Charge::compute_large_box(
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
-  neighbor_manager.update(
-    box, 
-    type, 
-    position_per_atom);
+  const bool native_qnep = box.native_force_batch && box.batch_mode;
+  const bool fast_batch = compact && native_qnep && N1 == 0 && N2 == N;
+  neighbor_manager.update(box, type, position_per_atom, native_qnep);
 
-  find_neighbor_list_large_box<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    N,
-    N1,
-    N2,
-    box,
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    neighbor_manager.get_candidate_NN().data(),
-    neighbor_manager.get_candidate_NL().data(),
-    nep_data.NN_radial.data(),
-    nep_data.NL_radial.data(),
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data());
+#if !defined(USE_HIP)
+  if (fast_batch) {
+    find_neighbor_list_compact_warp<<<(N + 7) / 8, 128>>>(
+      paramb, N, box, position_per_atom.data(), position_per_atom.data() + N,
+      position_per_atom.data() + N * 2, neighbor_manager.get_candidate_NN().data(),
+      neighbor_manager.get_candidate_NL().data(), nep_data.NN_radial.data(),
+      nep_data.NL_radial.data(), nep_data.NN_angular.data(), nep_data.NL_angular.data());
+  } else {
+#endif
+    find_neighbor_list_large_box<<<grid_size, BLOCK_SIZE>>>(
+      paramb,
+      N,
+      N1,
+      N2,
+      box,
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      neighbor_manager.get_candidate_NN().data(),
+      neighbor_manager.get_candidate_NL().data(),
+      nep_data.NN_radial.data(),
+      nep_data.NL_radial.data(),
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data());
+#if !defined(USE_HIP)
+  }
+#endif
   GPU_CHECK_KERNEL
 
-  if (num_calls++ % 1000 == 0) {
-    nep_data.NN_radial.copy_to_host(nep_data.cpu_NN_radial.data());
-    nep_data.NN_angular.copy_to_host(nep_data.cpu_NN_angular.data());
-    int radial_actual = 0;
-    int angular_actual = 0;
-    for (int n = 0; n < N; ++n) {
-      if (radial_actual < nep_data.cpu_NN_radial[n]) {
-        radial_actual = nep_data.cpu_NN_radial[n];
-      }
-      if (angular_actual < nep_data.cpu_NN_angular[n]) {
-        angular_actual = nep_data.cpu_NN_angular[n];
-      }
-    }
-    std::ofstream output_file("neighbor.out", std::ios_base::app);
-    output_file << "Neighbor info at step " << num_calls - 1 << ": "
-                << "radial(max=" << paramb.MN_radial << ",actual=" << radial_actual
-                << "), angular(max=" << paramb.MN_angular << ",actual=" << angular_actual << ")."
-                << std::endl;
-    output_file.close();
-  }
+  if (num_calls++ % 1000 == 0)
+    report_neighbors(N, num_calls - 1, paramb, nep_data.NN_radial.data(),
+      nep_data.NN_angular.data(), nep_data.neighbor_max);
 
-  find_descriptor<<<grid_size, BLOCK_SIZE>>>(
+  find_descriptor<compact><<<dim3(grid_size, compact ? 8 : 1), BLOCK_SIZE>>>(
     paramb,
     annmb,
     N,
@@ -1468,6 +1735,13 @@ void NEP_Charge::compute_large_box(
     virial_output,
     nep_data.sum_fxyz.data());
   GPU_CHECK_KERNEL
+
+  if (compact) {
+    descriptor_channels_ann<<<grid_size, BLOCK_SIZE>>>(
+      annmb, N, N1, N2, type.data(), potential_output, nep_data.Fp.data(),
+      nep_data.charge.data(), nep_data.charge_derivative.data());
+    GPU_CHECK_KERNEL
+  }
 
   // enforce charge neutrality
   zero_total_charge<<<box.batch_count, 1024>>>(
@@ -1580,61 +1854,93 @@ void NEP_Charge::compute_large_box(
     N / box.batch_count, nep_data.D_real.data(), box.batch_lane_offsets_device);
   GPU_CHECK_KERNEL
 
-  find_force_radial<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    annmb,
-    N,
-    N1,
-    N2,
-    box,
-    nep_data.NN_radial.data(),
-    nep_data.NL_radial.data(),
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    nep_data.Fp.data(),
-    nep_data.charge_derivative.data(),
-    nep_data.D_real.data(),
-    force_per_atom.data(),
-    force_per_atom.data() + N,
-    force_per_atom.data() + N * 2,
-    virial_output);
-  GPU_CHECK_KERNEL
+  const bool use_u = fast_batch && paramb.num_types <= 4 && paramb.MN_angular >= 36;
+  if (use_u) {
+    // Contracted radial Fp is not written back: later force kernels read only angular Fp.
+    // f12x is scratch here; only the non-fused angular kernel overwrites it.
+    build_radial_u<<<(N - 1) / BLOCK_SIZE + 1, BLOCK_SIZE>>>(
+      paramb, annmb, N, type.data(), nep_data.Fp.data(),
+      nep_data.charge_derivative.data(), nep_data.D_real.data(), nep_data.f12x.data());
+    GPU_CHECK_KERNEL
+  } else {
+    combine_radial_fp<<<grid_size, BLOCK_SIZE>>>(
+      N, N1, N2, paramb.n_max_radial + 1, nep_data.Fp.data(),
+      nep_data.charge_derivative.data(), nep_data.D_real.data());
+    GPU_CHECK_KERNEL
+  }
+  auto launch_radial = [&](auto use_contracted) {
+    find_force_radial<compact, decltype(use_contracted)::value><<<grid_size, BLOCK_SIZE>>>(
+      paramb,
+      annmb,
+      N,
+      N1,
+      N2,
+      box,
+      nep_data.NN_radial.data(),
+      nep_data.NL_radial.data(),
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      nep_data.Fp.data(),
+      nep_data.f12x.data(),
+      force_per_atom.data(),
+      force_per_atom.data() + N,
+      force_per_atom.data() + N * 2,
+      virial_output);
+    GPU_CHECK_KERNEL
+  };
+  if (use_u) {
+    launch_radial(std::true_type{});
+  } else {
+    launch_radial(std::false_type{});
+  }
 
-  find_partial_force_angular<<<grid_size, BLOCK_SIZE>>>(
-    paramb,
-    annmb,
-    N,
-    N1,
-    N2,
-    box,
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data(),
-    type.data(),
-    position_per_atom.data(),
-    position_per_atom.data() + N,
-    position_per_atom.data() + N * 2,
-    nep_data.Fp.data(),
-    nep_data.charge_derivative.data(),
-    nep_data.D_real.data(),
-    nep_data.sum_fxyz.data(),
-    nep_data.f12x.data(),
-    nep_data.f12y.data(),
-    nep_data.f12z.data());
-  GPU_CHECK_KERNEL
-
-  find_properties_many_body(
-    box,
-    nep_data.NN_angular.data(),
-    nep_data.NL_angular.data(),
-    nep_data.f12x.data(),
-    nep_data.f12y.data(),
-    nep_data.f12z.data(),
-    position_per_atom,
-    force_per_atom,
-    virial_per_atom);
-  GPU_CHECK_KERNEL
+  const bool direct_angular = fast_batch && (!box.hnemd_batch || virial_output);
+  const dim3 angular_grid(compact ? (N2 - N1 - 1) / 32 + 1 : grid_size);
+  auto launch_angular = [&](auto fused_tag) {
+    constexpr bool fused = compact && decltype(fused_tag)::value;
+    const dim3 angular_block(compact ? 32 : BLOCK_SIZE, compact ? (fused ? 6 : 8) : 1);
+    find_partial_force_angular<compact, fused><<<angular_grid, angular_block>>>(
+      paramb,
+      annmb,
+      N,
+      N1,
+      N2,
+      box,
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data(),
+      type.data(),
+      position_per_atom.data(),
+      position_per_atom.data() + N,
+      position_per_atom.data() + N * 2,
+      nep_data.Fp.data(),
+      nep_data.charge_derivative.data(),
+      nep_data.D_real.data(),
+      nep_data.sum_fxyz.data(),
+      nep_data.f12x.data(),
+      nep_data.f12y.data(),
+      nep_data.f12z.data(),
+      fused ? force_per_atom.data() : nullptr,
+      fused ? virial_output : nullptr);
+    GPU_CHECK_KERNEL
+  };
+  if (direct_angular) {
+    launch_angular(std::true_type{});
+  } else {
+    launch_angular(std::false_type{});
+    find_properties_many_body(
+      box,
+      nep_data.NN_angular.data(),
+      nep_data.NL_angular.data(),
+      nep_data.f12x.data(),
+      nep_data.f12y.data(),
+      nep_data.f12z.data(),
+      position_per_atom,
+      force_per_atom,
+      virial_per_atom);
+    GPU_CHECK_KERNEL
+  }
 
   if (zbl.enabled) {
     find_force_ZBL<<<grid_size, BLOCK_SIZE>>>(
@@ -1701,28 +2007,9 @@ void NEP_Charge::compute_small_box(
     box.batch_boxes_host != nullptr ? small_box_data.batch_eboxes.data() : nullptr);
   GPU_CHECK_KERNEL
 
-  if (num_calls++ % 1000 == 0) {
-    std::vector<int> cpu_NN_radial(type.size());
-    std::vector<int> cpu_NN_angular(type.size());
-    small_box_data.NN_radial.copy_to_host(cpu_NN_radial.data());
-    small_box_data.NN_angular.copy_to_host(cpu_NN_angular.data());
-    int radial_actual = 0;
-    int angular_actual = 0;
-    for (int n = 0; n < N; ++n) {
-      if (radial_actual < cpu_NN_radial[n]) {
-        radial_actual = cpu_NN_radial[n];
-      }
-      if (angular_actual < cpu_NN_angular[n]) {
-        angular_actual = cpu_NN_angular[n];
-      }
-    }
-    std::ofstream output_file("neighbor.out", std::ios_base::app);
-    output_file << "Neighbor info at step " << num_calls - 1 << ": "
-                << "radial(max=" << paramb.MN_radial << ",actual=" << radial_actual
-                << "), angular(max=" << paramb.MN_angular << ",actual=" << angular_actual << ")."
-                << std::endl;
-    output_file.close();
-  }
+  if (num_calls++ % 1000 == 0)
+    report_neighbors(N, num_calls - 1, paramb, small_box_data.NN_radial.data(),
+      small_box_data.NN_angular.data(), nep_data.neighbor_max);
 
   find_descriptor_small_box<<<grid_size, BLOCK_SIZE>>>(
     paramb,
@@ -2039,8 +2326,15 @@ void NEP_Charge::compute(
     compute_small_box(
       box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
   } else {
-    compute_large_box(
-      box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
+    if (paramb.n_max_radial == 6 && paramb.n_max_angular == 6 &&
+        paramb.basis_size_radial == 8 && paramb.basis_size_angular == 8 &&
+        paramb.L_max == 4 && paramb.dim_angular == 35 && annmb.dim == 42) {
+      compute_large_box<true>(
+        box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
+    } else {
+      compute_large_box<false>(
+        box, type, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom);
+    }
   }
   if (has_dftd3) {
     dftd3.compute(

@@ -303,7 +303,6 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
 #ifdef GPUMD_WPE_ENABLED
   box.native_force_batch = force.set_nvt_batch_info(nvt_boxes_, !npt && same_cell && same_size && same_type);
   if (force_native) {
-    printf("nvt_batch: explicitly using native GPUMD batch force evaluation.\n");
     force.set_nve_batch_native(true);
     box.native_force_batch = true;
   }
@@ -740,7 +739,7 @@ void Run::perform_a_run(const int number_of_steps)
 
   double initial_time_step = time_step;
 
-  const auto time_begin = std::chrono::high_resolution_clock::now();
+  const auto time_begin = std::chrono::steady_clock::now();
 
   const int batch_hac_interval = nve_batch ? measure.hac_sample_interval() : 0;
   for (int step = 0; step < number_of_steps; ++step) {
@@ -763,7 +762,9 @@ void Run::perform_a_run(const int number_of_steps)
     if (box.batch_mode) {
       if (nvt_batch_) {
         box.batch_sample_virial = box.npt_batch || (output_fields & Batch_Output::thermodynamics) != 0;
-        box.batch_pppm_total_only = box.npt_batch && !(output_fields & Batch_Output::atomic_energy_or_virial);
+        box.batch_pppm_total_only = box.npt_batch
+          ? !(output_fields & Batch_Output::atomic_energy_or_virial)
+          : box.native_force_batch && output_fields == Batch_Output::thermodynamics;
       } else if (box.hnemd_batch) {
         box.batch_sample_virial = true;
       } else {
@@ -844,7 +845,7 @@ void Run::perform_a_run(const int number_of_steps)
     static_cast<long double>(number_of_steps) * structure_progress_->lanes;
   print_line_1();
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
-  const auto time_finish = std::chrono::high_resolution_clock::now();
+  const auto time_finish = std::chrono::steady_clock::now();
   const std::chrono::duration<double> time_used = time_finish - time_begin;
 
   printf("Time used for this run = %g second.\n", time_used.count());

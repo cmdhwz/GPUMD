@@ -28,6 +28,9 @@ Each has its own lattice, neighbor list, and Langevin random stream. qNEP
 trajectories also have separate charge-neutrality constraints and PPPM/Ewald
 electrostatics, and require periodic boundaries in all three directions.
 Non-charge NEP trajectories may have different periodic boundaries.
+In WPE builds, qNEP charge1/charge2 batches, including ZBL and single cases,
+default to native evaluation. Size grouping in NVT/NPT retains each case's
+random stream and output mapping.
 
 With a directory as the second argument, GPUMD reads ``model.xyz`` in each
 direct child directory that contains one, in filename order. The example writes
@@ -61,7 +64,7 @@ and requires NetCDF-C. Batch NetCDF supports the same quantities as batch XYZ;
 charge, BEC and unwrapped positions are unsupported. Wildcard filenames are
 not supported for batch NetCDF.
 
-In ``gpumd-wpe``, homogeneous batches (at most 128 trajectories with identical
+In ``gpumd-wpe``, homogeneous non-qNEP batches (at most 128 trajectories with identical
 atom counts, cells, periodic boundaries, and per-atom type order) use WPE's
 PIMD force queue with single-cell cross-checks at evaluations 1, 2, 11, 101,
 and every ``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations (default 10000).

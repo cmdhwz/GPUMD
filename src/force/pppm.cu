@@ -1648,18 +1648,19 @@ void PPPM::find_force(
   find_para(N / box.batch_count, box);
   const size_t batch_mesh = size_t(para.K0K1K2) * batch_count;
   const int lane_size = (N2 - N1) / batch_count;
-  const bool full_virial = box.batch_mode ? box.batch_sample_virial : need_peratom_virial;
+  const bool full_virial = box.batch_mode ? box.batch_sample_virial && !box.batch_pppm_total_only
+                                        : need_peratom_virial;
   if (first_mesh) {
     print_mesh(N1, N1 + lane_size, box, charge);
   }
 
-  bool reuse_k = box.native_force_batch && batch_k_valid_;
+  bool reuse_k = batch_k_valid_;
   for (int i = 0; i < 18 && reuse_k; ++i) reuse_k = batch_cell_[i] == box.cpu_h[i];
   if (!reuse_k) {
     find_k_and_G_opt<<<(para.K0K1K2 - 1) / 64 + 1, 64>>>(
       para, kx.data(), ky.data(), kz.data(), G.data());
     GPU_CHECK_KERNEL
-    batch_k_valid_ = box.native_force_batch;
+    batch_k_valid_ = true;
     for (int i = 0; i < 18; ++i) batch_cell_[i] = box.cpu_h[i];
   }
 
@@ -1775,7 +1776,7 @@ void PPPM::find_force(
     GPU_CHECK_KERNEL
 
     // then get average potential and virial when needed by the caller
-    if (!box.native_force_batch) {
+    if (!box.native_force_batch || box.batch_pppm_total_only) {
       find_potential_and_virial<<<dim3(7, batch_count), 1024>>>(
         N,
         batch_count == 1 ? 0 : N1,

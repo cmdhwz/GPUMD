@@ -629,6 +629,24 @@ std::vector<BatchInput> discover_batch_inputs(const std::string& path)
   return inputs;
 }
 
+bool batch_small_box(const BatchInput& frame, double cutoff)
+{
+  std::ifstream input(frame.xyz_path, std::ios::binary);
+  if (!input || !input.seekg(frame.offset)) PRINT_INPUT_ERROR("Cannot read batch xyz header.");
+  std::string line;
+  if (!std::getline(input, line)) PRINT_INPUT_ERROR("Cannot read batch xyz header.");
+  Box box;
+  int velocity = 0, columns = 0, offsets[6] = {};
+  bool mass = false, charge = false;
+  std::vector<Group> groups;
+  read_xyz_line_2(input, box, velocity, mass, charge, columns, offsets, groups, false);
+  const double volume = box.get_volume();
+  const double limit = 2.5 * (cutoff + 1.0);
+  return (box.pbc_x && volume / box.get_area(0) <= limit) ||
+         (box.pbc_y && volume / box.get_area(1) <= limit) ||
+         (box.pbc_z && volume / box.get_area(2) <= limit);
+}
+
 // Only used to schedule multiple WPE waves. The live boxes and types are rechecked by Run.
 std::string batch_binding_key(const BatchInput& frame)
 {

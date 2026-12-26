@@ -89,7 +89,7 @@ NPT 阶段各晶胞独立变化，NVT 使用各自 NPT 结束后的晶胞。每�
 
 ### 5. NVE batch：经典 EMD / Green–Kubo
 
-先从平衡轨迹中保存含速度的多个独立初态，例如 restart_backups 目录中的 XYZ 文件（本模式要求相同晶胞、原子数、元素顺序、质量等）。
+先从平衡轨迹中保存含速度的多个独立初态，例如 restart_backups 目录中的 XYZ 文件。每个计算批次内要求相同晶胞、原子数、元素顺序和质量等。
 
 ```text
 nve_batch 16 restart_backups 300 native
@@ -101,7 +101,7 @@ hac_terms on
 run 150000
 ```
 
-第三个参数 300 是 HAC 归一化的参考温度；WPE 编译版可将 native 改为 wpe。compute_hac 的参数依次为采样步间隔、关联点数、输出间隔。各轨迹写出 hac_step_*.out 或 hac_file_*.out，hac_terms on 另存动能、势能、维里热流的自关联和交叉关联项；需要对独立轨迹统计平均并检查积分收敛。输出同名文件会被覆盖。详见 [nve_batch](doc/gpumd/input_parameters/nve_batch.rst) 和 [compute_hac](doc/gpumd/input_parameters/compute_hac.rst)。
+第三个参数 300 是 HAC 归一化的参考温度；qNEP charge1/charge2（含 ZBL）的多轨迹默认使用 native，WPE 编译版可显式选择 wpe，此时各轨迹使用独立实例。qNEP NVE 按原子数、晶胞、周期边界和元素顺序自动分组，每组仍检查质量、电荷、速度和分组信息。compute_hac 的参数依次为采样步间隔、关联点数、输出间隔。各轨迹写出 hac_step_*.out 或 hac_file_*.out，hac_terms on 另存动能、势能、维里热流的自关联和交叉关联项；需要对独立轨迹统计平均并检查积分收敛。输出同名文件会被覆盖。详见 [nve_batch](doc/gpumd/input_parameters/nve_batch.rst) 和 [compute_hac](doc/gpumd/input_parameters/compute_hac.rst)。
 
 ### 6. HNEMD batch：每个结构同时计算 x、y、z
 

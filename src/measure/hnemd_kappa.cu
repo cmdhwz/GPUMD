@@ -49,6 +49,10 @@ void HNEMD::pre_run(
 {
   if (!compute)
     return;
+  if (!box.batch_mode) {
+    atom.hnemd_step.tiles.total = (atom.number_of_atoms + 255) / 256;
+    atom.hnemd_step.tiles.width = atom.hnemd_step.tiles.total;
+  }
   const int components = full_current ? full_components : NUM_OF_HEAT_COMPONENTS;
   signed_fields_.clear();
   const bool single_axis = (fe_x != 0) + (fe_y != 0) + (fe_z != 0) == 1;

@@ -300,6 +300,24 @@ static NptPressureRange parse_npt_pressure(const std::vector<std::string>& token
   return range;
 }
 
+static double batch_qnep_cutoff(const RunInput& input)
+{
+  const auto* potential = input.find_first("potential");
+  if (!potential || potential->tokens.size() != 2) return 0;
+  std::ifstream model(potential->tokens[1]);
+  if (!model) return 0;
+  auto tokens = get_tokens(model);
+  if (tokens.empty()) return 0;
+  const std::string kind = tokens[0];
+  const bool zbl = kind == "nep4_zbl_charge1" || kind == "nep4_zbl_charge2";
+  if (!zbl && kind != "nep4_charge1" && kind != "nep4_charge2") return 0;
+  if (zbl) get_tokens(model);
+  tokens = get_tokens(model);
+  double cutoff = 0;
+  if (tokens.size() != 5 || !is_valid_real(tokens[1], &cutoff) || !std::isfinite(cutoff) || cutoff <= 0) return 0;
+  return static_cast<float>(cutoff);
+}
+
 static bool execute_structure_batch(const RunInput& input)
 {
   const auto* command = input.find_first("npt_batch");
@@ -512,17 +530,37 @@ static bool execute_structure_batch(const RunInput& input)
   progress.total = static_cast<long double>(steps_per_trajectory) * inputs.size();
   progress.batches = inputs.size() / maximum + (inputs.size() % maximum != 0);
   progress.stages = runs;
-  for (size_t first = 0; first < inputs.size(); first += maximum) {
-    const size_t last = std::min(first + maximum, inputs.size());
+  std::vector<int> order;
+  for (size_t i = 0; i < inputs.size(); ++i) order.push_back(static_cast<int>(i));
+  size_t split = 0;
+  const double cutoff = batch_qnep_cutoff(input);
+  if (cutoff > 0) {
+    force_native = true;
+    if (maximum > 1 && inputs.size() > maximum) {
+      std::vector<int> small, large;
+      for (int id : order) (batch_small_box(inputs[id], cutoff) ? small : large).push_back(id);
+      const size_t separate_batches = (small.size() + maximum - 1) / maximum +
+                                      (large.size() + maximum - 1) / maximum;
+      if (!small.empty() && !large.empty() && separate_batches == progress.batches) {
+        split = small.size();
+      }
+      order = small;
+      order.insert(order.end(), large.begin(), large.end());
+    }
+  }
+  for (size_t first = 0; first < inputs.size();) {
+    size_t last = std::min(first + maximum, inputs.size());
+    if (first < split && last > split) last = split;
     ++progress.batch;
     progress.lanes = last - first;
     std::vector<BatchInput> selected;
     std::vector<int> ids;
     for (size_t i = first; i < last; ++i) {
-      ids.push_back(static_cast<int>(i));
-      selected.push_back(inputs[i]);
+      ids.push_back(order[i]);
+      selected.push_back(inputs[order[i]]);
     }
     Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures, temperatures, force_native, &progress);
+    first = last;
   }
   return true;
 }
@@ -565,8 +603,7 @@ static bool execute_nve_batch(const RunInput& input)
       batch_size <= 0 || batch_size > 65535 || !is_valid_real(command->tokens[3], &temperature) ||
       !std::isfinite(temperature) || temperature <= 0)
     PRINT_INPUT_ERROR("Use nve_batch <positive batch size> <restart directory> <positive T_ref> [wpe|native].");
-  const bool native_backend = batch_native_backend(command->tokens, 4);
-  printf("nve_batch force backend: %s\n", native_backend ? "native" : "wpe");
+  bool native_backend = batch_native_backend(command->tokens, 4);
   std::vector<std::string> lines;
   bool terms_seen = false, terms_enabled = false;
   int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
@@ -697,27 +734,52 @@ static bool execute_nve_batch(const RunInput& input)
     files.push_back(path);
   }
   RunInput batch_input(lines);
+  const bool qnep = batch_qnep_cutoff(batch_input) > 0;
+  if (command->tokens.size() == 4 && qnep)
+    native_backend = true;
+  printf("nve_batch force backend: %s\n", native_backend ? "native" : "wpe");
 #ifdef GPUMD_WPE_ENABLED
   if (!native_backend) batch_size = std::min(batch_size, WPE_MAX_QUEUE_LANES);
 #endif
-  const size_t batches = (files.size() - 1) / batch_size + 1;
+  std::vector<std::vector<size_t>> groups;
+  if (qnep) {
+    std::map<std::string, size_t> group_index;
+    for (size_t i = 0; i < files.size(); ++i) {
+      const std::string key = batch_binding_key({files[i], "", 0, 0});
+      auto result = group_index.emplace(key, groups.size());
+      if (result.second) groups.emplace_back();
+      groups[result.first->second].push_back(i);
+    }
+  } else {
+    groups.emplace_back();
+    for (size_t i = 0; i < files.size(); ++i) groups.back().push_back(i);
+  }
+  size_t batches = 0;
+  for (const auto& group : groups) batches += (group.size() - 1) / batch_size + 1;
   printf("nve_batch: %zu trajectories, %zu batches, T_ref %g K, hac_terms %s. Details in batch_diagnostics.out.\n",
     files.size(), batches, temperature, terms_enabled ? "on" : "off");
   FILE* diagnostics = batch_diagnostics_file();
-  for (size_t first = 0; first < files.size(); first += batch_size) {
-    const size_t last = std::min(first + static_cast<size_t>(batch_size), files.size());
-    std::vector<std::string> paths(files.begin() + first, files.begin() + last);
-    std::vector<std::string> output_names(outputs.begin() + first, outputs.begin() + last);
-    const size_t batch = first / batch_size + 1;
-    printf("nve_batch %zu/%zu: trajectories %zu-%zu of %zu.\n", batch, batches, first + 1, last, files.size());
-    fflush(stdout);
-    fprintf(diagnostics, "nve_batch %zu/%zu\n", batch, batches);
-    for (size_t i = first; i < last; ++i)
-      fprintf(diagnostics, "nve_batch: %s -> %s\n", files[i].c_str(), outputs[i].c_str());
-    fflush(diagnostics);
-    Run run(batch_input, paths, output_names, temperature, files.front(), native_backend);
-    printf("nve_batch %zu/%zu complete. HAC written for %zu/%zu trajectories.\n", batch, batches, last, files.size());
-    fflush(stdout);
+  size_t batch = 0, completed = 0;
+  for (const auto& group : groups) {
+    for (size_t first = 0; first < group.size(); first += batch_size) {
+      const size_t last = std::min(first + static_cast<size_t>(batch_size), group.size());
+      std::vector<std::string> paths, output_names;
+      ++batch;
+      printf("nve_batch %zu/%zu: trajectories %zu-%zu of %zu.\n", batch, batches, completed + 1, completed + last - first, files.size());
+      fflush(stdout);
+      fprintf(diagnostics, "nve_batch %zu/%zu\n", batch, batches);
+      for (size_t i = first; i < last; ++i) {
+        const size_t id = group[i];
+        paths.push_back(files[id]);
+        output_names.push_back(outputs[id]);
+        fprintf(diagnostics, "nve_batch: %s -> %s\n", files[id].c_str(), outputs[id].c_str());
+      }
+      fflush(diagnostics);
+      Run run(batch_input, paths, output_names, temperature, files[group.front()], native_backend);
+      completed += last - first;
+      printf("nve_batch %zu/%zu complete. HAC written for %zu/%zu trajectories.\n", batch, batches, completed, files.size());
+      fflush(stdout);
+    }
   }
   return true;
 }
@@ -1208,7 +1270,7 @@ int main(int argc, char* argv[])
   print_line_2();
 
   CHECK(gpuDeviceSynchronize());
-  const auto time_begin = std::chrono::high_resolution_clock::now();
+  const auto time_begin = std::chrono::steady_clock::now();
 
   RunInput run_input("run.in");
 #if defined(__GLIBC__)
@@ -1236,7 +1298,7 @@ int main(int argc, char* argv[])
   }
 
   CHECK(gpuDeviceSynchronize());
-  const auto time_finish = std::chrono::high_resolution_clock::now();
+  const auto time_finish = std::chrono::steady_clock::now();
   const std::chrono::duration<double> time_used = time_finish - time_begin;
 
   print_line_1();

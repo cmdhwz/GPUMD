@@ -57,6 +57,7 @@ protected:
   double vel_nhc2[NOSE_HOOVER_CHAIN_LENGTH];
 
   void integrate_nvt_nhc_1(
+    const bool gpu_chain,
     const double time_step,
     const double volume,
     const std::vector<Group>& group,
@@ -69,6 +70,7 @@ protected:
     GPU_Vector<double>& thermo);
 
   void integrate_nvt_nhc_2(
+    const bool gpu_chain,
     const double time_step,
     const double volume,
     const std::vector<Group>& group,

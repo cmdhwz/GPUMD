@@ -36,8 +36,7 @@ struct NEP_Charge_Data {
   GPU_Vector<int> NN_angular;   // angular neighbor list
   GPU_Vector<int> NL_angular;   // angular neighbor list
   GPU_Vector<float> parameters; // parameters to be optimized
-  std::vector<int> cpu_NN_radial;
-  std::vector<int> cpu_NN_angular;
+  GPU_Vector<int> neighbor_max;
   GPU_Vector<float> kx;
   GPU_Vector<float> ky;
   GPU_Vector<float> kz;
@@ -173,6 +172,7 @@ private:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
+  template <bool compact>
   void compute_large_box(
     Box& box,
     const GPU_Vector<int>& type,

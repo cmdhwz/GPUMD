@@ -128,6 +128,8 @@ private:
   bool wpe_batch_check_interval_explicit_ = false;
   bool wpe_batch_check_interval_resolved_ = false;
   bool wpe_fused_pbc_ = false;
+  bool wpe_qnep_batch_ = false;
+  std::vector<std::unique_ptr<Potential>> wpe_lane_potentials_;
   void resolve_wpe_batch_check_interval(bool hnemd_batch);
   struct WpeBatchLane {
     GPU_Vector<double> position, potential, force, virial;
