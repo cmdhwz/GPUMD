@@ -10,6 +10,150 @@ GPUMD is a high-performance, general-purpose molecular dynamics package implemen
 
 [User manual](https://gpumd.org/) · [Development manual](https://gpumd.org/dev/) · [Examples](https://github.com/brucefan1983/GPUMD/blob/master/examples/README.md) · [Tutorials](https://github.com/brucefan1983/GPUMD-Tutorials) · [Tools](https://github.com/brucefan1983/GPUMD/blob/master/tools/readme.md) · [Citations](#citations)
 
+## 本分支中文使用说明（codex/nve-hac-batch）
+
+本分支在 GPUMD 基础上增加了单 GPU 多条独立轨迹合批（batch）计算，包括经典 NVT/NPT、NVE–Green–Kubo、HNEMD 三方向热输运、PIMD，以及质子换氧统计。合批并不是把不同结构拼成一个物理体系；各轨迹独立积分和输出。普通 GPUMD 使用原生力计算，WPE 版本还可利用兼容的 WPE 队列。
+
+### 1. 下载与编译
+
+```bash
+git clone -b codex/nve-hac-batch https://github.com/cmdhwz/GPUMD.git
+cd GPUMD/src
+make -j4 CUDA_ARCH="-arch=sm_89"
+```
+
+按实际 GPU 修改架构（例如 A800 为 sm_80、RTX 5000 Ada 为 sm_89），确保 CUDA 与编译器兼容。若已有 WPE SDK、接口源码及动态库，可另行编译：
+
+```bash
+make -j4 -f makefile_wpe WPE_ROOT=/path/to/wpe WPE_SO_ROOT=/path/to/wpe.so CUDA_ARCH="-arch=sm_89"
+```
+
+可选 `USE_NETCDF=1` 开启 NetCDF 输出（需要 NetCDF-C）。在计算目录中调用相应的 `gpumd` 或 `gpumd-wpe`；WPE 库不包含在本仓库中。
+
+### 2. 多轨迹目录组织
+
+以下目录结构适用于 NVT、NPT、PIMD 和多结构 HNEMD。根目录仅需一个 `run.in`；每个子目录放自己的 `model.xyz`。
+
+```text
+work/
+├── run.in
+├── nep.txt
+├── case_01/model.xyz
+├── case_02/model.xyz
+└── case_03/model.xyz
+```
+
+Batch 命令的数字是每批最多同时计算的结构数，不是总结构数；程序依次处理全部匹配的结构。小于批宽的最后一批也会计算。同一次调用使用共同的势文件。下列示例参数仅为格式示范，应根据体系和 GPU 显存调整。步长单位 fs，温度 K，压强 GPa。
+
+### 3. 经典 NVT batch
+
+```text
+nvt_batch 16 .
+potential nep.txt
+time_step 0.5
+ensemble nvt_lan 300 300 100
+batch_temperature case_01 150 150
+batch_temperature case_02 300 300
+dump_thermo 1000
+dump_xyz 10000 trajectory.xyz velocity
+dump_restart 100000
+run 600000
+```
+
+未单独设置温度的结构使用 ensemble 默认值。各自的 thermo.out、trajectory.xyz 和 restart.xyz 保存在各计算子目录。固定温度时删除 batch_temperature 行即可。若从各子目录续算，先备份 model.xyz，再将各自 restart.xyz 复制为 model.xyz。保留输入中的速度即可继续相空间状态，但新进程的随机流不一定与原轨迹连续。
+
+若输入是一个包含多帧的 XYZ 文件（例如根目录的 restart.xyz），使用 `nvt_batch 16 restart.xyz`；结果在 `restart.xyz.frames/frame_000001/` 等目录。这里不是逐子目录读取 restart.xyz。
+
+### 4. NPT → NVT batch（各结构独立压强和温度）
+
+```text
+npt_batch 16 .
+potential nep.txt
+time_step 0.5
+ensemble npt_scr 300 300 100 30 100 1000
+npt_pressure case_01 25 25
+npt_pressure case_02 38 38
+batch_temperature case_02 350 350
+dump_thermo 1000
+dump_restart 100000
+run 200000
+
+ensemble nvt_lan 300 300 100
+batch_temperature case_02 350 350
+dump_thermo 1000
+dump_restart 100000
+run 600000
+```
+
+NPT 阶段各晶胞独立变化，NVT 使用各自 NPT 结束后的晶胞。每段 run 的温度、压强覆盖项需重新配置。正交胞各向异性示例：`ensemble npt_scr 300 300 100 30 30 30 100 100 100 1000`；三斜胞六分量顺序为 xx、yy、zz、yz、xz、xy。详细格式见 [npt_batch](doc/gpumd/input_parameters/npt_batch.rst) 和 [nvt_batch](doc/gpumd/input_parameters/nvt_batch.rst)。
+
+### 5. NVE batch：经典 EMD / Green–Kubo
+
+先从平衡轨迹中保存含速度的多个独立初态，例如 restart_backups 目录中的 XYZ 文件（本模式要求相同晶胞、原子数、元素顺序、质量等）。
+
+```text
+nve_batch 16 restart_backups 300 native
+potential nep.txt
+time_step 0.2
+ensemble nve
+compute_hac 10 5000 1
+hac_terms on
+run 150000
+```
+
+第三个参数 300 是 HAC 归一化的参考温度；WPE 编译版可将 native 改为 wpe。compute_hac 的参数依次为采样步间隔、关联点数、输出间隔。各轨迹写出 hac_step_*.out 或 hac_file_*.out，hac_terms on 另存动能、势能、维里热流的自关联和交叉关联项；需要对独立轨迹统计平均并检查积分收敛。输出同名文件会被覆盖。详见 [nve_batch](doc/gpumd/input_parameters/nve_batch.rst) 和 [compute_hac](doc/gpumd/input_parameters/compute_hac.rst)。
+
+### 6. HNEMD batch：每个结构同时计算 x、y、z
+
+```text
+hnemd_batch 2 . wpe
+potential nep.txt
+time_step 0.2
+ensemble nvt_lan 300 300 200
+dump_thermo 1000
+run 200000
+
+ensemble nvt_nhc 300 300 500
+compute_hnemd 1000 0.0005 0 0
+compute_shc 4 1000 0 800 750
+run 1000000
+```
+
+上例每批最多 2 个结构，预平衡后为每个结构生成 3 条独立驱动轨迹（最多 6 条），分别使用 +x、+y、+z 的等强度外场。预热必须使用 nvt_lan，生产必须使用恒温 nvt_nhc；不要将三个非零外场写在同一行。每个 case 内独立输出方向热导率与可选 SHC 文件。若每个结构只需一个方向，改为 `hnemd_batch 2 . single wpe`，用 compute_hnemd 指定方向，或用 `batch_hnemd case_02 1000 0 0.0005 0` 单独指定。普通 GPUMD 使用 native，WPE 模式需相应可执行文件。外场应在所研究体系的线性响应范围内验证。详见 [compute_hnemd](doc/gpumd/input_parameters/compute_hnemd.rst)。
+
+### 7. PIMD batch：NPT → NVT
+
+```text
+pimd_batch 2 .
+potential nep.txt
+pimd_beads case_02 16
+time_step 0.2
+ensemble pimd_scr 32 300 300 100 25 25 100 1000
+npt_pressure case_02 35 35
+dump_thermo 1000
+dump_pimd_restart 100000
+run 250000
+
+ensemble pimd 32 300 300 100
+dump_thermo 1000
+dump_pimd_restart 100000 restart_backups
+run 800000
+```
+
+同一批可使用不同珠数（2–128 的偶数）；pimd_beads 覆盖项贯穿所有阶段。若仅做不控压 PIMD，保留固定晶胞 ensemble pimd 段即可，该段可用 batch_temperature 分别设温，压力控制阶段不支持此项。dump_xyz 输出质心，dump_beads 可输出各珠，dump_pimd_restart 保存完整环聚合物状态而非仅质心；从各 case 的 restart_beads.xyz 开始新方案用 `read_pimd_restart restart_beads.xyz`，按原方案断点续算用 `read_pimd_restart restart_beads.xyz continue`，保持原 case 名与检查点对应。详见 [pimd_batch](doc/gpumd/input_parameters/pimd_batch.rst)。
+
+### 8. 质子换氧统计
+
+在经典 NVT/NPT batch 需要统计的 run 前加入，例如：
+
+```text
+compute_proton_hopping 50 1.15 0.10 100
+```
+
+参数为采样步间隔、最大 O–H 距离（Å）、最近两个氧距离的最小差（Å）、确认驻留时间（fs）。每个结构输出 proton_hopping.out（累计事件与频率）和 proton_events.out（换氧时间和原子编号）。每段 run 独立统计，阈值应根据体系验证。详细定义见 [npt_batch](doc/gpumd/input_parameters/npt_batch.rst#proton-hopping)。
+
+**注意：** 所有 batch 功能均为单 GPU 计算；不同进程可通过 CUDA_VISIBLE_DEVICES 分配至不同 GPU。普通 GPUMD 与 GPUMD-WPE 的后端支持范围不同，WPE 不兼容的批次可能回退至原生 NEP。建议先用小结构、少步数核对输入、能量和独立输出，再提交长时间计算。原始 GPUMD 英文文档与引用要求保留如下。
+
 ## Programs
 
 | Executable | Purpose | Main input files |
