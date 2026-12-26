@@ -69,7 +69,7 @@ void Ensemble_PIMD::initialize_rng()
 #endif
 };
 
-Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& box)
+Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& box, bool verbose)
 {
   const int num_param = tokens.size();
   int pimd_num_param = num_param;
@@ -240,7 +240,7 @@ Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& 
   } else if (type == EnsembleType::TRPMD) {
     printf("Use thermostatted ring-polyer MD (TRPMD) for this run.\n");
     printf("    number of beads is %d.\n", number_of_beads);
-  } else {
+  } else if (verbose) {
     if (pimd_num_param >= 9) {
       if (use_scr_barostat) {
         printf("Use NPT-PIMD with stochastic cell rescaling for this run.\n");
@@ -300,16 +300,18 @@ Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& 
       }
       printf("    tau_p is %g time_step.\n", tau_p_);
 
-      for (int i = 0; i < num_target_pressure_components; i++) {
-        target_pressure[i] /= PRESSURE_UNIT_CONVERSION;
-        target_pressure_stop_[i] /= PRESSURE_UNIT_CONVERSION;
-        pressure_coupling[i] *= PRESSURE_UNIT_CONVERSION;
-      }
     }
 
     if (use_eco_pimd) {
       printf("    use Eco-PIMD internal-mode frequencies.\n");
       printf("    Eco-PIMD omega_max is %g cm^-1.\n", eco_omega_max_cm1);
+    }
+  }
+  if (type == EnsembleType::PIMD && pimd_num_param >= 9) {
+    for (int i = 0; i < num_target_pressure_components; i++) {
+      target_pressure[i] /= PRESSURE_UNIT_CONVERSION;
+      target_pressure_stop_[i] /= PRESSURE_UNIT_CONVERSION;
+      pressure_coupling[i] *= PRESSURE_UNIT_CONVERSION;
     }
   }
 }

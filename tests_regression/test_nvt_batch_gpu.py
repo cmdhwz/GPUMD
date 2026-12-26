@@ -433,6 +433,58 @@ def check_directory_alias(executable, work, cases):
     assert result.returncode != 0 and "same directory" in result.stdout, result.stdout
 
 
+def check_netcdf(executable, root, frames):
+    try:
+        from netCDF4 import Dataset
+    except ImportError:
+        print("SKIP: NetCDF batch test requires Python netCDF4")
+        return
+    work = root / "netcdf"
+    work.mkdir()
+    shutil.copyfile(MODEL, work / "nep.txt")
+    (work / "input.xyz").write_text("".join(frames), encoding="utf-8")
+    (work / "run.in").write_text(
+        "nvt_batch 3 input.xyz\npotential nep.txt\nvelocity 300 seed 12345\n"
+        "time_step 0.1\nensemble nvt_lan 300 300 100\n"
+        "dump_netcdf 1 trajectory.nc precision double\nrun 2\n", encoding="utf-8")
+    result = subprocess.run([str(executable)], cwd=work, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=180)
+    if result.returncode and "available only when USE_NETCDF" in result.stdout:
+        print("SKIP: GPUMD built without NetCDF")
+        return
+    assert result.returncode == 0, result.stdout
+    for i in range(3):
+        path = work / "input.xyz.frames" / f"frame_{i + 1:06d}" / "trajectory.nc"
+        with Dataset(path) as data:
+            assert data.variables["coordinates"].shape == (2, 4, 3)
+            assert data.variables["type"].shape == (2, 4)
+            assert math.isclose(float(data.variables["cell_lengths"][0, 0]), CELLS[i][0], abs_tol=1e-6)
+
+def check_progress(executable, root, frames):
+    work = root / "progress"
+    work.mkdir()
+    shutil.copyfile(MODEL, work / "nep.txt")
+    (work / "input.xyz").write_text("".join(frames), encoding="utf-8")
+    (work / "run.in").write_text(
+        "nvt_batch 2 input.xyz\npotential nep.txt\nvelocity 300 seed 12345\n"
+        "time_step 0.1\nensemble nvt_lan 300 300 100\nrun 2\n"
+        "ensemble nvt_lan 300 300 100\nrun 1\n", encoding="utf-8")
+    result = subprocess.run([str(executable)], cwd=work, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=180)
+    assert result.returncode == 0, result.stdout
+    pattern = (r"\[nvt_batch\] batch (\d)/(\d) \| stage (\d)/(\d) \| "
+               r"step (\d+)/(\d+) \| overall ([\d.]+)% \| ETA (\d+:\d{2}:\d{2})")
+    reports = re.findall(pattern, result.stdout)
+    assert reports, result.stdout
+    ends = [r for r in reports if r[4] == r[5]]
+    assert [(r[0], r[2], float(r[6])) for r in ends] == [
+        ("1", "1", 44.44), ("1", "2", 66.67),
+        ("2", "1", 88.89), ("2", "2", 100.0)]
+    assert all(float(r[6]) < 100 for r in reports[:-1])
+    assert result.stdout.count("Use the NEP4 potential with ") == 1, result.stdout
+    assert "    n_max_radial = " not in result.stdout
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(f"Usage: {sys.argv[0]} /path/to/gpumd[-wpe]")
@@ -466,6 +518,8 @@ def main():
         assert (batch / "input.xyz").read_text(encoding="utf-8") == "".join(frames)
         check_restart_velocity(executable, batch,
                                batch / "input.xyz.frames/frame_000001/restart.xyz")
+        check_progress(executable, root, frames)
+        check_netcdf(executable, root, frames)
         check_rejected_outputs(executable, batch)
         check_directory_alias(executable, baseline, cases)
         check_cell_only_change(executable, root, is_wpe)

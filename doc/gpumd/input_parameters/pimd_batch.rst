@@ -3,7 +3,7 @@
 :attr:`pimd_batch`
 ==================
 
-Run independent ring polymers on one GPU with ordinary GPUMD and a NEP4 or DeePMD model.
+Run independent ring polymers on one GPU with GPUMD or GPUMD-WPE and a NEP4 or DeePMD model.
 The first command selects the maximum number of simultaneous trajectories and
 the input directory. Each immediate subdirectory containing ``model.xyz``
 supplies one trajectory. A multi-frame XYZ input is also supported; its
@@ -15,6 +15,7 @@ output directories are ``<file>.frames/frame_000001``, etc.
   potential        dp_settings.txt frozen_model.pt2
   dp_batch         on
   seed             12345
+  pimd_beads       ice_high 32
   time_step        0.5
   ensemble         pimd_scr 16 300 300 100 0 5 100 1000
   npt_pressure     ice_low 0 2
@@ -29,7 +30,11 @@ This example uses stochastic cell rescaling. The structure in
 ``cases/ice_low/model.xyz`` ramps from 0 to 2 GPa and the one in
 ``cases/ice_high/model.xyz`` ramps from 8 to 4 GPa. Other cases follow the
 0 to 5 GPa default. Each ring has one physical cell shared by its own beads.
-All structures use the same model, bead count, time step and temperature schedule. Each structure may have its own cell, atom count, atom ordering and
+All structures use the same model, time step and temperature schedule. The
+ensemble bead count is the default. ``pimd_beads <case> <count>`` overrides it
+for that case in every segment. Specify each override once before the first
+``run``; the count must be even and between 2 and 128. Different bead counts
+run simultaneously in the same group. Each structure may have its own cell, atom count, atom ordering and
 velocities. Missing velocities are initialized at the first ensemble temperature.
 A fixed seed with the same ordered input list preserves the allocation of
 random streams when changing batch width.
@@ -39,6 +44,14 @@ velocities. The ring propagates in continuous coordinates across periodic faces.
 
 Force modes
 -----------
+
+In a WPE-enabled build, NEP4 and NEP4-ZBL use a separate WPE PIMD queue
+for each trajectory. GPUMD retains the SCR integrator and WPE supplies only
+the force evaluation. If any ring is nonperiodic, has a cell thickness less
+than three times the cutoff, or uses eco, the whole group falls back to native
+NEP and reports this in the log. A changing cell is rechecked during NPT;
+once selected, the native fallback remains active for the group. DeePMD
+continues to use its existing backend.
 
 For finite-cutoff ``nep4`` or ``nep4_zbl``, use only
 ``potential <nep-file>``. The native neighbor and force kernels take a separate
@@ -87,11 +100,22 @@ supply all starting values followed by all stopping values in the same order
 as ``ensemble``. A case without an override uses the segment's ensemble targets.
 Repeat the override for each segment that needs it.
 
+For fixed-cell ``ensemble pimd``, put ``batch_temperature <case> <T_start> <T_stop>``
+between ``ensemble`` and ``run`` to override one case's temperature ramp in
+that segment. Temperatures must be positive finite values in K. Other cases use
+the ensemble temperatures; repeat the command for each segment that needs it.
+The case name follows the same rules as ``npt_pressure``. The override also
+sets the initial velocity temperature when velocities are generated. Existing
+velocities and restart phase space are retained. This command is unavailable
+for pressure-controlled ensembles and ``pimd_scr``.
 At each pressure step GPU kernels
 reduce the stress of each ring, update its own cell and displace each bead
 by the same change to that atom's centroid. Both force backends use the updated
 cell of each bead's parent ring. SCR draws from a private barostat
 stream for each ring.
+
+Repeated identical dump_thermo commands within a segment take effect once.
+Different intervals in the same segment are an error.
 
 Each case receives its own files. ``thermo.out`` uses the ordinary PIMD columns
 (target temperature, quantum kinetic-energy estimate, potential energy, six

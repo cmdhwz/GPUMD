@@ -54,6 +54,19 @@ static __device__ void apply_mic_small_box(
   z12 = ebox.h[6] * sx12 + ebox.h[7] * sy12 + ebox.h[8] * sz12;
 }
 
+static __device__ __forceinline__ void small_box_image_bounds(
+  bool enabled, int cells, float length, double delta, float cutoff, int& begin, int& end)
+{
+  begin = 0;
+  end = cells;
+  if (!enabled || cells != 2 || length <= cutoff || fabs(delta) > length) return;
+  const double distance = fabs(delta);
+  // Keep borderline images when coordinate and MIC rounding differ.
+  const float guard = 1.0e-5f * length;
+  if (distance > cutoff + guard) begin = 1;
+  if (distance < length - cutoff - guard) end = 1;
+}
+
 static __global__ void find_neighbor_list_small_box(
   NEP::ParaMB paramb,
   const int N,
@@ -61,7 +74,9 @@ static __global__ void find_neighbor_list_small_box(
   const int N2,
   const Box box,
   const NEP::ExpandedBox ebox,
-  const int capacity,
+  const int radial_capacity,
+  const int angular_capacity,
+  int* overflow,
   const int* g_type,
   const double* __restrict__ g_x,
   const double* __restrict__ g_y,
@@ -107,46 +122,93 @@ static __global__ void find_neighbor_list_small_box(
       const float rc_angular = (paramb.rc_angular[t1] + paramb.rc_angular[t2]) * 0.5f;
       const float rc_radial_square = rc_radial * rc_radial;
       const float rc_angular_square = rc_angular * rc_angular;
-      for (int ia = 0; ia < atom_ebox.num_cells[0]; ++ia) {
-        for (int ib = 0; ib < atom_ebox.num_cells[1]; ++ib) {
-          for (int ic = 0; ic < atom_ebox.num_cells[2]; ++ic) {
+      int begin_x, end_x, begin_y, end_y, begin_z, end_z;
+      const bool restrict_images = overflow && atom_box.is_orthogonal;
+      const float max_cutoff = max(rc_radial, rc_angular);
+      small_box_image_bounds(
+        restrict_images, atom_ebox.num_cells[0], atom_box.float_h[0],
+        x2 - x1, max_cutoff, begin_x, end_x);
+      small_box_image_bounds(
+        restrict_images, atom_ebox.num_cells[1], atom_box.float_h[4],
+        y2 - y1, max_cutoff, begin_y, end_y);
+      small_box_image_bounds(
+        restrict_images, atom_ebox.num_cells[2], atom_box.float_h[8],
+        z2 - z1, max_cutoff, begin_z, end_z);
+      for (int ia = begin_x; ia < end_x; ++ia) {
+        float orth_x = 0.0f;
+        if (overflow && atom_box.is_orthogonal) {
+          orth_x = x2 + atom_box.float_h[0] * ia - x1;
+          float sx = atom_ebox.h[9] * orth_x;
+          if (atom_box.pbc_x) sx -= nearbyint(sx);
+          orth_x = atom_ebox.h[0] * sx;
+          if (orth_x * orth_x >= rc_radial_square * 0.99999f && orth_x * orth_x >= rc_angular_square * 0.99999f) continue;
+        }
+        for (int ib = begin_y; ib < end_y; ++ib) {
+          float orth_y = 0.0f;
+          if (overflow && atom_box.is_orthogonal) {
+            orth_y = y2 + atom_box.float_h[4] * ib - y1;
+            float sy = atom_ebox.h[13] * orth_y;
+            if (atom_box.pbc_y) sy -= nearbyint(sy);
+            orth_y = atom_ebox.h[4] * sy;
+            float xy = orth_x * orth_x + orth_y * orth_y;
+            if (xy >= rc_radial_square * 0.99999f && xy >= rc_angular_square * 0.99999f) continue;
+          }
+          for (int ic = begin_z; ic < end_z; ++ic) {
             if (ia == 0 && ib == 0 && ic == 0 && n1 == n2) {
               continue; // exclude self
             }
 
-            float delta[3];
-            delta[0] = atom_box.float_h[0] * ia + atom_box.float_h[1] * ib + atom_box.float_h[2] * ic;
-            delta[1] = atom_box.float_h[3] * ia + atom_box.float_h[4] * ib + atom_box.float_h[5] * ic;
-            delta[2] = atom_box.float_h[6] * ia + atom_box.float_h[7] * ib + atom_box.float_h[8] * ic;
-
-            float x12 = x2 + delta[0] - x1;
-            float y12 = y2 + delta[1] - y1;
-            float z12 = z2 + delta[2] - z1;
-
-            apply_mic_small_box(atom_box, atom_ebox, x12, y12, z12);
+            float x12, y12, z12;
+            if (overflow && atom_box.is_orthogonal) {
+              x12 = orth_x;
+              y12 = orth_y;
+              z12 = z2 + atom_box.float_h[8] * ic - z1;
+              float sz = atom_ebox.h[17] * z12;
+              if (atom_box.pbc_z) sz -= nearbyint(sz);
+              z12 = atom_ebox.h[8] * sz;
+            } else {
+              float delta[3];
+              delta[0] = atom_box.float_h[0] * ia + atom_box.float_h[1] * ib + atom_box.float_h[2] * ic;
+              delta[1] = atom_box.float_h[3] * ia + atom_box.float_h[4] * ib + atom_box.float_h[5] * ic;
+              delta[2] = atom_box.float_h[6] * ia + atom_box.float_h[7] * ib + atom_box.float_h[8] * ic;
+              x12 = x2 + delta[0] - x1;
+              y12 = y2 + delta[1] - y1;
+              z12 = z2 + delta[2] - z1;
+              apply_mic_small_box(atom_box, atom_ebox, x12, y12, z12);
+            }
 
             float distance_square = float(x12 * x12 + y12 * y12 + z12 * z12);
 
             if (distance_square < rc_radial_square) {
-              check_neighbor_capacity(count_radial, capacity);
-              g_NL_radial[static_cast<size_t>(count_radial) * N + n1] = n2;
-              g_x12_radial[static_cast<size_t>(count_radial) * N + n1] = x12;
-              g_y12_radial[static_cast<size_t>(count_radial) * N + n1] = y12;
-              g_z12_radial[static_cast<size_t>(count_radial) * N + n1] = z12;
+              check_neighbor_capacity(count_radial, 2000);
+              if (count_radial < radial_capacity) {
+                g_NL_radial[static_cast<size_t>(count_radial) * N + n1] = n2;
+                g_x12_radial[static_cast<size_t>(count_radial) * N + n1] = x12;
+                g_y12_radial[static_cast<size_t>(count_radial) * N + n1] = y12;
+                g_z12_radial[static_cast<size_t>(count_radial) * N + n1] = z12;
+              } else if (!overflow) {
+                check_neighbor_capacity(count_radial, radial_capacity);
+              }
               count_radial++;
             }
             if (distance_square < rc_angular_square) {
-              check_neighbor_capacity(count_angular, capacity);
-              g_NL_angular[static_cast<size_t>(count_angular) * N + n1] = n2;
-              g_x12_angular[static_cast<size_t>(count_angular) * N + n1] = x12;
-              g_y12_angular[static_cast<size_t>(count_angular) * N + n1] = y12;
-              g_z12_angular[static_cast<size_t>(count_angular) * N + n1] = z12;
+              check_neighbor_capacity(count_angular, 2000);
+              if (count_angular < angular_capacity) {
+                g_NL_angular[static_cast<size_t>(count_angular) * N + n1] = n2;
+                g_x12_angular[static_cast<size_t>(count_angular) * N + n1] = x12;
+                g_y12_angular[static_cast<size_t>(count_angular) * N + n1] = y12;
+                g_z12_angular[static_cast<size_t>(count_angular) * N + n1] = z12;
+              } else if (!overflow) {
+                check_neighbor_capacity(count_angular, angular_capacity);
+              }
               count_angular++;
             }
           }
         }
       }
     }
+    if (overflow && count_radial > radial_capacity) atomicMax(overflow, count_radial);
+    if (overflow && count_angular > angular_capacity) atomicMax(overflow + 1, count_angular);
     g_NN_radial[n1] = count_radial;
     g_NN_angular[n1] = count_angular;
   }
@@ -396,6 +458,7 @@ static __global__ void find_force_radial_small_box(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    double central_x = 0.0, central_y = 0.0, central_z = 0.0;
     int t1 = g_type[n1];
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
       size_t index = static_cast<size_t>(i1) * N + n1;
@@ -445,9 +508,9 @@ static __global__ void find_force_radial_small_box(
         s_szy -= r12[2] * f12[1];
       }
 
-      atomicAdd(&g_fx[n1], double(f12[0]));
-      atomicAdd(&g_fy[n1], double(f12[1]));
-      atomicAdd(&g_fz[n1], double(f12[2]));
+      central_x += double(f12[0]);
+      central_y += double(f12[1]);
+      central_z += double(f12[2]);
       atomicAdd(&g_fx[n2], double(-f12[0]));
       atomicAdd(&g_fy[n2], double(-f12[1]));
       atomicAdd(&g_fz[n2], double(-f12[2]));
@@ -467,6 +530,9 @@ static __global__ void find_force_radial_small_box(
         atomicAdd(&g_virial[n2 + 8 * N], s_szy);
       }
     }
+    atomicAdd(&g_fx[n1], central_x);
+    atomicAdd(&g_fy[n1], central_y);
+    atomicAdd(&g_fz[n1], central_z);
   }
 }
 
@@ -491,6 +557,7 @@ static __global__ void find_force_angular_small_box(
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
+    double central_x = 0.0, central_y = 0.0, central_z = 0.0;
 
     float Fp[MAX_DIM_ANGULAR] = {0.0f};
     float sum_fxyz[NUM_OF_ABC * MAX_NUM_N];
@@ -569,9 +636,9 @@ static __global__ void find_force_angular_small_box(
         s_szy -= r12[2] * f12[1];
       }
 
-      atomicAdd(&g_fx[n1], double(f12[0]));
-      atomicAdd(&g_fy[n1], double(f12[1]));
-      atomicAdd(&g_fz[n1], double(f12[2]));
+      central_x += double(f12[0]);
+      central_y += double(f12[1]);
+      central_z += double(f12[2]);
       atomicAdd(&g_fx[n2], double(-f12[0]));
       atomicAdd(&g_fy[n2], double(-f12[1]));
       atomicAdd(&g_fz[n2], double(-f12[2]));
@@ -591,6 +658,9 @@ static __global__ void find_force_angular_small_box(
         atomicAdd(&g_virial[n2 + 8 * N], s_szy);
       }
     }
+    atomicAdd(&g_fx[n1], central_x);
+    atomicAdd(&g_fy[n1], central_y);
+    atomicAdd(&g_fz[n1], central_z);
   }
 }
 

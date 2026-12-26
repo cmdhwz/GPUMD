@@ -24,9 +24,9 @@ class Group;
 class Dump_Restart : public Action
 {
 public:
-  Dump_Restart(const std::vector<std::string>& tokens);
+  Dump_Restart(const std::vector<std::string>& tokens, bool verbose = true);
   void set_output_directory(const std::string& directory);
-  void parse(const std::vector<std::string>& tokens);
+  void parse(const std::vector<std::string>& tokens, bool verbose = true);
   virtual void pre_run(
     const int number_of_steps,
     const double time_step,

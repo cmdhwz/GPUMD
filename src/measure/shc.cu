@@ -104,59 +104,15 @@ void SHC::pre_run(
   shc_o.assign(size_t(num_omega) * group_num, 0.0);
 }
 
-static __global__ void gpu_find_k(
-  const int group_size,
-  const int correlation_step,
-  const double* g_sx,
-  const double* g_sy,
-  const double* g_sz,
-  const double* g_vx,
-  const double* g_vy,
-  const double* g_vz,
-  double* g_ki,
-  double* g_ko)
+static __global__ void gpu_copy_all_shc(
+  int n, double* sx, double* sy, double* sz, double* vx, double* vy, double* vz,
+  const double* sx_in, const double* sy_in, const double* sz_in,
+  const double* vx_in, const double* vy_in, const double* vz_in)
 {
-  int tid = threadIdx.x;
-  int bid = blockIdx.x;
-  size_t size_sum = size_t(bid) * group_size;
-  const size_t history_offset = size_t(blockIdx.y) * gridDim.x * group_size;
-  g_sx += history_offset; g_sy += history_offset; g_sz += history_offset;
-  g_vx += history_offset; g_vy += history_offset; g_vz += history_offset;
-  g_ki += size_t(blockIdx.y) * gridDim.x;
-  g_ko += size_t(blockIdx.y) * gridDim.x;
-  int number_of_rounds = (group_size - 1) / BLOCK_SIZE_SHC + 1;
-  __shared__ double s_ki[BLOCK_SIZE_SHC];
-  __shared__ double s_ko[BLOCK_SIZE_SHC];
-  double ki = 0.0;
-  double ko = 0.0;
-
-  for (int round = 0; round < number_of_rounds; ++round) {
-    int n = tid + round * BLOCK_SIZE_SHC;
-    if (n < group_size) {
-      ki += g_sx[n] * g_vx[size_sum + n] + g_sy[n] * g_vy[size_sum + n];
-      ko += g_sz[n] * g_vz[size_sum + n];
-    }
-  }
-  s_ki[tid] = ki;
-  s_ko[tid] = ko;
-  __syncthreads();
-
-  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-    if (tid < offset) {
-      s_ki[tid] += s_ki[tid + offset];
-      s_ko[tid] += s_ko[tid + offset];
-    }
-    __syncthreads();
-  }
-
-  if (tid == 0) {
-    if (bid <= correlation_step) {
-      g_ki[correlation_step - bid] += s_ki[0];
-      g_ko[correlation_step - bid] += s_ko[0];
-    } else {
-      g_ki[correlation_step + gridDim.x - bid] += s_ki[0];
-      g_ko[correlation_step + gridDim.x - bid] += s_ko[0];
-    }
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    sx[i] = sx_in[i]; sy[i] = sy_in[i]; sz[i] = sz_in[i];
+    vx[i] = vx_in[i]; vy[i] = vy_in[i]; vz[i] = vz_in[i];
   }
 }
 
@@ -187,11 +143,26 @@ static __global__ void gpu_find_k_pair(
   sums[0][tid] = a; sums[1][tid] = b;
   sums[2][tid] = c; sums[3][tid] = d;
   __syncthreads();
+#ifdef USE_HIP
   for (int stride = BLOCK_SIZE_SHC / 2; stride > 0; stride >>= 1) {
     if (tid < stride)
       for (int j = 0; j < 4; ++j) sums[j][tid] += sums[j][tid + stride];
     __syncthreads();
   }
+#else
+  for (int stride = BLOCK_SIZE_SHC / 2; stride >= 32; stride >>= 1) {
+    if (tid < stride)
+      for (int j = 0; j < 4; ++j) sums[j][tid] += sums[j][tid + stride];
+    __syncthreads();
+  }
+  if (tid < 32) {
+    double v[4];
+    for (int j = 0; j < 4; ++j) v[j] = sums[j][tid];
+    for (int stride = 16; stride > 0; stride >>= 1)
+      for (int j = 0; j < 4; ++j) v[j] += __shfl_down_sync(0xffffffff, v[j], stride);
+    if (tid == 0) for (int j = 0; j < 4; ++j) sums[j][0] = v[j];
+  }
+#endif
   if (tid == 0) {
     const int lag = current >= frame ? current - frame : current + gridDim.x - frame;
     kin[lag] += sums[0][0]; kon[lag] += sums[1][0];
@@ -342,6 +313,25 @@ void SHC::pre_run_lanes(int steps, Atom& atom, Box& box)
       g.vz.resize(history);
     }
   }
+  const bool mixed = lane_groups.size() != 1 || int(lane_groups[0]->lanes.size()) != box.batch_count;
+  const bool blocked = std::any_of(lane_groups.begin(), lane_groups.end(),
+    [](const std::unique_ptr<LaneGroup>& g) { return g->blocked; });
+  if (mixed && blocked) {
+    std::vector<ShcLaneDescriptor> descriptors(box.batch_count);
+    for (auto& entry : lane_groups) {
+      auto& g = *entry;
+      if (!g.blocked) continue;
+      for (size_t i = 0; i < g.lanes.size(); ++i) {
+        auto& d = descriptors[g.lanes[i]];
+        d.stress = g.stress.data() + i * size_t(3) * g.size * g.frames;
+        d.velocity = g.velocity.data() + i * size_t(3) * g.size * g.frames;
+        d.direction = g.directions[i]; d.interval = g.interval;
+        d.shift = g.shift; d.frames = g.frames;
+      }
+    }
+    lane_descriptors.resize(descriptors.size());
+    lane_descriptors.copy_from_host(descriptors.data());
+  }
 }
 
 void SHC::flush_lane_group(LaneGroup& g)
@@ -374,9 +364,22 @@ void SHC::flush_lane_group(LaneGroup& g)
 
 ShcLaneFrame SHC::claim_lane_frame(int step, int lane_count)
 {
-  if (!compute || !batch || lane_groups.size() != 1) return {};
+  if (!compute || !batch || lane_groups.empty()) return {};
+  if (lane_groups.size() != 1 || int(lane_groups[0]->lanes.size()) != lane_count) {
+    bool active = false;
+    for (auto& entry : lane_groups) {
+      auto& group = *entry;
+      if (group.blocked && (step + 1) % group.interval == 0) {
+        group.claimed_step = step;
+        active = true;
+      }
+    }
+    ShcLaneFrame frame;
+    if (active) frame.lanes = lane_descriptors.data();
+    return frame;
+  }
   auto& g = *lane_groups[0];
-  if (!g.blocked || int(g.lanes.size()) != lane_count || (step + 1) % g.interval) return {};
+  if (!g.blocked || (step + 1) % g.interval) return {};
   const size_t offset = size_t((step / g.interval + g.shift) % g.frames) * 3 * g.size;
   g.claimed_step = step;
   ShcLaneFrame frame;
@@ -553,12 +556,11 @@ void SHC::end_of_step(
   const double* vz_tmp = atom.velocity_per_atom.data() + N * 2;
 
   if (-1 == group_method) {
-    CHECK(gpuMemcpy(sx.data() + offset, sx_tmp, sizeof(double) * N, gpuMemcpyDeviceToDevice));
-    CHECK(gpuMemcpy(sy.data() + offset, sy_tmp, sizeof(double) * N, gpuMemcpyDeviceToDevice));
-    CHECK(gpuMemcpy(sz.data() + offset, sz_tmp, sizeof(double) * N, gpuMemcpyDeviceToDevice));
-    CHECK(gpuMemcpy(vx.data() + offset, vx_tmp, sizeof(double) * N, gpuMemcpyDeviceToDevice));
-    CHECK(gpuMemcpy(vy.data() + offset, vy_tmp, sizeof(double) * N, gpuMemcpyDeviceToDevice));
-    CHECK(gpuMemcpy(vz.data() + offset, vz_tmp, sizeof(double) * N, gpuMemcpyDeviceToDevice));
+    gpu_copy_all_shc<<<(N - 1) / BLOCK_SIZE_SHC + 1, BLOCK_SIZE_SHC>>>(
+      N, sx.data() + offset, sy.data() + offset, sz.data() + offset,
+      vx.data() + offset, vy.data() + offset, vz.data() + offset,
+      sx_tmp, sy_tmp, sz_tmp, vx_tmp, vy_tmp, vz_tmp);
+    GPU_CHECK_KERNEL
   } else {
     if (group_id == -1) {
       for (int n = 1; n < group_num; ++n) {
@@ -611,58 +613,19 @@ void SHC::end_of_step(
     if (group_id == -1) {
       for (int n = 1; n < group_num; ++n) {
         int offset_s = Nc * group[group_method].cpu_size_sum[n];
-        int offset_e = offset_s + correlation_step * group[group_method].cpu_size[n];
-        gpu_find_k<<<Nc, BLOCK_SIZE_SHC>>>(
-          group[group_method].cpu_size[n],
-          correlation_step,
-          sx.data() + offset_e,
-          sy.data() + offset_e,
-          sz.data() + offset_e,
-          vx.data() + offset_s,
-          vy.data() + offset_s,
-          vz.data() + offset_s,
-          ki_negative.data() + Nc * n,
-          ko_negative.data() + Nc * n);
-        GPU_CHECK_KERNEL
-
-        gpu_find_k<<<Nc, BLOCK_SIZE_SHC>>>(
-          group[group_method].cpu_size[n],
-          correlation_step,
-          vx.data() + offset_e,
-          vy.data() + offset_e,
-          vz.data() + offset_e,
-          sx.data() + offset_s,
-          sy.data() + offset_s,
-          sz.data() + offset_s,
-          ki_positive.data() + Nc * n,
-          ko_positive.data() + Nc * n);
+        gpu_find_k_pair<<<Nc, BLOCK_SIZE_SHC>>>(
+          group[group_method].cpu_size[n], Nc, correlation_step,
+          sx.data() + offset_s, sy.data() + offset_s, sz.data() + offset_s,
+          vx.data() + offset_s, vy.data() + offset_s, vz.data() + offset_s,
+          ki_negative.data() + Nc * n, ko_negative.data() + Nc * n,
+          ki_positive.data() + Nc * n, ko_positive.data() + Nc * n);
         GPU_CHECK_KERNEL
       }
     } else {
-      gpu_find_k<<<Nc, BLOCK_SIZE_SHC>>>(
-        group_size,
-        correlation_step,
-        sx.data() + offset,
-        sy.data() + offset,
-        sz.data() + offset,
-        vx.data(),
-        vy.data(),
-        vz.data(),
-        ki_negative.data(),
-        ko_negative.data());
-      GPU_CHECK_KERNEL
-
-      gpu_find_k<<<Nc, BLOCK_SIZE_SHC>>>(
-        group_size,
-        correlation_step,
-        vx.data() + offset,
-        vy.data() + offset,
-        vz.data() + offset,
-        sx.data(),
-        sy.data(),
-        sz.data(),
-        ki_positive.data(),
-        ko_positive.data());
+      gpu_find_k_pair<<<Nc, BLOCK_SIZE_SHC>>>(
+        group_size, Nc, correlation_step,
+        sx.data(), sy.data(), sz.data(), vx.data(), vy.data(), vz.data(),
+        ki_negative.data(), ko_negative.data(), ki_positive.data(), ko_positive.data());
       GPU_CHECK_KERNEL
     }
   }

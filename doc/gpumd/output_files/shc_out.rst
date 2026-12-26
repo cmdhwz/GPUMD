@@ -109,9 +109,9 @@ FP32, and the lag sums use FP64. The final partial block is accumulated before
 normalization. Shorter batches use fused FP64 direct correlation. Ordinary
 ``compute_shc`` runs use the FP64 direct path.
 
-With the WPE backend, put ``wpe_batch_check_interval 100000`` before the
+With the WPE backend, put ``wpe_batch_check_interval 500000`` before the
 production ``run`` to set the interval in batch force evaluations. The
-default is 100,000. A positive value checks the first evaluation and each
+default is 500,000. A positive value checks the first evaluation and each
 multiple of the interval. Set ``wpe_batch_check_interval 0`` to skip all
 single-trajectory reference evaluations, including the startup check. The
 keyword overrides ``GPUMD_WPE_BATCH_CHECK_INTERVAL``. Production forces and

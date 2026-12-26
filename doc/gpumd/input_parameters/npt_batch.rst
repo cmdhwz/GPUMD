@@ -112,3 +112,31 @@ reciprocal geometry with the lattice and batches FFTs for equal mesh dimensions.
 A group containing one trajectory uses the WPE dynamic library, including a
 one-trajectory tail. Use ``npt_batch 1 .`` to run all cases successively with
 WPE. Standard ``gpumd`` uses native forces at both widths.
+
+Proton hopping
+--------------
+
+For a classical NPT or NVT batch segment, add for example::
+
+  compute_proton_hopping 50 1.30 0.10 100
+
+The parameters are the sampling interval in steps, maximum O--H distance
+(angstrom), minimum difference between the two nearest O distances (angstrom),
+and residence time (fs). The time step must be fixed and positive. Each lane
+must contain at least one H and two O atoms; other species are ignored. The
+initial positions and then every interval after integration are sampled with
+the current lane cell and periodic boundaries. A valid nearest O must remain
+unchanged for the residence time, including the initial assignment. Invalid
+samples interrupt the candidate without erasing its confirmed assignment.
+Changes between confirmed assignments, including returns, are counted.
+
+Each lane appends a segment to ``proton_hopping.out`` with segment-relative
+time in ps, cumulative hops, distinct H atoms that hopped, and hops per H per
+ps. Rows are written about once per ps and at the last sample.
+``proton_events.out`` records onset and confirmation times in ps and the H,
+previous O and new O IDs (one-based row numbers in that lane's XYZ input).
+State resets at every run. Both files contain a comment marking each segment.
+
+Fixed-cell native NVT batches reuse the NEP or qNEP radial neighbor list when
+its cutoff covers the requested distance thresholds. NPT, WPE and cases where
+that coverage cannot be established search the lane's oxygen atoms directly.

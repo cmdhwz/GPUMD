@@ -21,7 +21,6 @@ molecular dynamics method for heat transport and spectral decomposition
 with many-body potentials, Phys. Rev. B 99, 064308 (2019).
 ------------------------------------------------------------------------------*/
 
-#include "compute_heat.cuh"
 #include "force/force.cuh"
 #include <algorithm>
 #include "hnemd_kappa.cuh"
@@ -50,7 +49,10 @@ void HNEMD::pre_run(
 {
   if (!compute)
     return;
-  if (box.hnemd_batch || full_current) {
+  const int components = full_current ? full_components : NUM_OF_HEAT_COMPONENTS;
+  signed_fields_.clear();
+  const bool single_axis = (fe_x != 0) + (fe_y != 0) + (fe_z != 0) == 1;
+  if (box.hnemd_batch || full_current || single_axis) {
     if (full_current) {
       time_step_fs_ = time_step * TIME_UNIT_CONVERSION;
       if (integrate.get_type() != EnsembleType::NVT_NHC ||
@@ -75,14 +77,13 @@ void HNEMD::pre_run(
     }
     batch_blocks_ = (max_atoms + 127) / 128;
     const int blocks = batch_blocks_;
-    const int components = full_current ? full_components : NUM_OF_HEAT_COMPONENTS;
     const int tiles = box.hnemd_batch ? atom.hnemd_step.tiles.total : (max_atoms + 255) / 256;
     heat_blocks_.resize(size_t(2) * tiles * components);
     force_sum_.resize(size_t(3) * (box.batch_count + (box.hnemd_batch ? 2 * tiles : blocks)));
     if (!atom.hnemd_lanes.empty() || !box.hnemd_batch) {
       HnemdLane ordinary{};
       if (!box.hnemd_batch) {
-        if (!std::isfinite(fe) || (fe_x != 0) + (fe_y != 0) + (fe_z != 0) != 1)
+        if (full_current && (!std::isfinite(fe) || !single_axis))
           PRINT_INPUT_ERROR("hnemd_terms on requires one nonzero driving field component.");
         ordinary.fe_x = fe_x;
         ordinary.fe_y = fe_y;
@@ -116,17 +117,17 @@ void HNEMD::pre_run(
       fe = fe_x; // The legacy batch input supplies one positive magnitude for all three axes.
       printf("HNEMD drives +x, +y, +z at %g /A; appending to kappa_x.out, kappa_y.out, kappa_z.out.\n", fe);
     }
-    // Flush on multiples of the shortest period. No lane can wrap twice between flushes.
-    buffer_rows_ = box.hnemd_batch ? std::max(1, std::min(32, number_of_steps / output_interval)) : 1;
-    flushed_step_ = 0;
-    heat_all.resize(size_t(box.batch_count) * components * buffer_rows_);
-    heat_all.fill(0.0);
-    heat_cpu_.resize(heat_all.size());
   } else {
-    heat_all.resize(NUM_OF_HEAT_COMPONENTS * output_interval);
-    atom.heat_per_atom.resize(atom.number_of_atoms * 5);
+    const int tiles = (atom.number_of_atoms + 255) / 256;
+    heat_blocks_.resize(size_t(2) * tiles * NUM_OF_HEAT_COMPONENTS);
     force_sum_.resize(3);
   }
+  const size_t row_bytes = size_t(box.batch_count) * components * sizeof(double);
+  buffer_rows_ = int(std::max(size_t(1), std::min(size_t(number_of_steps / output_interval),
+    size_t(64) * 1024 * 1024 / row_bytes)));
+  flushed_step_ = 0;
+  heat_all.resize(size_t(box.batch_count) * components * buffer_rows_);
+  heat_cpu_.resize(heat_all.size());
 }
 
 void HNEMD::setup_force(
@@ -174,41 +175,11 @@ void HNEMD::post_force(
     atom.force_per_atom,
     force_sum_,
     box.hnemd_batch ? box.batch_count : 1,
-    (box.hnemd_batch || full_current) ? &box : nullptr,
+    (box.hnemd_batch || !signed_fields_.empty()) ? &box : nullptr,
     batch_blocks_,
     signed_fields_.empty() ? nullptr : lane_fields_.data(),
     signed_fields_.empty() ? nullptr : lane_axes_.data(),
     energy);
-}
-
-static __global__ void
-gpu_sum_heat(const int N, const int step, const double* g_heat, double* g_heat_sum)
-{
-  // <<<5, 1024>>>
-  const int tid = threadIdx.x;
-  const int bid = blockIdx.x;
-  const int number_of_batches = (N - 1) / 1024 + 1;
-  __shared__ double s_data[1024];
-  s_data[tid] = 0.0;
-  for (int batch = 0; batch < number_of_batches; ++batch) {
-    const int n = tid + batch * 1024;
-    if (n < N) {
-      s_data[tid] += g_heat[n + N * bid];
-    }
-  }
-  __syncthreads();
-
-
-  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-    if (tid < offset) {
-      s_data[tid] += s_data[tid + offset];
-    }
-    __syncthreads();
-  }
-
-  if (tid == 0) {
-    g_heat_sum[step * NUM_OF_HEAT_COMPONENTS + bid] = s_data[0];
-  }
 }
 
 template <int components>
@@ -235,7 +206,8 @@ static __global__ void gpu_batch_heat_blocks(
       velocity[N + i] = vy = __dmul_rn(vy, scale);
       velocity[2 * N + i] = vz = __dmul_rn(vz, scale);
     }
-    kinetic = mass[i] * (vx * vx + vy * vy + vz * vz);
+    if (components == full_components || state.kinetic)
+      kinetic = mass[i] * (vx * vx + vy * vy + vz * vz);
     const int stride = wpe ? lane_atoms : N;
     const double* w = wpe ? wpe[lane].virial + atom : virial + i;
     j[0] = w[0] * vx + w[3 * stride] * vy;
@@ -243,15 +215,19 @@ static __global__ void gpu_batch_heat_blocks(
     j[2] = w[6 * stride] * vx + w[stride] * vy;
     j[3] = w[5 * stride] * vz;
     j[4] = w[7 * stride] * vx + w[8 * stride] * vy + w[2 * stride] * vz;
-    if (shc.stress) {
-      const int d = shc.directions[lane];
-      const size_t target = size_t(lane) * shc.lane_stride + atom;
-      shc.stress[target] = float(d == 0 ? w[0] : d == 1 ? w[6 * stride] : w[7 * stride]);
-      shc.stress[target + lane_atoms] = float(d == 0 ? w[3 * stride] : d == 1 ? w[stride] : w[8 * stride]);
-      shc.stress[target + 2 * lane_atoms] = float(d == 0 ? w[4 * stride] : d == 1 ? w[5 * stride] : w[2 * stride]);
-      shc.velocity[target] = float(vx);
-      shc.velocity[target + lane_atoms] = float(vy);
-      shc.velocity[target + 2 * lane_atoms] = float(vz);
+    const ShcLaneDescriptor* desc = shc.lanes ? shc.lanes + lane : nullptr;
+    const bool capture = shc.stress || (desc && desc->interval && (step + 1) % desc->interval == 0);
+    if (capture) {
+      const int d = desc ? desc->direction : shc.directions[lane];
+      const size_t target = desc ? size_t((step / desc->interval + desc->shift) % desc->frames) * 3 * lane_atoms + atom : size_t(lane) * shc.lane_stride + atom;
+      float* stress = desc ? desc->stress : shc.stress;
+      float* velocity_out = desc ? desc->velocity : shc.velocity;
+      stress[target] = float(d == 0 ? w[0] : d == 1 ? w[6 * stride] : w[7 * stride]);
+      stress[target + lane_atoms] = float(d == 0 ? w[3 * stride] : d == 1 ? w[stride] : w[8 * stride]);
+      stress[target + 2 * lane_atoms] = float(d == 0 ? w[4 * stride] : d == 1 ? w[5 * stride] : w[2 * stride]);
+      velocity_out[target] = float(vx);
+      velocity_out[target + lane_atoms] = float(vy);
+      velocity_out[target + 2 * lane_atoms] = float(vz);
     }
     if (components == full_components) {
       const double k = 0.5 * kinetic;
@@ -289,7 +265,7 @@ static __global__ void gpu_batch_heat_blocks(
 
 static __global__ void gpu_sum_batch_heat_window(
   HnemdTiles tiles, int step, int common_interval, const int* intervals, int components,
-  int rows, const double* partial, double* sums)
+  int rows, const double* partial, double* sums, double factor)
 {
   const int lane = blockIdx.x / components;
   const int interval = intervals ? intervals[lane] : common_interval;
@@ -307,7 +283,7 @@ static __global__ void gpu_sum_batch_heat_window(
     __syncthreads();
   }
   if (threadIdx.x == 0)
-    sums[(lane * rows + (step / interval) % rows) * components + c] = values[0];
+    sums[(lane * rows + (step / interval) % rows) * components + c] = __dmul_rn(values[0], factor);
 }
 
 void HNEMD::end_of_step(
@@ -327,81 +303,57 @@ void HNEMD::end_of_step(
   if (!compute)
     return;
   const int output_flag = ((step + 1) % output_interval == 0);
-  const int absolute_step = step;
-  step %= output_interval;
+  const int window = step / output_interval;
 
   const int N = atom.number_of_atoms;
 
-  if (box.hnemd_batch || full_current) {
-    HnemdStep state{};
-    if (box.hnemd_batch) state = atom.hnemd_step;
-    else state.tiles.total = state.tiles.width = (N + 255) / 256;
-    const auto* wpe = box.hnemd_batch ? force.hnemd_wpe_lanes() : nullptr;
-    const int components = full_current ? full_components : NUM_OF_HEAT_COMPONENTS;
-    const int common_interval = atom.hnemd_lanes.empty() ? output_interval : uniform_interval_;
-    const bool first = common_interval && absolute_step % common_interval == 0;
-    const int* intervals = common_interval ? nullptr : lane_intervals_.data();
-    const ShcLaneFrame shc_frame = box.hnemd_batch && shc ? shc->claim_lane_frame(absolute_step, box.batch_count) : ShcLaneFrame{};
-    if (full_current) {
-      gpu_batch_heat_blocks<full_components><<<state.tiles.total, 256>>>(
-        N, box, state, absolute_step, first, intervals, wpe, atom.virial_per_atom.data(),
-        atom.velocity_per_atom.data(), atom.mass.data(), atom.potential_per_atom.data(), heat_blocks_.data(), shc_frame);
-    } else {
-      gpu_batch_heat_blocks<NUM_OF_HEAT_COMPONENTS><<<state.tiles.total, 256>>>(
-        N, box, state, absolute_step, first, intervals, wpe, atom.virial_per_atom.data(),
-        atom.velocity_per_atom.data(), atom.mass.data(), nullptr, heat_blocks_.data(), shc_frame);
-    }
+  if (!box.hnemd_batch && !full_current && window >= number_of_steps / output_interval) return;
+  HnemdStep state{};
+  if (box.hnemd_batch) state = atom.hnemd_step;
+  else state.tiles.total = state.tiles.width = (N + 255) / 256;
+  const auto* wpe = box.hnemd_batch ? force.hnemd_wpe_lanes() : nullptr;
+  const int components = full_current ? full_components : NUM_OF_HEAT_COMPONENTS;
+  const int common_interval = atom.hnemd_lanes.empty() ? output_interval : uniform_interval_;
+  const bool first = common_interval && step % common_interval == 0;
+  const int* intervals = common_interval ? nullptr : lane_intervals_.data();
+  const ShcLaneFrame shc_frame = box.hnemd_batch && shc ? shc->claim_lane_frame(step, box.batch_count) : ShcLaneFrame{};
+  if (full_current) {
+    gpu_batch_heat_blocks<full_components><<<state.tiles.total, 256>>>(
+      N, box, state, step, first, intervals, wpe, atom.virial_per_atom.data(),
+      atom.velocity_per_atom.data(), atom.mass.data(), atom.potential_per_atom.data(), heat_blocks_.data(), shc_frame);
+  } else {
+    gpu_batch_heat_blocks<NUM_OF_HEAT_COMPONENTS><<<state.tiles.total, 256>>>(
+      N, box, state, step, first, intervals, wpe, atom.virial_per_atom.data(),
+      atom.velocity_per_atom.data(), atom.mass.data(), nullptr, heat_blocks_.data(), shc_frame);
+  }
+  GPU_CHECK_KERNEL
+  if (common_interval ? output_flag : step + 1 == next_output_) {
+    gpu_sum_batch_heat_window<<<components * box.batch_count, 128>>>(
+      state.tiles, step, common_interval, intervals, components, buffer_rows_,
+      heat_blocks_.data(), heat_all.data(),
+      !box.hnemd_batch && !full_current ? KAPPA_UNIT_CONVERSION / output_interval /
+        (box.get_volume() * temperature * fe) : 1.0);
     GPU_CHECK_KERNEL
-    if (atom.hnemd_lanes.empty() ? output_flag : absolute_step + 1 == next_output_) {
-      gpu_sum_batch_heat_window<<<components * box.batch_count, 128>>>(
-        state.tiles, absolute_step, common_interval, intervals, components, buffer_rows_,
-        heat_blocks_.data(), heat_all.data());
-      GPU_CHECK_KERNEL
-      if (output_flag && ((absolute_step + 1) / output_interval) % buffer_rows_ == 0)
-        write_windows(atom, box, temperature, absolute_step + 1);
-      if (!atom.hnemd_lanes.empty()) {
-        next_output_ = 0;
-        for (const auto& settings : atom.hnemd_lanes) {
-          const int remaining = number_of_steps - (absolute_step + 1);
-          const int delta = settings.output_interval - (absolute_step + 1) % settings.output_interval;
-          if (delta <= remaining && (next_output_ == 0 || absolute_step + 1 + delta < next_output_))
-            next_output_ = absolute_step + 1 + delta;
-        }
+    if (intervals) {
+      next_output_ = 0;
+      for (const auto& settings : atom.hnemd_lanes) {
+        const int remaining = number_of_steps - (step + 1);
+        const int delta = settings.output_interval - (step + 1) % settings.output_interval;
+        if (delta <= remaining && (next_output_ == 0 || step + 1 + delta < next_output_))
+          next_output_ = step + 1 + delta;
       }
     }
-    if (absolute_step + 1 == number_of_steps && flushed_step_ < number_of_steps)
-      write_windows(atom, box, temperature, number_of_steps);
-    return;
   }
 
-  compute_heat(atom.virial_per_atom, atom.velocity_per_atom, atom.heat_per_atom);
 
-  gpu_sum_heat<<<NUM_OF_HEAT_COMPONENTS, 1024>>>(N, step, atom.heat_per_atom.data(), heat_all.data());
-  GPU_CHECK_KERNEL
-
-  if (output_flag) {
-    const int num = NUM_OF_HEAT_COMPONENTS * output_interval;
-    std::vector<double> heat_cpu(num);
-    heat_all.copy_to_host(heat_cpu.data());
-    double kappa[NUM_OF_HEAT_COMPONENTS];
-    for (int n = 0; n < NUM_OF_HEAT_COMPONENTS; n++) {
-      kappa[n] = 0.0;
-    }
-    for (int m = 0; m < output_interval; m++) {
-      for (int n = 0; n < NUM_OF_HEAT_COMPONENTS; n++) {
-        kappa[n] += heat_cpu[m * NUM_OF_HEAT_COMPONENTS + n];
+  if (output_flag && (window + 1) % buffer_rows_ == 0 && step + 1 < number_of_steps) {
+    for (int lane = 0; lane < box.batch_count; ++lane) {
+      const int interval = atom.hnemd_lanes.empty() ? output_interval : atom.hnemd_lanes[lane].output_interval;
+      if (number_of_steps / interval - flushed_step_ / interval > buffer_rows_) {
+        write_windows(atom, box, temperature, step + 1);
+        break;
       }
     }
-    double factor = KAPPA_UNIT_CONVERSION / output_interval;
-    factor /= (box.get_volume() * temperature * fe);
-
-    FILE* fid = fopen("kappa.out", "a");
-    for (int n = 0; n < NUM_OF_HEAT_COMPONENTS; n++) {
-      fprintf(fid, "%25.15f", kappa[n] * factor);
-    }
-    fprintf(fid, "\n");
-    fflush(fid);
-    fclose(fid);
   }
 }
 
@@ -419,7 +371,7 @@ void HNEMD::write_windows(Atom& atom, Box& box, double temperature, int step)
       copied = true;
     }
     const double field = signed_fields_.empty() ? fe : signed_fields_[lane];
-    const double factor = KAPPA_UNIT_CONVERSION / interval /
+    const double factor = !box.hnemd_batch && !full_current ? 1.0 : KAPPA_UNIT_CONVERSION / interval /
       (get_lane_box_host(box, lane).get_volume() * temperature * (full_current ? field : fabs(field)));
     const std::string filename = box.hnemd_batch ?
       hnemd_output_path(atom.batch_outputs[lane], "kappa") : "kappa.out";
@@ -469,7 +421,11 @@ void HNEMD::post_run(
   Integrate& integrate,
   const int number_of_steps,
   const double time_step,
-  const double temperature) { compute = 0; }
+  const double temperature)
+{
+  if (compute) write_windows(atom, box, temperature, number_of_steps);
+  compute = 0;
+}
 
 HNEMD::HNEMD(const std::vector<std::string>& tokens)
 {

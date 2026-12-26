@@ -110,7 +110,10 @@ void write_batch_checkpoint(const std::string& directory, const std::string& bac
 {
   const auto latest = directory + "/restart_beads.xyz";
   const auto temporary = latest + ".tmp";
-  std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+  std::vector<char> buffer(1024 * 1024);
+  std::ofstream out;
+  out.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
+  out.open(temporary, std::ios::binary | std::ios::trunc);
   if (!out) PRINT_INPUT_ERROR(("Cannot write " + temporary).c_str());
   out << std::setprecision(17);
   const int n = atom.number_of_atoms, p = atom.number_of_beads;
@@ -144,7 +147,9 @@ void write_batch_checkpoint(const std::string& directory, const std::string& bac
     ensure_batch_directory(dir);
     std::ostringstream name;
     name << dir << "/restart_beads_step_" << std::setw(10) << std::setfill('0') << state.total_steps << ".xyz";
-    std::ifstream from(temporary, std::ios::binary);
+    std::ifstream from;
+    from.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
+    from.open(temporary, std::ios::binary);
     std::ofstream to(name.str() + ".tmp", std::ios::binary | std::ios::trunc);
     if (!from || !to) PRINT_INPUT_ERROR("Cannot open PIMD restart backup.");
     to << from.rdbuf();

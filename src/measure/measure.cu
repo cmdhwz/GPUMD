@@ -83,7 +83,9 @@ Batch_Output::Batch_Output(
   atom_.number_of_atoms = n;
   atom_.cpu_atom_symbol.assign(batch_atom.cpu_atom_symbol.begin() + offset, batch_atom.cpu_atom_symbol.begin() + offset + n);
   atom_.cpu_mass.assign(batch_atom.cpu_mass.begin() + offset, batch_atom.cpu_mass.begin() + offset + n);
+  atom_.cpu_type.assign(batch_atom.cpu_type.begin() + offset, batch_atom.cpu_type.begin() + offset + n);
   int required_fields = 0;
+  bool mass_requested = false;
   const std::string prefix = directory + "/";
   for (const auto& command : commands) {
     if (command.size() < 2) PRINT_INPUT_ERROR("Invalid nvt_batch output command.");
@@ -93,12 +95,12 @@ Batch_Output::Batch_Output(
     std::unique_ptr<Action> action;
     int fields = 0;
     if (command[0] == "dump_thermo") {
-      auto* dump = new Dump_Thermo(command);
+      auto* dump = new Dump_Thermo(command, atom_offset_ == 0);
       fields = thermodynamics;
       dump->set_output_directory(prefix);
       action.reset(dump);
     } else if (command[0] == "dump_restart") {
-      auto* dump = new Dump_Restart(command);
+      auto* dump = new Dump_Restart(command, atom_offset_ == 0);
       fields = positions;
       dump->set_output_directory(prefix);
       action.reset(dump);
@@ -113,6 +115,23 @@ Batch_Output::Batch_Output(
       if (dump->writes_force()) fields |= forces;
       if (dump->writes_atomic_energy_or_virial()) fields |= atomic_energy_or_virial;
       action.reset(dump);
+    } else if (command[0] == "dump_netcdf") {
+#ifdef USE_NETCDF
+      fields = positions;
+      for (size_t i = 3; i < command.size(); ++i) {
+        if (command[i] == "charge" || command[i] == "bec" || command[i] == "unwrapped_position")
+          PRINT_INPUT_ERROR("nvt_batch dump_netcdf does not support charge, bec, or unwrapped_position.");
+        if (command[i] == "force") fields |= forces;
+        if (command[i] == "potential" || command[i] == "virial")
+          fields |= thermodynamics | atomic_energy_or_virial;
+        if (command[i] == "mass") mass_requested = true;
+      }
+      auto tokens = command;
+      tokens[2] = prefix + tokens[2];
+      action.reset(new DUMP_NETCDF(tokens, group_, atom_, false));
+#else
+      PRINT_INPUT_ERROR("dump_netcdf is available only when USE_NETCDF flag is set.");
+#endif
     } else {
       PRINT_INPUT_ERROR("Unsupported nvt_batch output command.");
     }
@@ -126,9 +145,11 @@ Batch_Output::Batch_Output(
     atom_.cpu_velocity_per_atom.resize(3 * n);
   }
   if (required_fields & forces) atom_.force_per_atom.resize(3 * n);
-  if (required_fields & thermodynamics) {
+  if ((required_fields & thermodynamics) || mass_requested) {
     atom_.mass.resize(n);
     atom_.mass.copy_from_host(atom_.cpu_mass.data());
+  }
+  if (required_fields & thermodynamics) {
     atom_.potential_per_atom.resize(n);
     atom_.virial_per_atom.resize(9 * n);
     thermo_.resize(8);

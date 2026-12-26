@@ -55,6 +55,12 @@ The batch output supports ordinary wrapped positions, masses, velocities,
 forces, energies, virials and GPUMD group labels. Charge, BEC and unwrapped
 positions are currently unsupported in batch XYZ output.
 
+With a NetCDF-enabled build, ``dump_netcdf 2000 trajectory.nc`` writes one
+NetCDF trajectory per case. The WPE build enables it with ``USE_NETCDF=1``
+and requires NetCDF-C. Batch NetCDF supports the same quantities as batch XYZ;
+charge, BEC and unwrapped positions are unsupported. Wildcard filenames are
+not supported for batch NetCDF.
+
 In ``gpumd-wpe``, homogeneous batches (at most 128 trajectories with identical
 atom counts, cells, periodic boundaries, and per-atom type order) use WPE's
 PIMD force queue with single-cell cross-checks at evaluations 1, 2, 11, 101,

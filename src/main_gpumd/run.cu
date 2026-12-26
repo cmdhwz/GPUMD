@@ -22,6 +22,7 @@ Run simulation according to the inputs in the run.in file.
 #include "integrate/ensemble.cuh"
 #include "integrate/integrate.cuh"
 #include "measure/measure.cuh"
+#include "measure/proton_hopping.cuh"
 #include "minimize/minimize.cuh"
 #include "model/box.cuh"
 #include "model/read_xyz.cuh"
@@ -202,8 +203,8 @@ static bool parse_initial_replicate(
 
 Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
          unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
-         const BatchTemperatureSchedule& temperatures, bool force_native)
-  : nvt_batch_(true), batch_temperatures_(&temperatures), nvt_ids_(ids), nvt_seed_(seed)
+         const BatchTemperatureSchedule& temperatures, bool force_native, StructureBatchProgress* progress)
+  : structure_progress_(progress), nvt_batch_(true), batch_temperatures_(&temperatures), nvt_ids_(ids), nvt_seed_(seed)
 {
   const bool npt = !pressures.empty();
   nvt_lane_offsets_.resize(inputs.size() + 1, 0);
@@ -230,7 +231,7 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
     std::vector<Group> frame_group;
     int has_velocity = 0;
     int types = 0;
-    initialize_batch_frame(run_input, inputs[b], has_velocity, types, cell, frame_group, frame);
+    initialize_batch_frame(run_input, inputs[b], has_velocity, types, cell, frame_group, frame, structure_progress_ == nullptr);
     const int offset = nvt_lane_offsets_[b];
     const int nb = nvt_lane_offsets_[b + 1] - offset;
     if (frame.number_of_atoms != nb) PRINT_INPUT_ERROR("Inconsistent nvt_batch atom count.");
@@ -579,7 +580,7 @@ void Run::execute_run_in(const RunInput& run_input)
       }
       first_effective_command = false;
       if (nvt_batch_ && tokens[0] == "velocity") continue;
-      if (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) {
+      if (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_netcdf" || tokens[0] == "compute_proton_hopping" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) {
         nvt_output_commands_.push_back(tokens);
         continue;
       }
@@ -658,6 +659,22 @@ void Run::perform_a_run(const int number_of_steps)
       integrate.set_batch_rng(lan_seed, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data(), targets);
     }
   }
+  std::unique_ptr<ProtonHopping> proton_hopping;
+  if (nvt_batch_) {
+    auto command = nvt_output_commands_.end();
+    for (auto it = nvt_output_commands_.begin(); it != nvt_output_commands_.end(); ++it) {
+      if ((*it)[0] != "compute_proton_hopping") continue;
+      if (command != nvt_output_commands_.end()) PRINT_INPUT_ERROR("Duplicate compute_proton_hopping command.");
+      command = it;
+    }
+    if (command != nvt_output_commands_.end()) {
+      if (max_distance_per_step > 0 || !std::isfinite(time_step) || time_step <= 0)
+        PRINT_INPUT_ERROR("compute_proton_hopping requires a fixed positive time_step.");
+      proton_hopping.reset(new ProtonHopping(*command, atom, nvt_lane_offsets_, nvt_directories_,
+        time_step * TIME_UNIT_CONVERSION));
+      nvt_output_commands_.erase(command);
+    }
+  }
   integrate.initialize(time_step, atom, box, group);
   std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
   if (nvt_batch_) {
@@ -717,6 +734,10 @@ void Run::perform_a_run(const int number_of_steps)
   };
   if (nve_batch) report_batch_energy(0);
 
+  if (proton_hopping)
+    proton_hopping->sample(0, atom, box, number_of_steps < proton_hopping->interval(),
+      force, box.native_force_batch && !npt_);
+
   double initial_time_step = time_step;
 
   const auto time_begin = std::chrono::high_resolution_clock::now();
@@ -759,6 +780,10 @@ void Run::perform_a_run(const int number_of_steps)
     }
 
     integrate.compute2(time_step, step, number_of_steps, group, box, atom, thermo, force);
+    if (proton_hopping && (step + 1) % proton_hopping->interval() == 0)
+      proton_hopping->sample(step + 1, atom, box,
+        number_of_steps - (step + 1) < proton_hopping->interval(), force,
+        box.native_force_batch && !npt_);
     if (!nvt_batch_) atom.update_unwrapped_position(box);
 
     if (report_energy) report_batch_energy(step + 1);
@@ -792,12 +817,31 @@ void Run::perform_a_run(const int number_of_steps)
     if (report_energy) {
       printf("    NVE %d/%d steps (%lld%%)\n", step + 1, number_of_steps, 100LL * (step + 1) / number_of_steps);
       fflush(stdout);
-    } else if (!nve_batch && (step + 1) % base == 0) {
+    } else if (structure_progress_ &&
+               20LL * (step + 1) / number_of_steps > 20LL * step / number_of_steps) {
+      CHECK(gpuDeviceSynchronize());
+      const long double done = structure_progress_->completed +
+        static_cast<long double>(step + 1) * structure_progress_->lanes;
+      const long double fraction = done / structure_progress_->total;
+      const double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - structure_progress_->start).count();
+      const double remaining = std::max(0.0, elapsed * static_cast<double>((1 - fraction) / fraction));
+      const auto seconds = remaining >= static_cast<double>(ULLONG_MAX) ? ULLONG_MAX :
+        static_cast<unsigned long long>(std::ceil(remaining));
+      printf("[%s] batch %zu/%zu | stage %zu/%zu | step %d/%d | overall %.2Lf%% | ETA %02llu:%02llu:%02llu\n",
+        structure_progress_->name.c_str(), structure_progress_->batch, structure_progress_->batches,
+        batch_stage_, structure_progress_->stages, step + 1, number_of_steps,
+        fraction >= 1 ? 100.0L : std::min(99.99L, 100 * fraction),
+        seconds / 3600, seconds / 60 % 60, seconds % 60);
+      fflush(stdout);
+    } else if (!nve_batch && !structure_progress_ && (step + 1) % base == 0) {
       printf("    %d steps completed.\n", step + 1);
       fflush(stdout);
     }
   }
 
+  if (structure_progress_) structure_progress_->completed +=
+    static_cast<long double>(number_of_steps) * structure_progress_->lanes;
   print_line_1();
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
   const auto time_finish = std::chrono::high_resolution_clock::now();
@@ -814,6 +858,7 @@ void Run::perform_a_run(const int number_of_steps)
   } else measure.post_run(
     atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
 
+  if (proton_hopping) proton_hopping->finish();
   integrate.finalize(atom, box);
   if (nvt_batch_) {
     nvt_output_commands_.clear();

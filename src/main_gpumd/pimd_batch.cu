@@ -2,7 +2,7 @@
 #include "utilities/error.cuh"
 #include "utilities/run_input.cuh"
 
-#if !defined(GPUMD_WPE_ENABLED) && !defined(USE_NEPCG)
+#if !defined(USE_NEPCG)
 #include "pimd_batch_checkpoint.cuh"
 #include "batch_pressure.cuh"
 #include "integrate/ensemble_pimd.cuh"
@@ -19,6 +19,8 @@
 #include <cerrno>
 #include <cctype>
 #include <climits>
+#include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -52,6 +54,11 @@ struct Settings {
   Tokens potential;
   std::vector<Segment> segments;
   int maximum = 0, beads = 0;
+  std::map<std::string, int> case_beads;
+  int beads_for(const std::string& name) const {
+    const auto it = case_beads.find(name);
+    return it == case_beads.end() ? beads : it->second;
+  }
   unsigned long long seed = 0;
   bool batch_force = true, resume = false;
   bool deepmd() const { return potential.size() == 3; }
@@ -111,6 +118,12 @@ Settings parse(const RunInput& input, const RunInputLine* command)
       if (slash == t[1].npos) reserved.insert(key);
       s.restart = t[1];
       s.resume = t.size() == 3;
+    } else if (t[0] == "pimd_beads" && t.size() == 3 && s.segments.empty()) {
+      const int beads = positive(t[2]);
+      if (beads < 2 || beads > 128 || beads % 2)
+        PRINT_INPUT_ERROR("pimd_beads requires an even bead count from 2 to 128.");
+      if (!s.case_beads.emplace(t[1], beads).second)
+        PRINT_INPUT_ERROR(("Duplicate pimd_beads for case " + t[1]).c_str());
     } else if (t[0] == "time_step" && t.size() == 2) {
       if (!is_valid_real(t[1], &segment.dt) || !std::isfinite(segment.dt) || segment.dt <= 0)
         PRINT_INPUT_ERROR("Invalid pimd_batch time_step.");
@@ -124,6 +137,21 @@ Settings parse(const RunInput& input, const RunInputLine* command)
       s.beads = beads;
       segment.ensemble = t;
       pending = true;
+    } else if (t[0] == "batch_temperature" && t.size() == 4 && !segment.ensemble.empty()) {
+      const auto& ensemble = segment.ensemble;
+      const int count = static_cast<int>(ensemble.size()) -
+        (ensemble[ensemble.size() - 2] == "eco" ? 2 : 0);
+      if (ensemble[1] != "pimd" || count != 6)
+        PRINT_INPUT_ERROR("batch_temperature requires a fixed-cell pimd ensemble.");
+      double value;
+      for (int i = 2; i < 4; ++i)
+        if (!is_valid_real(t[i], &value) || !std::isfinite(value) || value <= 0)
+          PRINT_INPUT_ERROR("batch_temperature requires positive finite temperatures.");
+      Tokens effective = ensemble;
+      effective[3] = t[2];
+      effective[4] = t[3];
+      if (!segment.case_ensembles.emplace(t[1], std::move(effective)).second)
+        PRINT_INPUT_ERROR(("Duplicate batch_temperature for case " + t[1] + " in one run.").c_str());
     } else if (t[0] == "npt_pressure" && t.size() >= 2 && !segment.ensemble.empty()) {
       const auto& ensemble = segment.ensemble;
       const int count = static_cast<int>(ensemble.size()) -
@@ -156,10 +184,13 @@ Settings parse(const RunInput& input, const RunInputLine* command)
           if (t[j] == "bec" || t[j] == "unwrapped_position")
             PRINT_INPUT_ERROR("BEC and unwrapped_position are unavailable in PIMD batch XYZ.");
       }
+      bool duplicate_thermo = false;
       for (const auto& previous : segment.dumps)
-        if (t[0] == previous[0] && (t[0] != "dump_xyz" || filename_key(t[2]) == filename_key(previous[2])))
-          PRINT_INPUT_ERROR("Duplicate pimd_batch output in a run segment.");
-      segment.dumps.push_back(t);
+        if (t[0] == previous[0] && (t[0] != "dump_xyz" || filename_key(t[2]) == filename_key(previous[2]))) {
+          if (t[0] == "dump_thermo" && t == previous) duplicate_thermo = true;
+          else PRINT_INPUT_ERROR("Duplicate pimd_batch output in a run segment.");
+        }
+      if (!duplicate_thermo) segment.dumps.push_back(t);
       pending = true;
     } else if (t[0] == "run" && t.size() == 2 && !s.potential.empty() && !segment.ensemble.empty()) {
       segment.steps = positive(t[1]);
@@ -190,6 +221,10 @@ struct Replica {
   std::vector<std::unique_ptr<Action>> dumps;
   PimdBatchCheckpoint state;
   std::string directory;
+#ifdef GPUMD_WPE_ENABLED
+  Force wpe_force;
+  std::vector<GPU_Vector<double>> wpe_positions;
+#endif
   bool lift_legacy_positions = false;
 };
 
@@ -209,9 +244,9 @@ __global__ void transfer_frames(int n, const int* frame_id, const Frame* frames,
   if (gather) {
     for (int d = 0; d < 3; ++d) x[i + d*n] = frame.position[j + d*frame.n];
   } else {
-    frame.potential[j] = e[i];
+    if (e) frame.potential[j] = e[i];
     for (int d = 0; d < 3; ++d) frame.force[j + d*frame.n] = f[i + d*n];
-    for (int d = 0; d < 9; ++d) frame.virial[j + d*frame.n] = v[i + d*n];
+    if (v) for (int d = 0; d < 9; ++d) frame.virial[j + d*frame.n] = v[i + d*n];
   }
 }
 
@@ -296,7 +331,7 @@ struct RingForces {
       const bool ok = batch ? dp->compute_frame_batch(boxes,offsets,types,x,e,f,v,device_boxes,lanes.front()->atom.number_of_beads)
                             : dp->compute_frame_reference(boxes,offsets,types,x,e,f,v);
       if (!ok) {
-        if (batch) {
+        if (batch && device_boxes) {
           std::vector<Box> failed_boxes(lanes.size());
           CHECK(gpuMemcpy(failed_boxes.data(), device_boxes, failed_boxes.size() * sizeof(Box), gpuMemcpyDeviceToHost));
           for (size_t i = 0; i < lanes.size(); ++i)
@@ -307,7 +342,9 @@ struct RingForces {
       }
     }
 #endif
-    transfer_frames<false><<<grid,128>>>(n,frame_ids.data(),frames.data(),x.data(),e.data(),f.data(),v.data());
+    const bool sample = dp || packed.batch_sample_virial;
+    transfer_frames<false><<<grid,128>>>(n,frame_ids.data(),frames.data(),x.data(),
+                                       sample ? e.data() : nullptr,f.data(),sample ? v.data() : nullptr);
     GPU_CHECK_KERNEL
   }
 };
@@ -367,7 +404,7 @@ std::string output_state(const Settings& settings, const std::string& directory,
     if (dump[0] == "dump_thermo") names.insert("thermo.out");
     if (dump[0] == "dump_xyz") names.insert(dump[2]);
     if (dump[0] == "dump_beads")
-      for (int bead = 0; bead < settings.beads; ++bead)
+      for (int bead = 0; bead < settings.beads_for(batch_case_name(directory)); ++bead)
         names.insert("beads_dump_" + std::to_string(bead) + ".xyz");
   }
   std::ostringstream out;
@@ -411,12 +448,28 @@ void open_dumps(Replica& r, const Segment& s, Force& force)
 void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, const RunInput& input)
 {
   Force force;
+#ifdef GPUMD_WPE_ENABLED
+  bool use_wpe = !dp;
+#else
+  const bool use_wpe = false;
+#endif
   const int start_stage = lanes.front()->state.stage;
   const int start_step = lanes.front()->state.completed;
   for (int stage = start_stage; stage < static_cast<int>(settings.segments.size()); ++stage) {
     const auto& seg = settings.segments[stage];
     const int begin = stage == start_stage ? start_step : 0;
     if (begin == seg.steps) continue;
+    printf("pimd_batch: segment %d default", stage + 1);
+    for (const auto& token : seg.ensemble) printf(" %s", token.c_str());
+    printf("\n");
+    for (const auto* r : lanes) {
+      const auto& effective = seg.ensemble_for(r->state.case_name);
+      if (effective.size() == seg.ensemble.size() &&
+          std::equal(effective.begin() + 3, effective.end(), seg.ensemble.begin() + 3)) continue;
+      printf("pimd_batch: case %s effective", r->state.case_name.c_str());
+      for (const auto& token : effective) printf(" %s", token.c_str());
+      printf("\n");
+    }
     for (auto* r : lanes) {
       r->integrate.parse_ensemble(seg.ensemble_for(r->state.case_name),r->atom,r->box,r->group);
       if (!r->state.rng.empty()) r->integrate.set_pimd_rng_state(r->state.rng);
@@ -443,24 +496,127 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
     std::vector<std::pair<int, bool>> dump_intervals;
     for (const auto& dump : seg.dumps)
       dump_intervals.emplace_back(positive(dump[1]), dump[0] != "dump_beads");
-    RingForces forces(lanes);
+    std::unique_ptr<RingForces> forces;
     const bool changing = integrators.front()->get_num_target_pressure_components() > 0;
-    const bool host_cells = !dp || !settings.batch_force;
-    if (host_cells) forces.update_boxes(lanes, !dp, changing);
-    if (!dp && !force.get_number_of_potentials()) {
-      Box model_box = *boxes.front();
-      model_box.batch_mode = true;
-      force.parse_potential(settings.potential, model_box, forces.offsets.back(), input);
+    const bool mixed = std::any_of(lanes.begin(), lanes.end(), [&](const Replica* r) {
+      return r->atom.number_of_beads != lanes.front()->atom.number_of_beads;
+    });
+    const bool host_cells = !dp || !settings.batch_force || mixed;
+    int frame_count = 0;
+    for (const auto* r : lanes) frame_count += r->atom.number_of_beads;
+    printf("pimd_batch: segment %d, %zu lanes, %d frames, starting at step %d of %d.\n",
+           stage + 1, lanes.size(), frame_count, begin, seg.steps);
+    std::fflush(stdout);
+    std::vector<Force*> output_forces(lanes.size(), &force);
+#ifdef GPUMD_WPE_ENABLED
+    GPU_Vector<PimdWpeFrame> device_frames;
+    int max_atoms = 0;
+    auto initialize_wpe = [&](Replica* r) {
+      if (!r->wpe_force.get_number_of_potentials()) {
+        r->wpe_force.wpe_process_command(settings.potential, r->atom.number_of_atoms, r->box);
+        r->wpe_force.parse_potential(settings.potential, r->box, r->atom.number_of_atoms, input);
+      }
+    };
+    if (use_wpe) initialize_wpe(lanes.front());
+    auto wpe_compatible = [&]() {
+      for (auto* r : lanes) {
+        const auto& ensemble = seg.ensemble_for(r->state.case_name);
+        if (std::find(ensemble.begin(), ensemble.end(), "eco") != ensemble.end()) return false;
+        const double volume = r->box.get_volume();
+        if (!std::isfinite(volume) || volume <= 0)
+          PRINT_INPUT_ERROR("Invalid PIMD batch cell volume.");
+        if (!r->box.pbc_x || !r->box.pbc_y || !r->box.pbc_z) return false;
+        const double cutoff = lanes.front()->wpe_force.get_potential(0).rc;
+        for (int d = 0; d < 3; ++d) {
+          const double area = r->box.get_area(d);
+          if (!std::isfinite(area) || area <= 0)
+            PRINT_INPUT_ERROR("Invalid PIMD batch cell area.");
+          if (volume / area < 3 * cutoff) return false;
+        }
+      }
+      return true;
+    };
+    auto fallback_native = [&]() {
+      if (!use_wpe) return;
+      use_wpe = false;
+      force.set_nve_batch_native(true);
+      std::fill(output_forces.begin(), output_forces.end(), &force);
+      printf("pimd_batch: falling back to native NEP batch for the entire group (cell or eco compatibility).\n");
+    };
+    if (use_wpe && !wpe_compatible()) fallback_native();
+    if (use_wpe) {
+      std::vector<PimdWpeFrame> frames;
+      for (size_t lane = 0; lane < lanes.size(); ++lane) {
+        auto* r = lanes[lane];
+        initialize_wpe(r);
+        if (r->wpe_positions.empty()) {
+          r->wpe_positions.resize(r->atom.number_of_beads);
+          for (auto& position : r->wpe_positions) position.resize(3 * r->atom.number_of_atoms);
+        }
+        output_forces[lane] = &r->wpe_force;
+        const int n = r->atom.number_of_atoms;
+        max_atoms = std::max(max_atoms, n);
+        for (int bead = 0; bead < r->atom.number_of_beads; ++bead)
+          frames.push_back({n, static_cast<int>(lane), r->atom.position_beads[bead].data(), r->wpe_positions[bead].data(),
+            r->atom.potential_beads[bead].data(), r->atom.force_beads[bead].data(),
+            r->atom.virial_beads[bead].data()});
+      }
+      device_frames.resize(frames.size());
+      device_frames.copy_from_host(frames.data(), frames.size());
     }
-    for (auto* r : lanes) open_dumps(*r,seg,force);
-    forces.compute(dp,force,settings.batch_force,lanes,integrators.front()->pimd_batch_device_boxes());
+    if (use_wpe) for (auto* r : lanes) {
+      // WPE supplies forces only; GPUMD retains the actual SCR integrator.
+      Tokens wpe_ensemble = seg.ensemble_for(r->state.case_name);
+      wpe_ensemble[1] = "pimd";
+      r->wpe_force.wpe_process_command(wpe_ensemble, r->atom.number_of_atoms, r->box);
+      for (const auto& dump : seg.dumps) r->wpe_force.wpe_process_command(dump, r->atom.number_of_atoms, r->box);
+      r->wpe_force.wpe_process_command({"run", std::to_string(seg.steps)}, r->atom.number_of_atoms, r->box);
+    }
+#endif
+    auto initialize_native = [&]() {
+      if (forces) return;
+      forces.reset(new RingForces(lanes));
+      if (host_cells) forces->update_boxes(lanes, !dp, changing);
+      if (!dp && !force.get_number_of_potentials()) {
+        Box model_box = *boxes.front();
+        model_box.batch_mode = true;
+        force.parse_potential(settings.potential, model_box, forces->offsets.back(), input);
+      }
+    };
+    if (!use_wpe) initialize_native();
+    auto compute_forces = [&]() {
+#ifdef GPUMD_WPE_ENABLED
+      if (use_wpe) {
+        prepare_pimd_wpe_frames(device_frames.data(), integrators.front()->pimd_batch_device_boxes(),
+                                frame_count, max_atoms);
+        for (auto* r : lanes) {
+          auto& potential = r->wpe_force.get_potential(0);
+          for (int bead = 0; bead < r->atom.number_of_beads; ++bead)
+            potential.compute(r->box, r->atom.type, r->wpe_positions[bead],
+              r->atom.potential_beads[bead], r->atom.force_beads[bead], r->atom.virial_beads[bead]);
+        }
+        return;
+      }
+#endif
+      forces->compute(dp,force,settings.batch_force,lanes,
+                      mixed ? nullptr : integrators.front()->pimd_batch_device_boxes());
+    };
+    for (size_t lane = 0; lane < lanes.size(); ++lane)
+      open_dumps(*lanes[lane], seg, *output_forces[lane]);
+    compute_forces();
+    const auto segment_start = std::chrono::steady_clock::now();
     for (int step = begin; step < seg.steps; ++step) {
       Integrate::pimd_batch_compute1(seg.dt,step,seg.steps,no_constraints,integrators,atoms,boxes,thermos);
       if (host_cells && changing) {
         integrators.front()->pimd_batch_sync_boxes(boxes);
-        forces.update_boxes(lanes, !dp, true);
+#ifdef GPUMD_WPE_ENABLED
+        if (use_wpe && !wpe_compatible()) {
+          fallback_native();
+          initialize_native();
+        } else
+#endif
+        if (!use_wpe) forces->update_boxes(lanes, !dp, true);
       }
-      forces.compute(dp,force,settings.batch_force,lanes,integrators.front()->pimd_batch_device_boxes());
       const bool restart_due = seg.restart_interval && (step+1) % seg.restart_interval == 0;
       bool output_due = restart_due;
       bool sample_centroid = restart_due || step+1 == seg.steps;
@@ -468,16 +624,19 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
         output_due = true;
         sample_centroid = sample_centroid || dump.second;
       }
+      if (!dp && !use_wpe) forces->packed.batch_sample_virial = changing || sample_centroid;
+      compute_forces();
       Integrate::pimd_batch_compute2(seg.dt,step,seg.steps,no_constraints,integrators,atoms,boxes,thermos,sample_centroid);
       if (output_due && changing && !host_cells) integrators.front()->pimd_batch_sync_boxes(boxes);
-      for (auto* r : lanes) {
+      for (size_t lane = 0; lane < lanes.size(); ++lane) {
+        auto* r = lanes[lane];
         auto& state = r->state;
         ++state.total_steps;
         state.time += seg.dt;
         const double target = r->integrate.get_target_temperature_of_step();
         for (auto& dump : r->dumps)
           dump->end_of_step(seg.steps,step,-1,-1,state.time,target,r->integrate,r->box,
-                            r->group,r->thermo,r->atom,force);
+                            r->group,r->thermo,r->atom,*output_forces[lane]);
       }
       if (restart_due) {
         if (std::fflush(nullptr) != 0) PRINT_INPUT_ERROR("Cannot flush PIMD batch outputs before checkpoint.");
@@ -491,7 +650,16 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
           state.rng.clear();
         }
       }
-      if ((step+1) % std::max(1,seg.steps/10) == 0) printf("    %d steps completed.\n",step+1);
+      if ((step+1) % std::max(1,seg.steps/10) == 0 || step+1 == seg.steps) {
+        CHECK(gpuDeviceSynchronize());
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - segment_start).count();
+        const double remaining = elapsed * (seg.steps - step - 1) / (step + 1 - begin);
+        const std::time_t eta = std::time(nullptr) + static_cast<std::time_t>(remaining);
+        char local_eta[32];
+        std::strftime(local_eta, sizeof(local_eta), "%Y-%m-%d %H:%M:%S", std::localtime(&eta));
+        printf("    %d/%d steps completed; remaining %.1f s; local ETA %s.\n", step+1, seg.steps, remaining, local_eta);
+        std::fflush(stdout);
+      }
     }
     if (changing && !host_cells) integrators.front()->pimd_batch_sync_boxes(boxes);
     for (auto* r : lanes) {
@@ -509,7 +677,7 @@ bool execute_pimd_batch(const RunInput& input)
 {
   const auto* command = input.find_first("pimd_batch");
   if (!command) return false;
-#if !defined(GPUMD_WPE_ENABLED) && !defined(USE_NEPCG)
+#if !defined(USE_NEPCG)
   auto settings = parse(input,command);
   bool checkpoint_used = settings.resume;
   for (const auto& segment : settings.segments) checkpoint_used = checkpoint_used || segment.restart_interval;
@@ -519,10 +687,19 @@ bool execute_pimd_batch(const RunInput& input)
   const auto inputs = discover_batch_inputs(settings.source);
   std::set<std::string> case_names;
   for (const auto& item : inputs) case_names.insert(batch_case_name(item.output_dir));
+  for (const auto& entry : settings.case_beads)
+    if (!case_names.count(entry.first))
+      PRINT_INPUT_ERROR(("Unknown pimd_beads case: " + entry.first).c_str());
   for (const auto& segment : settings.segments)
     for (const auto& entry : segment.case_ensembles)
       if (!case_names.count(entry.first))
-        PRINT_INPUT_ERROR(("Unknown npt_pressure case: " + entry.first).c_str());
+        PRINT_INPUT_ERROR(("Unknown per-case ensemble override case: " + entry.first).c_str());
+  for (auto& segment : settings.segments) for (const auto& entry : settings.case_beads) {
+    auto found = segment.case_ensembles.find(entry.first);
+    if (found == segment.case_ensembles.end())
+      found = segment.case_ensembles.emplace(entry.first, segment.ensemble).first;
+    found->second[2] = std::to_string(entry.second);
+  }
   if (inputs.front().xyz_path == settings.source) {
     ensure_batch_directory(settings.source+".frames");
     for (const auto& i : inputs) ensure_batch_directory(i.output_dir);
@@ -535,7 +712,7 @@ bool execute_pimd_batch(const RunInput& input)
     PRINT_INPUT_ERROR("Use potential <nep4 or nep4_zbl file> or potential <dp settings> <DeePMD model> with pimd_batch.");
   int largest = 0;
   for (const auto& item : inputs) {
-    if (item.number_of_atoms < 2 || item.number_of_atoms > INT_MAX/9/settings.beads)
+    if (item.number_of_atoms < 2 || item.number_of_atoms > INT_MAX/9/settings.beads_for(batch_case_name(item.output_dir)))
       PRINT_INPUT_ERROR("Invalid atom count for pimd_batch.");
     largest = std::max(largest,item.number_of_atoms);
   }
@@ -552,9 +729,13 @@ bool execute_pimd_batch(const RunInput& input)
   if (settings.deepmd()) PRINT_INPUT_ERROR("The DeePMD pimd_batch backend requires a GPUMD build with USE_DEEPMD.");
 #endif
   // Grid y indexes potential frames, and grid z indexes integrator replicas.
-  const size_t maximum = std::min<size_t>(settings.maximum, 65535 / settings.beads);
-  const char* backend = !dp ? "native NEP batch" : (settings.batch_force ? "DeePMD batch" : "DeePMD single-frame reference");
-  printf("pimd_batch: %zu trajectories, up to %zu at once, %d beads, %s, seed %llu.\n",
+  const size_t maximum = std::min<size_t>(settings.maximum, 65535);
+  const char* backend = !dp ? "native NEP batch" :
+    (settings.batch_force ? "DeePMD batch" : "DeePMD single-frame reference");
+#ifdef GPUMD_WPE_ENABLED
+  if (!dp) backend = "WPE PIMD queue (subject to compatibility fallback)";
+#endif
+  printf("pimd_batch: %zu trajectories, up to %zu at once, default %d beads, %s, seed %llu.\n",
          inputs.size(),std::min(maximum,inputs.size()),settings.beads,backend,settings.seed);
   std::set<unsigned long long> resumed_streams;
   if (settings.resume) for (const auto& item : inputs) {
@@ -573,9 +754,13 @@ bool execute_pimd_batch(const RunInput& input)
   for (size_t first = 0; first < inputs.size();) {
     size_t last = first;
     long long batch_atoms = 0;
-    while (last < inputs.size() && last - first < maximum &&
-           batch_atoms + static_cast<long long>(inputs[last].number_of_atoms) * settings.beads <= INT_MAX / 9) {
-      batch_atoms += static_cast<long long>(inputs[last].number_of_atoms) * settings.beads;
+    int batch_frames = 0;
+    while (last < inputs.size() && last - first < maximum) {
+      const int beads = settings.beads_for(batch_case_name(inputs[last].output_dir));
+      if (batch_frames + beads > 65535 ||
+          batch_atoms + static_cast<long long>(inputs[last].number_of_atoms) * beads > INT_MAX / 9) break;
+      batch_frames += beads;
+      batch_atoms += static_cast<long long>(inputs[last].number_of_atoms) * beads;
       ++last;
     }
     std::vector<std::unique_ptr<Replica>> storage;
@@ -585,9 +770,11 @@ bool execute_pimd_batch(const RunInput& input)
       Replica& r = *storage.back();
       r.directory = inputs[i].output_dir;
       int has_velocity = 0, ntypes = 0;
-      initialize_batch_frame(input,inputs[i],has_velocity,ntypes,r.box,r.group,r.atom);
+      initialize_batch_frame(input,inputs[i],has_velocity,ntypes,r.box,r.group,r.atom,false);
+      printf("pimd_batch: case %s, %d atoms, %d beads.\n", batch_case_name(r.directory).c_str(),
+             r.atom.number_of_atoms, settings.beads_for(batch_case_name(r.directory)));
       if (settings.restart.empty() && !has_velocity) {
-        const double temperature = get_double_from_token(settings.segments.front().ensemble[3],__FILE__,__LINE__);
+        const double temperature = get_double_from_token(settings.segments.front().ensemble_for(batch_case_name(r.directory))[3],__FILE__,__LINE__);
         if (!std::isfinite(temperature) || temperature <= 0) PRINT_INPUT_ERROR("Invalid initial temperature.");
         Velocity{}.initialize_batch_cpu(temperature,r.atom,settings.seed,static_cast<int>(i));
       }
@@ -601,7 +788,7 @@ bool execute_pimd_batch(const RunInput& input)
         auto saved = read_batch_checkpoint(snapshot, file);
         // Read the phase space and the ramp/RNG metadata from the same published checkpoint.
         snapshot.seekg(0);
-        read_pimd_restart(snapshot,settings.beads,r.box,r.atom);
+        read_pimd_restart(snapshot,settings.beads_for(batch_case_name(r.directory)),r.box,r.atom);
         r.lift_legacy_positions = saved.version < 2;
         if (settings.resume) {
           check_continuation(saved, settings, r.directory);

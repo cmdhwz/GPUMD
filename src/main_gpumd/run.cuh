@@ -31,11 +31,19 @@ class RunInput;
 #include "utilities/common.cuh"
 #include "utilities/gpu_vector.cuh"
 #include "velocity.cuh"
+#include <chrono>
 #include <string>
 #include <vector>
 #include <utility>
 
 using BatchTemperatureSchedule = std::vector<std::map<int, std::pair<double, double>>>;
+
+struct StructureBatchProgress {
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  long double total = 0, completed = 0;
+  size_t batch = 0, batches = 0, stages = 0, lanes = 0;
+  std::string name;
+};
 
 struct HnemdWarmupState
 {
@@ -53,7 +61,8 @@ public:
   Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false, const Atom* snapshot = nullptr, const Box* snapshot_box = nullptr);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
-      const BatchTemperatureSchedule& temperatures, bool force_native = false);
+      const BatchTemperatureSchedule& temperatures, bool force_native = false,
+      StructureBatchProgress* progress = nullptr);
   Run(const std::vector<const HnemdWarmupState*>& warmups, const std::vector<int>& source_lanes,
       const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch,
       const std::vector<HnemdLane>& lanes);
@@ -91,6 +100,7 @@ private:
   Velocity velocity;
   Box box;
   std::vector<Group> group;
+  StructureBatchProgress* structure_progress_ = nullptr;
   bool nvt_batch_ = false; // shared structure-batch inputs and per-case outputs
   std::unique_ptr<Batch_NPT> npt_;
   const BatchTemperatureSchedule* batch_temperatures_ = nullptr;

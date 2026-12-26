@@ -89,11 +89,11 @@ own files. Existing conductivity and SHC files are appended to on reruns.
   The suffix of both output files identifies the drive. Read the measurement
   direction from the SHC header. The angular frequency unit is rad/ps.
 
-In all HNEMD batch modes, GPUMD buffers complete conductivity windows
-on the GPU and appends them to disk every 32 windows of the shortest
-output interval or at the end of the run. Each case retains its own
-interval and step numbers. Incomplete final windows are discarded.
-An interrupted run can lose buffered rows.
+Ordinary and batch HNEMD buffer complete conductivity windows on the
+GPU and append them to disk at the end of the run. The output buffer is
+limited to 64 MiB. Longer runs are written in chunks as needed. Each batch
+case retains its own interval and step numbers. Incomplete final windows
+are discarded. An interrupted run can lose buffered rows.
 
 For the default z case above, take column 5 of ``sample_1/kappa_z.out``
 for the zz response. Sampling every 10 steps at 0.2 fs gives 0.002 ps

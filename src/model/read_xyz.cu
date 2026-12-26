@@ -419,14 +419,17 @@ void find_type_size(
   const int N,
   const int number_of_types,
   const std::vector<int>& cpu_type,
-  std::vector<int>& cpu_type_size)
+  std::vector<int>& cpu_type_size,
+  bool verbose = true)
 {
   cpu_type_size.resize(number_of_types);
 
-  if (number_of_types == 1) {
-    printf("There is only one atom type.\n");
-  } else {
-    printf("There are %d atom types.\n", number_of_types);
+  if (verbose) {
+    if (number_of_types == 1) {
+      printf("There is only one atom type.\n");
+    } else {
+      printf("There are %d atom types.\n", number_of_types);
+    }
   }
 
   for (int m = 0; m < number_of_types; m++) {
@@ -436,7 +439,7 @@ void find_type_size(
     cpu_type_size[cpu_type[n]]++;
   }
   for (int m = 0; m < number_of_types; m++) {
-    printf("    %d atoms of type %d.\n", cpu_type_size[m], m);
+    if (verbose) printf("    %d atoms of type %d.\n", cpu_type_size[m], m);
   }
 }
 
@@ -652,16 +655,16 @@ std::string batch_binding_key(const BatchInput& frame)
 
 void initialize_batch_frame(
   const RunInput& run_input, const BatchInput& input, int& has_velocity, int& number_of_types,
-  Box& box, std::vector<Group>& group, Atom& atom)
+  Box& box, std::vector<Group>& group, Atom& atom, bool verbose)
 {
   std::string potential = get_filename_potential(run_input);
   std::vector<std::string> symbols = get_atom_symbols(potential);
-  read_one_xyz(input.xyz_path, symbols, has_velocity, number_of_types, box, group, atom, input.offset);
+  read_one_xyz(input.xyz_path, symbols, has_velocity, number_of_types, box, group, atom, input.offset, verbose);
   for (int m = 0; m < group.size(); ++m) {
     group[m].find_size(atom.number_of_atoms, m);
     group[m].find_contents(atom.number_of_atoms);
   }
-  find_type_size(atom.number_of_atoms, number_of_types, atom.cpu_type, atom.cpu_type_size);
+  find_type_size(atom.number_of_atoms, number_of_types, atom.cpu_type, atom.cpu_type_size, verbose);
 }
 
 void initialize_position(

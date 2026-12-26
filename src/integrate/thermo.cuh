@@ -28,7 +28,7 @@ public:
     const GPU_Vector<double>& potential_per_atom,
     const GPU_Vector<double>& velocity_per_atom,
     const GPU_Vector<double>& virial_per_atom,
-    GPU_Vector<double>& thermo, const Box* batch = nullptr);
+    GPU_Vector<double>& thermo, const Box* batch = nullptr, bool temperature_only = false);
 
 private:
   GPU_Vector<double> partial_;

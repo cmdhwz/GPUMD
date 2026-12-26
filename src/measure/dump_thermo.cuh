@@ -35,9 +35,9 @@ void write_thermo_row(
 class Dump_Thermo : public Action
 {
 public:
-  void parse(const std::vector<std::string>& tokens);
+  void parse(const std::vector<std::string>& tokens, bool verbose = true);
 
-  Dump_Thermo(const std::vector<std::string>& tokens);
+  Dump_Thermo(const std::vector<std::string>& tokens, bool verbose = true);
   void set_output_directory(const std::string& directory) { output_directory_ = directory; }
   void write_batch_row(const double* thermo, int number_of_atoms, const Box& box);
 

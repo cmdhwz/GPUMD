@@ -142,6 +142,7 @@ public:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
+  float hopping_cutoff(int, int) const { return paramb.rc_radial; }
   const GPU_Vector<int>& get_NN_radial_ptr();
 
   const GPU_Vector<int>& get_NL_radial_ptr();

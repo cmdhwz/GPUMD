@@ -24,7 +24,14 @@
 #include <memory>
 class Group;
 
+struct ShcLaneDescriptor {
+  float* stress = nullptr;
+  float* velocity = nullptr;
+  int direction = 0, interval = 0, shift = 0, frames = 0;
+};
+
 struct ShcLaneFrame {
+  const ShcLaneDescriptor* lanes = nullptr;
   float* stress = nullptr;
   float* velocity = nullptr;
   const int* directions = nullptr;
@@ -90,6 +97,7 @@ private:
   void step_lanes(int step, Atom& atom, Force& force);
   void flush_lane_group(LaneGroup& g);
   void post_run_lanes(Atom& atom, Box& box, double dt);
+  GPU_Vector<ShcLaneDescriptor> lane_descriptors;
   bool batch = false;
   bool blas_created = false;
   gpublasHandle_t blas_handle = {};

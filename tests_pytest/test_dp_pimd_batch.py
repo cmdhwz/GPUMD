@@ -20,7 +20,7 @@ def _structure(length, molecules):
 
 
 def _run(binary, directory, width, mode, second, checkpoints=None, dump_every=1,
-         b_range='4 -2', expected_error=None):
+         b_range='4 -2', expected_error=None, beads_b=None, nvt=False):
     for case, model in [('A', _structure(5.1, 2)), ('B', second)]:
         path = directory / case
         path.mkdir(parents=True)
@@ -33,14 +33,20 @@ def _run(binary, directory, width, mode, second, checkpoints=None, dump_every=1,
     else:
         lines += ['potential ../dp.txt ../model.pt2', f'dp_batch {mode}']
     lines += ['seed 314159', 'time_step 0.1']
+    if beads_b is not None:
+        lines.append(f'pimd_beads B {beads_b}')
     if checkpoints:
         lines.append('read_pimd_restart restart_beads.xyz continue')
     stages = [('pimd 4 300 300 100 0 2 100 100', b_range),
               ('pimd_scr 4 300 300 100 2 2 2 0 0 0 100 110 120 130 140 150 100',
                '-2 -2 -2 0 0 0 1 3 4 0.8 -1.2 0.6')]
+    if nvt:
+        stages = [('pimd 4 300 300 100', None)] * 2
     for ensemble, targets in stages:
-        lines += [f'ensemble {ensemble}', f'npt_pressure B {targets}',
-                  f'dump_thermo {dump_every}', f'dump_beads {dump_every} 1 1',
+        lines.append(f'ensemble {ensemble}')
+        if targets is not None:
+            lines.append(f'npt_pressure B {targets}')
+        lines += [f'dump_thermo {dump_every}', f'dump_beads {dump_every} 1 1',
                   'dump_pimd_restart 2 backups', 'run 4']
     (directory / 'run.in').write_text('\n'.join(lines) + '\n')
     completed = subprocess.run([binary], cwd=directory, stdout=subprocess.PIPE,
@@ -49,6 +55,7 @@ def _run(binary, directory, width, mode, second, checkpoints=None, dump_every=1,
         assert completed.returncode != 0 and expected_error in completed.stdout, completed.stdout
     else:
         assert completed.returncode == 0, completed.stdout
+    return completed.stdout
 
 
 def _checkpoints(run, step_a, step_b):
@@ -65,17 +72,68 @@ def _bead_data(path):
     return np.asarray(frames)
 
 
-def _compare_case(actual, reference, start=0, stride=1):
+def _compare_case(actual, reference, start=0, stride=1, beads=4):
     a, b = (np.loadtxt(p / 'thermo.out', ndmin=2) for p in (actual, reference))
     assert a.shape == b[start::stride].shape == (len(range(start, 8, stride)), 18)
     np.testing.assert_allclose(a, b[start::stride], rtol=1e-4, atol=5e-5)
-    for k in range(4):
+    for k in range(beads):
         a, b = (_bead_data(p / f'beads_dump_{k}.xyz') for p in (actual, reference))
         b = b[start::stride]
         assert a.shape == b.shape
         # Position, velocity, then the three physical force components for every atom.
         np.testing.assert_allclose(a[:, :, :6], b[:, :, :6], rtol=1e-5, atol=2e-6)
         np.testing.assert_allclose(a[:, :, 6:], b[:, :, 6:], rtol=1e-4, atol=5e-5)
+
+
+def test_nep_pimd_mixed_beads(tmp_path, gpumd_command):
+    shutil.copyfile(Path(__file__).parent / 'fixtures/models/nep_water.txt', tmp_path / 'nep.txt')
+    second = _structure(5.8, 1)
+    reference, packed, resumed = (tmp_path / name for name in ('single', 'packed', 'resumed'))
+    _run(gpumd_command, reference, 1, 'nep', second, beads_b=6)
+    output = _run(gpumd_command, packed, 2, 'nep', second, beads_b=6)
+    _run(gpumd_command, resumed, 2, 'nep', second,
+         checkpoints=_checkpoints(packed, 4, 6), beads_b=6)
+    assert '2 lanes, 10 frames' in output and 'local ETA' in output
+    assert 'Box matrix h' not in output
+    for case, beads, start in [('A', 4, 4), ('B', 6, 6)]:
+        assert len(list((packed / case).glob('beads_dump_*.xyz'))) == beads
+        _compare_case(packed / case, reference / case, beads=beads)
+        _compare_case(resumed / case, packed / case, start=start, beads=beads)
+
+
+def test_nep_pimd_nvt_sparse_sampling(tmp_path, gpumd_command):
+    shutil.copyfile(Path(__file__).parent / 'fixtures/models/nep_water.txt', tmp_path / 'nep.txt')
+    dense, sparse = tmp_path / 'dense', tmp_path / 'sparse'
+    second = _structure(5.8, 1)
+    _run(gpumd_command, dense, 2, 'nep', second, nvt=True)
+    _run(gpumd_command, sparse, 2, 'nep', second, dump_every=2, nvt=True)
+    for case in ('A', 'B'):
+        _compare_case(sparse / case, dense / case, start=1, stride=2)
+
+
+def test_nep_pimd_neighbor_growth(tmp_path, gpumd_command):
+    model = (Path(__file__).parent / 'fixtures/models/nep_water.txt').read_text()
+    original = 'cutoff 6.0 4.0 251 80'
+    assert original in model
+    for name, text in [('reference', model), ('growth', model.replace(original, 'cutoff 6.0 4.0 3 2'))]:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'nep.txt').write_text(text)
+        output = _run(gpumd_command, tmp_path / name / 'run', 2, 'nep', _structure(5.8, 1), nvt=True)
+        if name == 'growth':
+            assert output.count('Small-box neighbor storage') >= 2, output
+    for case in ('A', 'B'):
+        _compare_case(tmp_path / 'growth' / 'run' / case, tmp_path / 'reference' / 'run' / case)
+
+
+@pytest.mark.parametrize(('override', 'error'), [
+    ('3', 'even bead count'),
+    ('4\npimd_beads B 6', 'Duplicate pimd_beads'),
+    ('4\npimd_beads missing 4', 'Unknown pimd_beads case'),
+])
+def test_pimd_beads_invalid(tmp_path, gpumd_command, override, error):
+    shutil.copyfile(Path(__file__).parent / 'fixtures/models/nep_water.txt', tmp_path / 'nep.txt')
+    _run(gpumd_command, tmp_path / 'invalid', 2, 'nep', _structure(5.8, 1),
+         beads_b=override, expected_error=error)
 
 
 def _check_single_bead_force(binary, bead_file, directory):

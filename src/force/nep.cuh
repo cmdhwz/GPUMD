@@ -126,6 +126,7 @@ public:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
+  float hopping_cutoff(int h, int o) const { return (paramb.rc_radial[h] + paramb.rc_radial[o]) * 0.5f; }
   const GPU_Vector<int>& get_NN_radial_ptr();
 
   const GPU_Vector<int>& get_NL_radial_ptr();
@@ -147,6 +148,9 @@ private:
   NeighborManager neighbor_manager;
 
   bool prepare_batch_expanded_boxes(const Box& box, size_t atoms);
+  void build_small_box_neighbors(Box& box, const GPU_Vector<int>& type,
+    const GPU_Vector<double>& position);
+  void resize_small_box_neighbors(size_t atoms, size_t radial, size_t angular, int batches);
 
   void update_potential(float* parameters, ANN& ann);
 

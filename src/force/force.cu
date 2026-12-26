@@ -29,6 +29,7 @@ The driver class calculating force and related quantities.
 #include <climits>
 #ifdef GPUMD_WPE_ENABLED
 #include "wpe_adapter.cuh"
+#include "main_gpumd/pimd_batch.cuh"
 #include "utilities/batch_diagnostics.cuh"
 #include <cmath>
 #include <algorithm>
@@ -344,7 +345,7 @@ void Force::resolve_wpe_batch_check_interval(const bool hnemd_batch)
   if (wpe_batch_check_interval_resolved_) return;
   wpe_batch_check_interval_resolved_ = true;
   if (!wpe_batch_check_interval_explicit_) {
-    if (hnemd_batch) wpe_batch_check_interval_ = 100000;
+    if (hnemd_batch) wpe_batch_check_interval_ = 500000;
     const char* interval = std::getenv("GPUMD_WPE_BATCH_CHECK_INTERVAL");
     if (interval) {
       char* end = nullptr;
@@ -498,6 +499,33 @@ static __device__ void apply_pbc_atom(
     g_z[n] = box.cpu_h[6] * sx + box.cpu_h[7] * sy + box.cpu_h[8] * sz;
   }
 }
+
+#ifdef GPUMD_WPE_ENABLED
+static __global__ void gpu_prepare_pimd_wpe_frames(
+  const PimdWpeFrame* frames, const Box* boxes)
+{
+  const int frame_index = blockIdx.y;
+  const PimdWpeFrame frame = frames[frame_index];
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= frame.n) return;
+  for (int d = 0; d < 3; ++d) {
+    frame.wrapped[atom + d * frame.n] = frame.source[atom + d * frame.n];
+    frame.force[atom + d * frame.n] = 0.0;
+  }
+  frame.energy[atom] = 0.0;
+  for (int d = 0; d < 9; ++d) frame.virial[atom + d * frame.n] = 0.0;
+  apply_pbc_atom(atom, frame.n, boxes[frame.lane], frame.wrapped,
+                 frame.wrapped + frame.n, frame.wrapped + 2 * frame.n, nullptr);
+}
+
+void prepare_pimd_wpe_frames(const PimdWpeFrame* frames, const Box* boxes,
+                             int frame_count, int max_atoms)
+{
+  gpu_prepare_pimd_wpe_frames<<<dim3((max_atoms + 127) / 128, frame_count), 128>>>(
+    frames, boxes);
+  GPU_CHECK_KERNEL
+}
+#endif
 
 static __global__ void gpu_apply_pbc(
   int N, Box box, double* g_x, double* g_y, double* g_z, int* g_position_image)

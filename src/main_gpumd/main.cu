@@ -25,6 +25,7 @@
 #include "utilities/read_file.cuh"
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cerrno>
 #include <regex>
 #include <fstream>
@@ -64,6 +65,7 @@ class BatchMeshLog {
   std::set<std::string> summaries;
   std::string summary;
   bool filter_summaries = false;
+  bool concise_models = false;
   bool line_start = true;
 
   static bool summary_line(const std::string& line)
@@ -103,8 +105,22 @@ class BatchMeshLog {
         if (!log.summary.empty() && summary_line(line)) {
           log.summary += line;
           if (line.compare(0, sizeof(summary_end) - 1, summary_end) == 0) {
-            if (log.summaries.insert(log.summary).second &&
-                std::fwrite(log.summary.data(), 1, log.summary.size(), log.destination) != log.summary.size()) return 0;
+            if (log.summaries.insert(log.summary).second) {
+              if (!log.concise_models) {
+                if (std::fwrite(log.summary.data(), 1, log.summary.size(), log.destination) != log.summary.size()) return 0;
+              } else {
+                size_t first = 0;
+                while (first < log.summary.size()) {
+                  const size_t last = log.summary.find('\n', first) + 1;
+                  const std::string part = log.summary.substr(first, last - first);
+                  if (first == 0 || part.find("    radial cutoff = ") == 0 ||
+                      part.find("    angular cutoff = ") == 0 || part.find("    cutoff = ") == 0 ||
+                      part.find("    ANN = ") == 0 || part.find("    total number of parameters = ") == 0)
+                    if (std::fwrite(part.data(), 1, part.size(), log.destination) != part.size()) return 0;
+                  first = last;
+                }
+              }
+            }
             log.summary.clear();
           }
           data += length;
@@ -133,7 +149,8 @@ class BatchMeshLog {
   }
 
 public:
-  explicit BatchMeshLog(bool enabled, bool deduplicate_models) : filter_summaries(deduplicate_models)
+  explicit BatchMeshLog(bool enabled, bool deduplicate_models, bool concise = false)
+    : filter_summaries(deduplicate_models), concise_models(concise)
   {
     if (!enabled) return;
     cookie_io_functions_t io{};
@@ -182,7 +199,7 @@ static std::string batch_output_name(std::string name)
   return name;
 }
 
-struct BatchOutputName { std::string name; int interval; };
+struct BatchOutputName { std::string name; int interval; std::string kind = ""; };
 
 static bool batch_output_names_overlap(const BatchOutputName& left, int left_steps, const BatchOutputName& right, int right_steps)
 {
@@ -340,10 +357,16 @@ static bool execute_structure_batch(const RunInput& input)
   bool thermo_seen = false, restart_seen = false;
   bool velocity_seen = false, pending = false;
   int run_steps = 0;
+  unsigned long long steps_per_trajectory = 0;
   std::string backup_directory;
   std::set<std::string> backup_directories;
   std::vector<std::pair<BatchOutputName, int>> previous_outputs;
   std::vector<BatchOutputName> output_names = {{"model.xyz", 0}, {"restart.xyz", 0}, {"thermo.out", 0}};
+  if (input.contains("compute_proton_hopping")) {
+    output_names.push_back({"proton_hopping.out", 0, ""});
+    output_names.push_back({"proton_events.out", 0, ""});
+  }
+  const size_t reserved_outputs = output_names.size();
   double initial_temperature = 300.0;
   for (const auto& line : input.lines()) {
     if (line.tokens.empty() || &line == command) continue;
@@ -369,13 +392,14 @@ static bool execute_structure_batch(const RunInput& input)
         if (!backup_directories.insert(backup_directory).second)
           PRINT_INPUT_ERROR("Structure batch restart backup directory must differ between runs.");
       }
-    } else if (t[0] == "dump_xyz") {
+    } else if (t[0] == "dump_xyz" || t[0] == "dump_netcdf") {
       if (t.size() < 3 || t[2].empty() || t[2].find_first_of("/\\:") != std::string::npos || t[2].back() == '.' || t[2].back() == ' ')
-        PRINT_INPUT_ERROR("Structure batch dump_xyz requires a filename without a directory.");
+        PRINT_INPUT_ERROR(("Structure batch " + t[0] + " requires a filename without a directory.").c_str());
       const std::string name = batch_output_name(t[2]);
       int interval = 0;
       if (!is_valid_int(t[1], &interval) || interval <= 0) PRINT_INPUT_ERROR("Invalid batch output interval.");
-      output_names.push_back({name, interval});
+      if (t[0] == "dump_netcdf" && name.find('*') != std::string::npos) PRINT_INPUT_ERROR("Structure batch dump_netcdf does not support wildcard filenames.");
+      output_names.push_back({name, interval, t[0]});
     }
     if (t[0] == "potential") {
       ++potentials;
@@ -433,19 +457,22 @@ static bool execute_structure_batch(const RunInput& input)
       if (t.size() != 2 || !is_valid_int(t[1], &run_steps) || run_steps <= 0)
         PRINT_INPUT_ERROR("Invalid batch run length.");
       if (potentials != 1 || ensembles != 1) PRINT_INPUT_ERROR("Structure batch requires a potential and ensemble before each run.");
+      if (steps_per_trajectory > ULLONG_MAX - static_cast<unsigned long long>(run_steps))
+        PRINT_INPUT_ERROR("Structure batch total step count is too large.");
+      steps_per_trajectory += static_cast<unsigned long long>(run_steps);
       if (!backup_directory.empty()) output_names.push_back({backup_directory, 0});
-      for (size_t i = 3; i < output_names.size(); ++i) {
+      for (size_t i = reserved_outputs; i < output_names.size(); ++i) {
         for (size_t j = 0; j < i; ++j)
           if (batch_output_names_overlap(output_names[i], run_steps, output_names[j], run_steps))
             PRINT_INPUT_ERROR(("Conflicting " + command->tokens[0] + " output filenames.").c_str());
         for (const auto& old : previous_outputs)
           if ((output_names[i].name != old.first.name || output_names[i].interval == 0 ||
-               old.first.interval == 0 || output_names[i].name.back() == '*') &&
+               old.first.interval == 0 || output_names[i].kind != old.first.kind || output_names[i].name.back() == '*') &&
               batch_output_names_overlap(output_names[i], run_steps, old.first, old.second))
             PRINT_INPUT_ERROR(("Conflicting " + command->tokens[0] + " output filenames across runs.").c_str());
         previous_outputs.push_back({output_names[i], run_steps});
       }
-      output_names.resize(3);
+      output_names.resize(reserved_outputs);
       backup_directory.clear();
       thermo_seen = restart_seen = false;
       ensembles = 0;
@@ -463,7 +490,7 @@ static bool execute_structure_batch(const RunInput& input)
       chosen_seed = 0;
       if (t.size() == 4 && (t[2] != "seed" || !is_valid_int(t[3], &chosen_seed) || chosen_seed <= 0))
         PRINT_INPUT_ERROR("Invalid batch velocity seed.");
-    } else if (t[0] != "dump_xyz" && t[0] != "dump_thermo" && t[0] != "dump_restart" && t[0] != "kspace") {
+    } else if (t[0] != "dump_xyz" && t[0] != "dump_netcdf" && t[0] != "compute_proton_hopping" && t[0] != "dump_thermo" && t[0] != "dump_restart" && t[0] != "kspace") {
       PRINT_INPUT_ERROR("Command is not supported in this structure batch.");
     }
     lines.push_back(line.raw_line);
@@ -480,15 +507,22 @@ static bool execute_structure_batch(const RunInput& input)
          inputs.size(), std::min(maximum, inputs.size()));
   const unsigned long long base_seed = chosen_seed ? chosen_seed :
     (static_cast<unsigned long long>(std::random_device{}()) << 32) ^ std::random_device{}();
+  StructureBatchProgress progress;
+  progress.name = command->tokens[0];
+  progress.total = static_cast<long double>(steps_per_trajectory) * inputs.size();
+  progress.batches = inputs.size() / maximum + (inputs.size() % maximum != 0);
+  progress.stages = runs;
   for (size_t first = 0; first < inputs.size(); first += maximum) {
     const size_t last = std::min(first + maximum, inputs.size());
+    ++progress.batch;
+    progress.lanes = last - first;
     std::vector<BatchInput> selected;
     std::vector<int> ids;
     for (size_t i = first; i < last; ++i) {
       ids.push_back(static_cast<int>(i));
       selected.push_back(inputs[i]);
     }
-    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures, temperatures, force_native);
+    Run run(batch_input, selected, ids, base_seed, initial_temperature, pressures, temperatures, force_native, &progress);
   }
   return true;
 }
@@ -1181,11 +1215,12 @@ int main(int argc, char* argv[])
   const bool nve_batch = run_input.contains("nve_batch");
 #ifdef GPUMD_WPE_ENABLED
   const bool transport = nve_batch || run_input.contains("hnemd_batch");
-  BatchMeshLog mesh_log(transport || run_input.contains("nvt_batch") ||
-    run_input.contains("npt_batch"), transport);
 #else
-  BatchMeshLog mesh_log(nve_batch, nve_batch);
+  const bool transport = nve_batch;
 #endif
+  const bool structure = run_input.contains("nvt_batch") || run_input.contains("npt_batch") ||
+                         run_input.contains("pimd_batch");
+  BatchMeshLog mesh_log(transport || structure, transport || structure, structure && !transport);
 #endif
   Deposition deposition;
   if (execute_pimd_batch(run_input) || execute_hnemd_batch(run_input) || execute_structure_batch(run_input) || execute_nve_batch(run_input)) {

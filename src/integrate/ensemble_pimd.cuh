@@ -39,7 +39,7 @@ struct PimdBarostatLane { int atoms, beads, components; bool scr, ramp; double s
 class Ensemble_PIMD : public Ensemble
 {
 public:
-  Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& box);
+  Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& box, bool verbose = true);
 
   static int pressure_components(int parameter_count)
   {

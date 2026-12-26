@@ -217,6 +217,10 @@ void Ensemble_NHC::initialize_run(
           const int j = lane * NOSE_HOOVER_CHAIN_LENGTH + i;
           vel[j] = vel_nhc1[i];
           mas[j] = kT * tau * tau * (i == 0 ? DIM * lane_atoms : 1.0);
+#ifndef USE_HIP
+          // CUDA chains use a precomputed rounded reciprocal.
+          mas[j] = 1.0 / mas[j];
+#endif
         }
       }
       batch_vel_nhc_.resize(count);
@@ -297,14 +301,9 @@ static __host__ __device__ double nhc(
     0.235573213359357,
     0.784513610477560};
 
-#if defined(__CUDA_ARCH__) && !defined(USE_HIP)
-  // Device division uses a rounded reciprocal followed by a rounded multiplication.
-  double inv_mass[NOSE_HOOVER_CHAIN_LENGTH];
-  for (int m = 0; m < M; ++m) inv_mass[m] = 1.0 / mas_eta[m];
-#endif
   auto divide_mass = [&](double numerator, int m) {
 #if defined(__CUDA_ARCH__) && !defined(USE_HIP)
-    return __dmul_rn(numerator, inv_mass[m]);
+    return __dmul_rn(numerator, mas_eta[m]);
 #else
     return numerator / mas_eta[m];
 #endif
@@ -453,26 +452,40 @@ static __global__ void gpu_nhc_batch_chains(
   }
 }
 
+static __device__ void nhc_scale_verlet_particle(
+  int i, int n, double factor, double time_step, const double* mass,
+  const double* force, double* position, double* velocity)
+{
+  const double mass_inv = 1.0 / mass[i];
+  const double half = time_step * 0.5;
+  for (int d = 0; d < 3; ++d) {
+    const int index = i + d * n;
+    const double scaled = __dmul_rn(velocity[index], factor);
+    const double acceleration = force[index] * mass_inv;
+    const double v = scaled + acceleration * half;
+    velocity[index] = v;
+    position[index] += v * time_step;
+  }
+}
+
 static __global__ void gpu_nhc_batch_scale_verlet(
   const int n, Box box, HnemdTiles tiles, const double time_step, const double* factors,
   const double* mass, const double* force, double* position, double* velocity)
 {
   const int lane = tiles.lane(blockIdx.x);
   const int i = get_lane_begin(box, lane, n) + (blockIdx.x - tiles.begin(lane)) * blockDim.x + threadIdx.x;
-  if (i < get_lane_end(box, lane, n)) {
-    const double factor = factors[lane];
-    const double mass_inv = 1.0 / mass[i];
-    const double half = time_step * 0.5;
-    for (int d = 0; d < 3; ++d) {
-      const int index = i + d * n;
-      // The scale kernel formerly stored this value before Verlet read it.
-      const double scaled = __dmul_rn(velocity[index], factor);
-      const double acceleration = force[index] * mass_inv;
-      const double v = scaled + acceleration * half;
-      velocity[index] = v;
-      position[index] += v * time_step;
-    }
-  }
+  if (i < get_lane_end(box, lane, n))
+    nhc_scale_verlet_particle(i, n, factors[lane], time_step, mass, force, position, velocity);
+}
+
+static __global__ void gpu_nhc_single_scale_verlet(
+  int n, double time_step, double factor, const double* mass,
+  const double* force, double* position, double* velocity)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    nhc_scale_verlet_particle(i, n, factor, time_step,
+                              mass, force, position, velocity);
 }
 
 void Ensemble_NHC::thermostat_batch(const double time_step, Atom& atom, const Box& box, bool first)
@@ -521,17 +534,23 @@ void Ensemble_NHC::integrate_nvt_nhc_1(
   double dN = (double)DIM * number_of_atoms;
   double dt2 = time_step * 0.5;
 
-  const int M = NOSE_HOOVER_CHAIN_LENGTH;
-  find_thermo(volume, group, mass, potential_per_atom, velocity_per_atom, virial_per_atom, thermo);
+  thermo_.compute(get_number_of_atoms_for_temperature(number_of_atoms, group), volume, mass,
+    potential_per_atom, velocity_per_atom, virial_per_atom, thermo, nullptr, true);
 
   double ek2[1];
   thermo.copy_to_host(ek2, 1);
   ek2[0] *= DIM * number_of_atoms * K_B;
-  double factor = nhc(M, pos_nhc1, vel_nhc1, mas_nhc1, ek2[0], kT, dN, dt2);
-  scale_velocity_global(factor, velocity_per_atom);
-
-  velocity_verlet(
-    true, time_step, group, mass, force_per_atom, position_per_atom, velocity_per_atom);
+  const double factor = nhc(NOSE_HOOVER_CHAIN_LENGTH, nullptr, vel_nhc1, mas_nhc1, ek2[0], kT, dN, dt2);
+  if (fixed_group < 0 && move_group < 0) {
+    gpu_nhc_single_scale_verlet<<<(number_of_atoms + 127) / 128, 128>>>(
+      number_of_atoms, time_step, factor, mass.data(), force_per_atom.data(),
+      position_per_atom.data(), velocity_per_atom.data());
+    GPU_CHECK_KERNEL
+  } else {
+    scale_velocity_global(factor, velocity_per_atom);
+    velocity_verlet(
+      true, time_step, group, mass, force_per_atom, position_per_atom, velocity_per_atom);
+  }
 }
 
 void Ensemble_NHC::integrate_nvt_nhc_2(
@@ -551,17 +570,15 @@ void Ensemble_NHC::integrate_nvt_nhc_2(
   double kT = K_B * temperature;
   double dN = (double)DIM * number_of_atoms;
   double dt2 = time_step * 0.5;
-  const int M = NOSE_HOOVER_CHAIN_LENGTH;
-  double ek2[1];
-
   velocity_verlet(
     false, time_step, group, mass, force_per_atom, position_per_atom, velocity_per_atom);
 
   find_thermo(volume, group, mass, potential_per_atom, velocity_per_atom, virial_per_atom, thermo);
 
+  double ek2[1];
   thermo.copy_to_host(ek2, 1);
   ek2[0] *= DIM * number_of_atoms * K_B;
-  double factor = nhc(M, pos_nhc1, vel_nhc1, mas_nhc1, ek2[0], kT, dN, dt2);
+  const double factor = nhc(NOSE_HOOVER_CHAIN_LENGTH, nullptr, vel_nhc1, mas_nhc1, ek2[0], kT, dN, dt2);
   scale_velocity_global(factor, velocity_per_atom);
 }
 

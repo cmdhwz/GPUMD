@@ -417,7 +417,7 @@ void Integrate::parse_ensemble(
   } else if (
     tokens[1] == "rpmd" || tokens[1] == "trpmd" || tokens[1] == "pimd" ||
     tokens[1] == "pimd_scr") {
-    auto ensemble_pimd = std::make_unique<Ensemble_PIMD>(tokens, box);
+    auto ensemble_pimd = std::make_unique<Ensemble_PIMD>(tokens, box, !pimd_replica_seeded_);
     if (pimd_replica_seeded_) ensemble_pimd->set_replica_seed(pimd_replica_seed_);
     type = ensemble_pimd->type;
     number_of_beads = ensemble_pimd->get_number_of_beads();

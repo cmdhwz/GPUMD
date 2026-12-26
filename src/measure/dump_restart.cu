@@ -74,9 +74,9 @@ void copy_restart_file(const std::string& source, const std::string& destination
 }
 } // namespace
 
-Dump_Restart::Dump_Restart(const std::vector<std::string>& tokens)
+Dump_Restart::Dump_Restart(const std::vector<std::string>& tokens, bool verbose)
 {
-  parse(tokens);
+  parse(tokens, verbose);
   action_name = "dump_restart";
 }
 
@@ -90,7 +90,7 @@ void Dump_Restart::set_output_directory(const std::string& directory)
   }
 }
 
-void Dump_Restart::parse(const std::vector<std::string>& tokens)
+void Dump_Restart::parse(const std::vector<std::string>& tokens, bool verbose)
 {
   const int num_param = tokens.size();
   if (num_param != 2 && num_param != 3) {
@@ -111,8 +111,8 @@ void Dump_Restart::parse(const std::vector<std::string>& tokens)
     backup_directory_ = tokens[2];
   }
   dump_ = true;
-  printf("Dump restart every %d steps.\n", dump_interval_);
-  if (backup_) {
+  if (verbose) printf("Dump restart every %d steps.\n", dump_interval_);
+  if (verbose && backup_) {
     printf("    Save backup files in %s.\n", backup_directory_.c_str());
   }
 }

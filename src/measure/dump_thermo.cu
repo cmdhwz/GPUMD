@@ -27,13 +27,13 @@ Dump thermo data to a file at a given interval.
 #include "utilities/read_file.cuh"
 #include <cstring>
 
-Dump_Thermo::Dump_Thermo(const std::vector<std::string>& tokens)
+Dump_Thermo::Dump_Thermo(const std::vector<std::string>& tokens, bool verbose)
 {
-  parse(tokens);
+  parse(tokens, verbose);
   action_name = "dump_thermo";
 }
 
-void Dump_Thermo::parse(const std::vector<std::string>& tokens)
+void Dump_Thermo::parse(const std::vector<std::string>& tokens, bool verbose)
 {
   const int num_param = tokens.size();
   if (num_param != 2) {
@@ -45,7 +45,7 @@ void Dump_Thermo::parse(const std::vector<std::string>& tokens)
   if (dump_interval_ <= 0) {
     PRINT_INPUT_ERROR("thermo dump interval should > 0.");
   }
-  printf("Dump thermo every %d steps.\n", dump_interval_);
+  if (verbose) printf("Dump thermo every %d steps.\n", dump_interval_);
 }
 
 static void write_thermo_values(

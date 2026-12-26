@@ -28,7 +28,7 @@ static void allocate_small_box_neighbors(Buffers& data, size_t atoms, const Box&
     if (candidates < capacity) capacity = candidates;
   }
   const size_t slots = atoms * capacity;
-  if (data.NN_radial.size() == atoms && data.NL_radial.size() == slots) return;
+  if (data.NN_radial.size() == atoms && data.NL_radial.size() == slots && data.NL_angular.size() == slots) return;
   if (box.batch_mode) {
     const size_t bytes = 2 * atoms * sizeof(int) + slots * (2 * sizeof(int) + 6 * sizeof(float));
     printf("Small-box neighbor storage for %d trajectories: %.1f MiB.\n",
