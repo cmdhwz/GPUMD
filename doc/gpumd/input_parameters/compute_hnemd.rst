@@ -108,8 +108,39 @@ single-direction trajectories per queue. Explicit ``wpe`` groups compatible
 cells, periodic boundaries, atom counts and ordered species. For ordinary NEP,
 padding has no thermostat or output. qNEP evaluates each real trajectory
 sequentially with a separate WPE instance, including the NVT warmup queue.
+For plain ``nep4_charge1`` and ``nep4_charge2``, setting
+``GPUMD_WPE_QNEP_QUEUE=1`` opts compatible NVT warmup and HNEMD production batches into a
+shared WPE force queue. A modern WPE library with qNEP queue support is
+required; older builds without that support reject it. Odd counts use a padding lane without a
+thermostat or output.
 Use ``native`` for a mixed batch without this
 queue restriction.
+
+Restart replicas
+----------------
+
+To start three driven directions directly from each saved state, use::
+
+   hnemd_batch 3 restart_backups replicas native
+   potential nep.txt
+   time_step 0.1
+   ensemble nvt_nhc 300 300 100
+   compute_hnemd 10 0.0001 0 0
+   run 1000
+
+The first command selects all ``.xyz`` files in the directory in sorted
+order. Every file must contain velocities; no equilibration is performed.
+The count limits the number of restart states per wave, each producing three
+trajectories. Use ``wpe`` instead of ``native`` to select WPE, whose queue
+limit also applies. Files are grouped by matching atom count, cell, PBC,
+ordered species, masses, charges and group labels. For ``a.xyz`` the results
+are ``restart_backups/a/kappa_x.out``, ``kappa_y.out`` and ``kappa_z.out``;
+SHC and current-term files use the same directory. Existing files with these
+names are appended to on reruns.
+
+Native multi-structure warmup batches are also grouped by atom count, cell
+and PBC before waves are formed. Species order does not restrict native
+warmup groups. Explicit WPE batches retain ordered-species grouping.
 
 Full energy current and separate responses
 ------------------------------------------

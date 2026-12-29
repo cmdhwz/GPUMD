@@ -3,7 +3,7 @@
 :attr:`pimd_batch`
 ==================
 
-Run independent ring polymers on one GPU with GPUMD or GPUMD-WPE and a NEP4 or DeePMD model.
+Run independent ring polymers on one GPU with GPUMD or GPUMD-WPE and a NEP4, qNEP1/2 or DeePMD model.
 The first command selects the maximum number of simultaneous trajectories and
 the input directory. Each immediate subdirectory containing ``model.xyz``
 supplies one trajectory. A multi-frame XYZ input is also supported; its
@@ -58,6 +58,26 @@ For finite-cutoff ``nep4`` or ``nep4_zbl``, use only
 frame for each trajectory/bead pair. Each frame uses its parent ring's current
 cell for periodic images. During a pressure run GPUMD refreshes the host cell
 geometry before the next native neighbor calculation.
+
+For plain ``nep4_charge1`` and ``nep4_charge2``, use ``potential <nep-file>``
+and optionally ``kspace ewald`` or ``kspace pppm [spacing]``. The native
+packed qNEP backend is the default even in a WPE build. Each bead uses its
+own cell and electrostatics, including during pressure-controlled runs.
+Optionally, ``pimd_force_batch <frames>`` limits the
+number of bead frames evaluated at once by native qNEP1/2. It requires fixed,
+identical cells and atom types within each group. All frames are evaluated
+before the second integration step. The default evaluates the entire group.
+Predicted charge and BEC output in ``dump_xyz`` is unavailable in this mode.
+The kspace command must also match when continuing a checkpoint.
+
+In a WPE build, ``pimd_batch <width> <source> wpe`` explicitly selects the
+experimental shared qNEP queue. Each group requires identical atom types and
+ordering and identical, fully periodic orthogonal fixed cells; eco and
+pressure control are unsupported. Up to 128 bead frames are submitted per
+group; larger requests are split into waves. Different bead counts are allowed.
+The opt-in and kspace settings are part of the continuation protocol. The
+shared queue requires a WPE library built with qNEP queue support.
+For older libraries or heterogeneous cells, omit ``wpe`` to use native qNEP.
 
 For DeePMD, use ``potential <settings-file> <model.pt2>`` in a DeePMD-enabled
 build. The first line of the settings file is ``dp <number of types> <symbols...>``

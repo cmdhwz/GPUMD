@@ -20,6 +20,7 @@ class Box
 public:
   bool native_force_batch = false;          // native fixed-cell trajectory batch
   bool batch_mode = false;         // also true for a one-trajectory tail batch
+  bool single_fixed_cell_md = false; // Kernel selection only, retain ordinary MD outputs.
   bool hnemd_batch = false;
   bool npt_batch = false; // each physical lane owns a changing cell
   int batch_count = 1;             // equal-sized trajectories sharing this cell geometry

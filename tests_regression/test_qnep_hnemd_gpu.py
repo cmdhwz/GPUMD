@@ -31,7 +31,10 @@ def water():
     return "\n".join(lines) + "\n"
 
 
-def compact_model(path):
+def compact_model(path, n_max=6):
+    assert n_max in (6, 8)
+    # Insert zero channels between active ones so the last channel stays nonzero.
+    pad = (n_max - 4) // 2
     lines = [line.strip() for line in MODEL.read_text(encoding="utf-8").splitlines()]
     assert lines[:6] == ["nep4_charge1 2 H O", "cutoff 4 4 39 39", "n_max 4 4",
                          "basis_size 8 8", "l_max 4 2 0", "ANN 30 0"]
@@ -44,7 +47,7 @@ def compact_model(path):
             row = values[offset:offset + 30]
             for group in range(6):
                 chunk = row[group * 5:group * 5 + 5]
-                result.extend(chunk[:1] + ["0"] + chunk[1:3] + ["0"] + chunk[3:])
+                result.extend(chunk[:1] + ["0"] * pad + chunk[1:3] + ["0"] * pad + chunk[3:])
             offset += 30
         result.extend(values[offset:offset + 90])
         offset += 90
@@ -52,13 +55,14 @@ def compact_model(path):
     offset += 2
     for _ in range(2):
         coeff = values[offset:offset + 180]
-        result.extend(coeff[:36] + ["0"] * 36 + coeff[36:108] + ["0"] * 36 + coeff[108:])
+        zeros = ["0"] * (36 * pad)
+        result.extend(coeff[:36] + zeros + coeff[36:108] + zeros + coeff[108:])
         offset += 180
     for group in range(6):
         chunk = values[offset + group * 5:offset + group * 5 + 5]
-        result.extend(chunk[:1] + ["1"] + chunk[1:3] + ["1"] + chunk[3:])
+        result.extend(chunk[:1] + ["1"] * pad + chunk[1:3] + ["1"] * pad + chunk[3:])
     assert offset + 30 == len(values)
-    lines[2] = "n_max 6 6"
+    lines[2] = f"n_max {n_max} {n_max}"
     path.write_text("\n".join(lines[:6] + result) + "\n", encoding="utf-8")
 
 
@@ -113,11 +117,23 @@ def main():
         run(executable, batch, None, args.wpe)
         assert sorted(p.name for p in batch.glob("kappa_*.out")) == ["kappa_x.out", "kappa_y.out", "kappa_z.out"]
         if not args.wpe:
-            compact = root / "compact"
-            compact_file = root / "compact_nep.txt"
-            compact_model(compact_file)
-            run(executable, compact, None, False, compact_file)
-            assert sorted(p.name for p in compact.glob("kappa_*.out")) == ["kappa_x.out", "kappa_y.out", "kappa_z.out"]
+            compacts = []
+            for n_max in (6, 8):
+                compact = root / f"compact{n_max}"
+                compact_file = root / f"compact{n_max}_nep.txt"
+                compact_model(compact_file, n_max)
+                run(executable, compact, None, False, compact_file)
+                assert sorted(p.name for p in compact.glob("kappa_*.out")) == ["kappa_x.out", "kappa_y.out", "kappa_z.out"]
+                compacts.append(compact)
+                for axis in "xyz":
+                    single_compact = root / f"compact{n_max}_{axis}"
+                    run(executable, single_compact, axis, False, compact_file)
+                    reference = rows(single_compact / "kappa.out")
+                    actual = rows(compact / f"kappa_{axis}.out")
+                    for col in range(5):
+                        scale = max(1e-8, *(abs(row[col]) for row in reference), *(abs(row[col]) for row in actual))
+                        for a, b in zip(reference, actual):
+                            assert abs(a[col] - b[col]) <= 5e-4 * scale + 1e-8
             compact_terms = root / "compact_terms"
             run(executable, compact_terms, None, False, compact_file, terms=True)
             assert sorted(p.name for p in compact_terms.glob("kappa_*.out")) == [
@@ -137,7 +153,7 @@ def main():
             ref = rows(single / "kappa.out")
             outputs = [batch / f"kappa_{axis}.out"]
             if not args.wpe:
-                outputs.append(compact / f"kappa_{axis}.out")
+                outputs.extend(compact / f"kappa_{axis}.out" for compact in compacts)
             for output in outputs:
                 actual = rows(output)
                 for col in range(5):

@@ -37,6 +37,11 @@ The following tables provide an overview of the different keywords.
 A complete list can also be found :ref:`here <gpumd_input_parameters>`.
 The last two columns indicate whether the command is executed immediately (*Exec.*) and whether it is propagated from one ``run`` command to the next (*Prop.*).
 
+.. toctree::
+   :hidden:
+
+   ../input_parameters/restrain_oh
+
 Simulation setup
 ================
 
@@ -105,6 +110,10 @@ Simulation setup
      - Add spring interactions to selected atom groups
      - No
      - No
+   * - :ref:`restrain_oh <kw_restrain_oh>`
+     - Add a fixed-pair O--H flat-bottom wall
+     - Yes
+     - Yes
    * - :ref:`deposit <kw_deposit>`
      - Add atoms periodically during a deposition run
      - No

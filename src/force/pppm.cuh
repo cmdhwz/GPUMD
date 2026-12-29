@@ -66,12 +66,14 @@ private:
   GPU_Vector<gpufftComplex> mesh;
   GPU_Vector<gpufftComplex> mesh_fields;
   gpufftHandle plan_fields;
+  int plan_mesh_[3] = {};
+  bool hnemd_plan_mode = false;
   int batch_count = 1;
   gpufftHandle plan;
   bool plan_initialized = false;
   bool plan_virial_initialized = false;
   void destroy_plans();
-  void allocate_memory(const bool batch_mode);
+  void allocate_memory(const bool batch_mode, const bool hnemd_mode);
   void find_para(const int N, const Box& box);
   void print_mesh(const int N1, const int N2, const Box& box, const GPU_Vector<float>& charge);
 

@@ -84,6 +84,10 @@ void run(const char* model, bool charged, double cutoff, int lane_count, unsigne
     lanes.emplace_back(new Frame(atoms));
   }
   Frame batch(lane_count*atoms);
+  Frame optimized(atoms);
+  Box md_box = make_box();
+  md_box.single_fixed_cell_md = true;
+  auto md_model = make_potential(model, charged, atoms);
   const std::vector<int> t = charged ? std::vector<int>{0, 1, 0} : std::vector<int>{0, 0, 0};
   std::vector<int> bt(lane_count*atoms);
   for (int lane = 0; lane < lane_count; ++lane)
@@ -127,6 +131,13 @@ void run(const char* model, bool charged, double cutoff, int lane_count, unsigne
     }
     for (int lane = 0; lane < lane_count; ++lane) {
       evaluate(*singles[lane], single_box[lane], *lanes[lane], t, lp[lane], lv[lane]);
+      if (lane == 0) {
+        evaluate(*md_model, md_box, optimized, t, lp[lane], lv[lane]);
+        compare("single force", optimized.force, lanes[lane]->force, 3, 0, 1, stage);
+        compare("single potential", optimized.pe, lanes[lane]->pe, 1, 0, 1, stage);
+        compare("single virial", optimized.virial, lanes[lane]->virial, 9, 0, 1, stage);
+        compare("single heat", optimized.heat, lanes[lane]->heat, 5, 0, 1, stage);
+      }
       compare("force", batch.force, lanes[lane]->force, 3, lane, lane_count, stage);
       if (batch_box.batch_sample_virial || batch_box.batch_report_energy)
         compare("potential", batch.pe, lanes[lane]->pe, 1, lane, lane_count, stage);
@@ -150,6 +161,7 @@ int main(int argc, char** argv)
   const std::string q1 = root + "/tests_pytest/fixtures/models/qnep_mode1_water.txt";
   const std::string q2 = root + "/tests_pytest/fixtures/models/qnep_mode2_water.txt";
   const std::string nep = root + "/potentials/nep/Si_2022_NEP4_3body.txt";
+  run((root + "/potentials/nep/Si_2022_NEP4_4body.txt").c_str(), false, 5.0, 1, 1);
   for (const auto& scenario : std::vector<std::pair<int, unsigned>>{{2, 1}, {2, 2}, {3, 5}, {3, 7}}) {
     run(q1.c_str(), true, 4.0, scenario.first, scenario.second);
     run(q2.c_str(), true, 6.0, scenario.first, scenario.second);

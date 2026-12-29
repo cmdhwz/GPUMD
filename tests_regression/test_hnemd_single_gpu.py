@@ -76,7 +76,11 @@ def run(executable, work, names, wpe, terms, changed=False):
     if result.returncode:
         raise AssertionError(f"GPUMD failed in {work}:\n{result.stdout}")
     if len(names) == len(CASES):
-        assert result.stdout.count("3 equilibrated structures, 3 driven trajectories") == 2
+        sizes = [3, 3] if wpe else [3, 1, 2]
+        backend = "wpe" if wpe else "native"
+        assert [line for line in result.stdout.splitlines() if "equilibrated structures" in line] == [
+            f"hnemd_batch: {size} equilibrated structures, {size} driven trajectories; force backend: {backend}."
+            for size in sizes]
     for name in names:
         thermo = (work / name / "thermo.out").read_text(encoding="utf-8").splitlines()
         rows = [line for line in thermo if line.strip() and not line.lstrip().startswith("#")]

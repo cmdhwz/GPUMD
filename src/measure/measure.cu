@@ -555,6 +555,9 @@ void Measure::pre_run(
       box,
       force);
   }
+  const auto ensemble = integrate.get_type();
+  box.single_fixed_cell_md = !box.batch_mode && !has_deform &&
+    (ensemble == EnsembleType::NVE || is_standard_nvt(ensemble));
   if (hnemd_terms != -1 && !has_hnemd)
     PRINT_INPUT_ERROR("hnemd_terms requires compute_hnemd in the same run.");
 }
@@ -592,6 +595,7 @@ void Measure::post_run(
   }
 
   actions_.clear();
+  box.single_fixed_cell_md = false;
   hnemd_terms = -1;
 }
 

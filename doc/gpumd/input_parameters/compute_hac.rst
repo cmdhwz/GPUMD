@@ -18,6 +18,12 @@ The first parameter is the sampling interval for the heat current data.
 The second parameter is the maximum correlations steps. 
 The third parameter for is the output interval of the :term:`HAC` and :term:`RTC` data.
 
+For long CUDA runs, HAC correlations use a double-precision FFT when at least
+4096 frames and 1024 correlation steps are requested and sufficient bounded
+workspace is available. Short series, HIP builds, limited memory and
+``hac_terms on`` use direct correlation.
+Both calculate the same correlations and retain the same output format.
+
 Examples
 --------
 

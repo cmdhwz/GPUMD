@@ -33,6 +33,7 @@ with many-body potentials, Phys. Rev. B 99, 064308 (2019).
 
 const int BLOCK_SIZE_SHC = 128;
 const int SHC_ORIGIN_BLOCK = 32;
+const int SHC_DIRECT_ORIGINS = 4;
 
 struct SHC::LaneGroup {
   int interval, nc, size, origins = 0, pending = 0, last = 0, frames, block, shift;
@@ -83,7 +84,8 @@ void SHC::pre_run(
     }
   }
 
-  const size_t history_size = size_t(group_size) * Nc;
+  const int frames = group_id == -1 ? Nc : Nc + SHC_DIRECT_ORIGINS - 1;
+  const size_t history_size = size_t(group_size) * frames;
   vx.resize(history_size);
   vy.resize(history_size);
   vz.resize(history_size);
@@ -116,30 +118,11 @@ static __global__ void gpu_copy_all_shc(
   }
 }
 
-static __global__ void gpu_find_k_pair(
-  int n, int nc, int current,
-  const double* sx, const double* sy, const double* sz,
-  const double* vx, const double* vy, const double* vz,
-  double* kin, double* kon, double* kip, double* kop)
+static __device__ void reduce_shc_pair(
+  double a, double b, double c, double d, double* kin, double* kon, double* kip, double* kop)
 {
   const int tid = threadIdx.x;
-  const int frame = blockIdx.x;
-  const int lane = blockIdx.y;
-  const size_t base = size_t(lane) * n * nc;
-  sx += base; sy += base; sz += base;
-  vx += base; vy += base; vz += base;
-  kin += size_t(lane) * nc; kon += size_t(lane) * nc;
-  kip += size_t(lane) * nc; kop += size_t(lane) * nc;
-  const size_t now = size_t(current) * n;
-  const size_t past = size_t(frame) * n;
   __shared__ double sums[4][BLOCK_SIZE_SHC];
-  double a = 0.0, b = 0.0, c = 0.0, d = 0.0;
-  for (int i = tid; i < n; i += BLOCK_SIZE_SHC) {
-    a += sx[now+i] * vx[past+i] + sy[now+i] * vy[past+i];
-    b += sz[now+i] * vz[past+i];
-    c += vx[now+i] * sx[past+i] + vy[now+i] * sy[past+i];
-    d += vz[now+i] * sz[past+i];
-  }
   sums[0][tid] = a; sums[1][tid] = b;
   sums[2][tid] = c; sums[3][tid] = d;
   __syncthreads();
@@ -164,9 +147,41 @@ static __global__ void gpu_find_k_pair(
   }
 #endif
   if (tid == 0) {
-    const int lag = current >= frame ? current - frame : current + gridDim.x - frame;
+    const size_t lag = size_t(blockIdx.y) * gridDim.x + blockIdx.x;
     kin[lag] += sums[0][0]; kon[lag] += sums[1][0];
     kip[lag] += sums[2][0]; kop[lag] += sums[3][0];
+  }
+}
+
+// Neighboring lags reuse the same history frames. Keep the original FP64 reduction
+// tree for each origin and add the results in chronological order.
+template<int Origins = 1>
+static __global__ void gpu_find_k_pair(
+  int n, int frames, int current,
+  const double* sx, const double* sy, const double* sz,
+  const double* vx, const double* vy, const double* vz,
+  double* kin, double* kon, double* kip, double* kop)
+{
+  const size_t base = size_t(blockIdx.y) * n * frames;
+  double a[Origins] = {}, b[Origins] = {}, c[Origins] = {}, d[Origins] = {};
+  for (int i = threadIdx.x; i < n; i += BLOCK_SIZE_SHC) {
+    #pragma unroll
+    for (int j = 0; j < Origins; ++j) {
+      int t = current - (Origins - 1) + j;
+      if (t < 0) t += frames;
+      const int f = t - int(blockIdx.x);
+      const size_t now = base + size_t(t) * n + i;
+      const size_t past = base + size_t(f < 0 ? f + frames : f) * n + i;
+      a[j] += sx[now] * vx[past] + sy[now] * vy[past];
+      b[j] += sz[now] * vz[past];
+      c[j] += vx[now] * sx[past] + vy[now] * sy[past];
+      d[j] += vz[now] * sz[past];
+    }
+  }
+  #pragma unroll
+  for (int j = 0; j < Origins; ++j) {
+    if (j) __syncthreads();
+    reduce_shc_pair(a[j], b[j], c[j], d[j], kin, kon, kip, kop);
   }
 }
 
@@ -438,10 +453,23 @@ void SHC::post_run_lanes(Atom& atom, Box& box, double time_step)
     g.kop.copy_to_host(kop.data());
     const double scalar = 1000.0 / TIME_UNIT_CONVERSION / g.origins;
     const double dt = time_step * g.interval * TIME_UNIT_CONVERSION / 1000.0;
+    // Reuse the cosine grid across directions with the same sampling and spectrum.
+    // Bound host storage for unusually dense frequency grids.
+    const auto& grid = g.settings.front();
+    std::vector<double> cosines;
+    if (count > 1 && grid.num_omega > 0 && size_t(grid.num_omega) * g.nc <= 1024 * 1024) {
+      const double dw = grid.max_omega / grid.num_omega;
+      cosines.resize(size_t(grid.num_omega) * g.nc);
+      for (int w = 0; w < grid.num_omega; ++w)
+        for (int lag = 1; lag < g.nc; ++lag)
+          cosines[size_t(w) * g.nc + lag] = cos((w + 1) * dw * lag * dt);
+    }
     for (size_t j = 0; j < count; ++j) {
       const int lane = g.lanes[j];
       const auto& cfg = g.settings[j];
       const double dw = cfg.num_omega ? cfg.max_omega / cfg.num_omega : 0.0;
+      const bool cached = !cosines.empty() && cfg.num_omega == grid.num_omega &&
+                          cfg.max_omega == grid.max_omega;
       std::vector<double> ki(2 * g.nc - 1), ko(2 * g.nc - 1);
       for (int lag = 0; lag < g.nc; ++lag) {
         const size_t at = j * g.nc + lag;
@@ -470,7 +498,7 @@ void SHC::post_run_lanes(Atom& atom, Box& box, double time_step)
         double si = ki[g.nc - 1];
         double so = ko[g.nc - 1];
         for (int lag = 1; lag < g.nc; ++lag) {
-          const double c = cos((w + 1) * dw * lag * dt);
+          const double c = cached ? cosines[size_t(w) * g.nc + lag] : cos((w + 1) * dw * lag * dt);
           si += (ki[g.nc - 1 - lag] + ki[g.nc - 1 + lag]) * c;
           so += (ko[g.nc - 1 - lag] + ko[g.nc - 1 + lag]) * c;
         }
@@ -543,7 +571,8 @@ void SHC::end_of_step(
     return;
   }
   int sample_step = step / sample_interval; // 0, 1, ..., Nc-1, Nc, Nc+1, ...
-  int correlation_step = sample_step % Nc;  // 0, 1, ..., Nc-1, 0, 1, ...
+  const int frames = group_id == -1 ? Nc : Nc + SHC_DIRECT_ORIGINS - 1;
+  const int correlation_step = sample_step % frames;
   const size_t offset = size_t(correlation_step) * group_size;
 
   const int N = atom.number_of_atoms;
@@ -621,9 +650,17 @@ void SHC::end_of_step(
           ki_positive.data() + Nc * n, ko_positive.data() + Nc * n);
         GPU_CHECK_KERNEL
       }
+    } else if (num_time_origins <=
+               (number_of_steps / sample_interval - Nc + 1) / SHC_DIRECT_ORIGINS * SHC_DIRECT_ORIGINS) {
+      if (num_time_origins % SHC_DIRECT_ORIGINS) return;
+      gpu_find_k_pair<SHC_DIRECT_ORIGINS><<<Nc, BLOCK_SIZE_SHC>>>(
+        group_size, frames, correlation_step,
+        sx.data(), sy.data(), sz.data(), vx.data(), vy.data(), vz.data(),
+        ki_negative.data(), ko_negative.data(), ki_positive.data(), ko_positive.data());
+      GPU_CHECK_KERNEL
     } else {
       gpu_find_k_pair<<<Nc, BLOCK_SIZE_SHC>>>(
-        group_size, Nc, correlation_step,
+        group_size, frames, correlation_step,
         sx.data(), sy.data(), sz.data(), vx.data(), vy.data(), vz.data(),
         ki_negative.data(), ko_negative.data(), ki_positive.data(), ko_positive.data());
       GPU_CHECK_KERNEL
@@ -659,6 +696,7 @@ void SHC::average_k()
 
 void SHC::find_shc(const double dt_in_ps, const double d_omega)
 {
+  std::vector<double> cosines(Nc);
   for (int n = group_id == -1 ? 1 : 0; n < group_num; ++n) {
     const int offset_k = (Nc * 2 - 1) * n;
     for (int nc = 0; nc < Nc * 2 - 1; ++nc) {
@@ -669,9 +707,10 @@ void SHC::find_shc(const double dt_in_ps, const double d_omega)
     const size_t offset_s = size_t(num_omega) * n;
     for (int nw = 0; nw < num_omega; ++nw) {
       const double omega = (nw + 1) * d_omega;
+      for (int lag = 0; lag < Nc; ++lag)
+        cosines[lag] = cos(omega * (lag * dt_in_ps));
       for (int nc = 0; nc < Nc * 2 - 1; nc++) {
-        const double t_in_ps = (nc + 1 - Nc) * dt_in_ps;
-        const double cos_factor = cos(omega * t_in_ps);
+        const double cos_factor = cosines[std::abs(nc + 1 - Nc)];
         shc_i[nw + offset_s] += ki[nc + offset_k] * cos_factor;
         shc_o[nw + offset_s] += ko[nc + offset_k] * cos_factor;
       }

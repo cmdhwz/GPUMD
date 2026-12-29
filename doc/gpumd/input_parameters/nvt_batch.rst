@@ -16,6 +16,38 @@ Use this command on the first effective line of ``run.in`` in either standard
   dump_restart 20000
   run 20000
 
+For example, successive NVT and NVE runs can each monitor proton hopping::
+
+  nvt_batch 32 structures.xyz
+  potential nep.txt
+  time_step 0.25
+  ensemble nvt_lan 300 300 100
+  compute_proton_hopping 50 1.15 0.10 100
+  run 100000
+  ensemble nvt_lan 300 300 100
+  compute_proton_hopping 50 1.15 0.10 100
+  run 100000
+  ensemble nve
+  compute_proton_hopping 50 1.15 0.10 100
+  compute_hac 10 1000 10
+  hac_terms on
+  run 100000
+
+Hopping state and counters reset for each run; output files receive a new
+segment. Choose hopping thresholds and sampling intervals for the system.
+Append ``detail`` or ``detail geometry`` for candidate segments and optional
+event geometry. A fixed positive time step is required. See
+:ref:`kw_npt_batch` for file formats, segment metadata and replay limitations.
+
+After one or more NVT runs, an optional final NVE run continues each lane from
+its current positions and velocities.
+
+``compute_hac`` and ``hac_terms`` are optional; HAC output is written as
+``hac.out`` and, when enabled, ``hac_terms.out`` in each case directory.
+Existing HAC output files are overwritten. Each
+lane uses its final NVT target temperature for the conductivity normalization.
+The NVE stage must be last and is unavailable under ``npt_batch``.
+
 For mixed NVT/NPT stages and per-case ``batch_temperature`` ramps, see
 :ref:`kw_npt_batch`.
 

@@ -54,6 +54,20 @@ static __device__ void apply_mic_small_box(
   z12 = ebox.h[6] * sx12 + ebox.h[7] * sy12 + ebox.h[8] * sz12;
 }
 
+static __device__ __forceinline__ void small_box_image_bounds(
+  bool enabled, int cells, float length, double delta, float cutoff, int& begin, int& end)
+{
+  begin = 0;
+  end = cells;
+  if (!enabled || cells != 2 || length <= cutoff || fabs(delta) > length) return;
+  const double distance = fabs(delta);
+  // Keep borderline images when coordinate and MIC rounding differ.
+  const float guard = 1.0e-5f * length;
+  if (distance > cutoff + guard) begin = 1;
+  if (distance < length - cutoff - guard) end = 1;
+}
+
+template <bool SingleImage>
 static __global__ void find_neighbor_list_small_box(
   NEP_Charge::ParaMB paramb,
   const int N,
@@ -62,6 +76,7 @@ static __global__ void find_neighbor_list_small_box(
   const Box box,
   const NEP_Charge::ExpandedBox ebox,
   const int capacity,
+  int* overflow,
   const int* g_type,
   const double* __restrict__ g_x,
   const double* __restrict__ g_y,
@@ -76,7 +91,9 @@ static __global__ void find_neighbor_list_small_box(
   float* g_x12_angular,
   float* g_y12_angular,
   float* g_z12_angular,
-  const NEP_Charge::ExpandedBox* batch_eboxes = nullptr)
+  const NEP_Charge::ExpandedBox* batch_eboxes = nullptr,
+  const int* candidate_NN = nullptr,
+  const int* candidate_NL = nullptr)
 {
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
@@ -90,14 +107,28 @@ static __global__ void find_neighbor_list_small_box(
     const NEP_Charge::ExpandedBox& atom_ebox = batch_eboxes ? batch_eboxes[lane] : ebox;
     const int lane_begin = get_lane_begin(box, lane, N);
     const int lane_end = get_lane_end(box, lane, N);
-    for (int n2 = max(N1, lane_begin); n2 < min(N2, lane_end); ++n2) {
-      for (int ia = 0; ia < atom_ebox.num_cells[0]; ++ia) {
-        for (int ib = 0; ib < atom_ebox.num_cells[1]; ++ib) {
-          for (int ic = 0; ic < atom_ebox.num_cells[2]; ++ic) {
-
-
-
-
+    const int begin = max(N1, lane_begin), end = min(N2, lane_end);
+    const bool use_candidates = candidate_NN && candidate_lane_enabled(box, n1, N) && candidate_NN[n1] >= 0;
+    const int count = use_candidates ? candidate_NN[n1] : end - begin;
+    for (int i = 0; i < count; ++i) {
+      const int n2 = use_candidates ? candidate_NL[static_cast<size_t>(N) * i + n1] : begin + i;
+      if (n2 < begin || n2 >= end) continue;
+      int begin_x = 0, end_x = 1, begin_y = 0, end_y = 1, begin_z = 0, end_z = 1;
+      if (!SingleImage) {
+        const float cutoff = max(paramb.rc_radial, paramb.rc_angular);
+        small_box_image_bounds(atom_box.is_orthogonal && fabs(x1) <= 1024.0 * atom_box.float_h[0] &&
+          fabs(g_x[n2]) <= 1024.0 * atom_box.float_h[0], atom_ebox.num_cells[0],
+          atom_box.float_h[0], g_x[n2] - x1, cutoff, begin_x, end_x);
+        small_box_image_bounds(atom_box.is_orthogonal && fabs(y1) <= 1024.0 * atom_box.float_h[4] &&
+          fabs(g_y[n2]) <= 1024.0 * atom_box.float_h[4], atom_ebox.num_cells[1],
+          atom_box.float_h[4], g_y[n2] - y1, cutoff, begin_y, end_y);
+        small_box_image_bounds(atom_box.is_orthogonal && fabs(z1) <= 1024.0 * atom_box.float_h[8] &&
+          fabs(g_z[n2]) <= 1024.0 * atom_box.float_h[8], atom_ebox.num_cells[2],
+          atom_box.float_h[8], g_z[n2] - z1, cutoff, begin_z, end_z);
+      }
+      for (int ia = begin_x; ia < end_x; ++ia) {
+        for (int ib = begin_y; ib < end_y; ++ib) {
+          for (int ic = begin_z; ic < end_z; ++ic) {
             if (ia == 0 && ib == 0 && ic == 0 && n1 == n2) {
               continue; // exclude self
             }
@@ -119,25 +150,31 @@ static __global__ void find_neighbor_list_small_box(
             float rc_angular = paramb.rc_angular;
 
             if (distance_square < rc_radial * rc_radial) {
-              check_neighbor_capacity(count_radial, capacity);
-              g_NL_radial[static_cast<size_t>(count_radial) * N + n1] = n2;
-              g_x12_radial[static_cast<size_t>(count_radial) * N + n1] = x12;
-              g_y12_radial[static_cast<size_t>(count_radial) * N + n1] = y12;
-              g_z12_radial[static_cast<size_t>(count_radial) * N + n1] = z12;
+              if (batch_eboxes) check_neighbor_capacity(count_radial, 2000);
+              if (count_radial < capacity) {
+                g_NL_radial[static_cast<size_t>(count_radial) * N + n1] = n2;
+                g_x12_radial[static_cast<size_t>(count_radial) * N + n1] = x12;
+                g_y12_radial[static_cast<size_t>(count_radial) * N + n1] = y12;
+                g_z12_radial[static_cast<size_t>(count_radial) * N + n1] = z12;
+              } else if (!overflow) check_neighbor_capacity(count_radial, capacity);
               count_radial++;
             }
             if (distance_square < rc_angular * rc_angular) {
-              check_neighbor_capacity(count_angular, capacity);
-              g_NL_angular[static_cast<size_t>(count_angular) * N + n1] = n2;
-              g_x12_angular[static_cast<size_t>(count_angular) * N + n1] = x12;
-              g_y12_angular[static_cast<size_t>(count_angular) * N + n1] = y12;
-              g_z12_angular[static_cast<size_t>(count_angular) * N + n1] = z12;
+              if (batch_eboxes) check_neighbor_capacity(count_angular, 2000);
+              if (count_angular < capacity) {
+                g_NL_angular[static_cast<size_t>(count_angular) * N + n1] = n2;
+                g_x12_angular[static_cast<size_t>(count_angular) * N + n1] = x12;
+                g_y12_angular[static_cast<size_t>(count_angular) * N + n1] = y12;
+                g_z12_angular[static_cast<size_t>(count_angular) * N + n1] = z12;
+              } else if (!overflow) check_neighbor_capacity(count_angular, capacity);
               count_angular++;
             }
           }
         }
       }
     }
+    if (overflow && max(count_radial, count_angular) > capacity)
+      atomicMax(overflow, max(count_radial, count_angular));
     g_NN_radial[n1] = count_radial;
     g_NN_angular[n1] = count_angular;
   }

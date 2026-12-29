@@ -28,6 +28,7 @@
 #include <vector>
 
 class RunInput;
+class OhWall;
 
 // The WPE PIMD interface accepts at most this many bindings per force queue.
 constexpr int WPE_MAX_QUEUE_LANES = 128;
@@ -74,7 +75,8 @@ public:
     GPU_Vector<double>& virial_per_atom,
     GPU_Vector<double>& velocity_per_atom,
     GPU_Vector<double>& mass_per_atom,
-    int* position_image = nullptr);
+    int* position_image = nullptr,
+    OhWall* oh_wall = nullptr);
 
   // Zeroes the given arrays and evaluates one potential alone into them. The positions and the
   // float box are read as they are.
@@ -91,7 +93,7 @@ public:
 #ifdef GPUMD_WPE_ENABLED
   void wpe_process_command(
     const std::vector<std::string>& tokens,
-    int current_number_of_atoms, const Box& box);
+    int current_number_of_atoms, const Box& box, bool qnep_hopping = false);
   void set_nve_batch_native(bool enabled) { use_native_batch_ = enabled; }
   void set_wpe_batch_check_interval(unsigned long long interval)
   {

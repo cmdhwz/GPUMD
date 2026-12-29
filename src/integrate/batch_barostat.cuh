@@ -55,4 +55,8 @@ static __device__ void update_batch_cell(
   box.cpu_h[15]=(next[3]*next[7]-next[4]*next[6])/det; box.cpu_h[16]=(next[1]*next[6]-next[0]*next[7])/det; box.cpu_h[17]=(next[0]*next[4]-next[1]*next[3])/det;
   box.is_orthogonal = next[1] == 0 && next[2] == 0 && next[3] == 0 && next[5] == 0 && next[6] == 0 && next[7] == 0;
   for (int i = 0; i < 18; ++i) box.float_h[i] = box.cpu_h[i];
+  const double* g = box.cpu_h + 9;
+  box.thickness_x = 1.0 / sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]);
+  box.thickness_y = 1.0 / sqrt(g[3]*g[3] + g[4]*g[4] + g[5]*g[5]);
+  box.thickness_z = 1.0 / sqrt(g[6]*g[6] + g[7]*g[7] + g[8]*g[8]);
 }

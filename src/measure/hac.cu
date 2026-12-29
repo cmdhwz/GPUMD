@@ -22,6 +22,9 @@ Calculate the heat current autocorrelation (HAC) function.
 #include "utilities/common.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
+#ifndef USE_HIP
+#include <cufft.h>
+#endif
 #include <algorithm>
 #include <vector>
 #include <cstdio>
@@ -53,11 +56,12 @@ void HAC::pre_run(
 
 // sum up the per-atom heat current to get the total heat current
 static __global__ void
-gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const double* g_heat, double* g_heat_all)
+gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const double* g_heat, double* g_heat_all, const int* offsets)
 {
   const int tid = threadIdx.x;
-  const int lane_size = N / lanes;
   const int lane = blockIdx.y;
+  const int lane_begin = offsets ? offsets[lane] : lane * (N / lanes);
+  const int lane_size = offsets ? offsets[lane + 1] - lane_begin : N / lanes;
   const int number_of_batches = (lane_size - 1) / 1024 + 1;
 
   __shared__ double s_data[1024];
@@ -66,7 +70,7 @@ gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const dou
   for (int batch = 0; batch < number_of_batches; ++batch) {
     const size_t n = size_t(tid) + size_t(batch) * 1024;
     if (n < size_t(lane_size)) {
-      s_data[tid] += g_heat[n + size_t(lane) * lane_size + size_t(N) * blockIdx.x];
+      s_data[tid] += g_heat[n + size_t(lane_begin) + size_t(N) * blockIdx.x];
     }
   }
 
@@ -86,14 +90,16 @@ gpu_sum_heat(const int N, const int lanes, const int Nd, const int nd, const dou
 
 static __global__ void gpu_sum_batch_ku(
   int N, int lanes, int Nd, int nd, const double* mass, const double* potential,
-  const double* velocity, double* ku)
+  const double* velocity, double* ku, const int* offsets)
 {
   const int lane = blockIdx.y, component = blockIdx.x, direction = component % 3;
-  const int lane_size = N / lanes, tid = threadIdx.x;
+  const int lane_begin = offsets ? offsets[lane] : lane * (N / lanes);
+  const int lane_size = offsets ? offsets[lane + 1] - lane_begin : N / lanes;
+  const int tid = threadIdx.x;
   __shared__ double sum[1024];
   double value = 0.0;
   for (int i = tid; i < lane_size; i += blockDim.x) {
-    const size_t n = size_t(lane) * lane_size + i;
+    const size_t n = size_t(lane_begin) + i;
     const double vx = velocity[n], vy = velocity[n + size_t(N)], vz = velocity[n + size_t(N) * 2];
     const double energy = component < 3 ? 0.5 * mass[n] * (vx*vx + vy*vy + vz*vz) : potential[n];
     value += energy * velocity[n + size_t(N) * direction];
@@ -134,12 +140,13 @@ void HAC::end_of_step(
   int nd = (step + 1) / sample_interval - 1;
   int Nd = number_of_steps / sample_interval;
   gpu_sum_heat<<<dim3(NUM_OF_HEAT_COMPONENTS, box.batch_count), 1024>>>(
-    N, box.batch_count, Nd, nd, atom.heat_per_atom.data(), heat_all.data());
+    N, box.batch_count, Nd, nd, atom.heat_per_atom.data(), heat_all.data(),
+    box.batch_lane_offsets_device);
   GPU_CHECK_KERNEL
   if (hac_terms) {
     gpu_sum_batch_ku<<<dim3(6, box.batch_count), 1024>>>(
       N, box.batch_count, Nd, nd, atom.mass.data(), atom.potential_per_atom.data(),
-      atom.velocity_per_atom.data(), ku_all.data());
+      atom.velocity_per_atom.data(), ku_all.data(), box.batch_lane_offsets_device);
     GPU_CHECK_KERNEL
   }
 }
@@ -204,6 +211,95 @@ static __global__ void gpu_find_hac(const int Nc, const int Nd, const double* g_
   }
 }
 
+#ifndef USE_HIP
+static __global__ void hac_fft_pack(int Nd, int length, const double* heat, cufftDoubleComplex* data)
+{
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  const int component = blockIdx.y;
+  if (t < length) {
+    data[size_t(component) * length + t].x = t < Nd ? heat[size_t(component) * Nd + t] : 0.0;
+    data[size_t(component) * length + t].y = 0.0;
+  }
+}
+
+static __global__ void hac_fft_product(int length, cufftDoubleComplex* data)
+{
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= length) return;
+  cufftDoubleComplex v[5];
+  for (int i = 0; i < 5; ++i) v[i] = data[size_t(i) * length + t];
+  for (int i = 0; i < 5; ++i) {
+    const int other = i < 4 ? (i ^ 1) : i;
+    const double bx = i < 4 ? v[i].x + v[other].x : v[i].x;
+    const double by = i < 4 ? v[i].y + v[other].y : v[i].y;
+    data[size_t(i) * length + t].x = v[i].x * bx + v[i].y * by;
+    data[size_t(i) * length + t].y = v[i].x * by - v[i].y * bx;
+  }
+}
+
+static __global__ void hac_fft_store(int Nd, int Nc, int length, const cufftDoubleComplex* data, double* hac)
+{
+  const int lag = blockIdx.x * blockDim.x + threadIdx.x;
+  const int component = blockIdx.y;
+  if (lag < Nc)
+    hac[size_t(component) * Nc + lag] = data[size_t(component) * length + lag].x / length / (Nd - lag);
+}
+
+static bool find_hac_fft(int Nd, int Nc, int lanes, const double* heat, double* hac)
+{
+  if (Nd < 4096 || Nc < 1024) return false;
+  size_t length = 1;
+  while (length < size_t(Nd) + Nc - 1 && length <= (size_t(1) << 21)) length *= 2;
+  // shortcut: cap FFT buffers at 512 MiB, raise only after validating available GPU memory.
+  if (length < size_t(Nd) + Nc - 1 || length > (size_t(1) << 22)) return false;
+  cufftHandle plan;
+  if (cufftCreate(&plan) != CUFFT_SUCCESS) return false;
+  size_t workspace_size = 0;
+  int n = static_cast<int>(length);
+  if (cufftSetAutoAllocation(plan, 0) != CUFFT_SUCCESS ||
+      cufftMakePlanMany(plan, 1, &n, nullptr, 1, n, nullptr, 1, n, CUFFT_Z2Z, 5, &workspace_size) != CUFFT_SUCCESS) {
+    cufftDestroy(plan);
+    return false;
+  }
+  const size_t data_size = 5 * length * sizeof(cufftDoubleComplex);
+  size_t free_bytes = 0, total_bytes = 0;
+  if (workspace_size > (size_t(512) << 20) || data_size > (size_t(512) << 20) - workspace_size ||
+      cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || data_size + workspace_size > free_bytes / 2) {
+    cufftDestroy(plan);
+    return false;
+  }
+  cufftDoubleComplex* data = nullptr;
+  void* workspace = nullptr;
+  if (cudaMalloc(reinterpret_cast<void**>(&data), data_size) != cudaSuccess ||
+      (workspace_size && cudaMalloc(&workspace, workspace_size) != cudaSuccess)) {
+    if (data) cudaFree(data);
+    if (workspace) cudaFree(workspace);
+    cufftDestroy(plan);
+    cudaGetLastError();
+    return false;
+  }
+  if (cufftSetWorkArea(plan, workspace) != CUFFT_SUCCESS)
+    PRINT_INPUT_ERROR("Cannot set HAC FFT workspace.");
+  printf("    HAC FFT: length %d, samples %d, lags %d, lanes %d.\n", n, Nd, Nc, lanes);
+  for (int lane = 0; lane < lanes; ++lane) {
+    hac_fft_pack<<<dim3((n + 255) / 256, 5), 256>>>(Nd, n, heat + size_t(lane) * 5 * Nd, data);
+    GPU_CHECK_KERNEL
+    if (cufftExecZ2Z(plan, data, data, CUFFT_FORWARD) != CUFFT_SUCCESS)
+      PRINT_INPUT_ERROR("HAC forward FFT failed.");
+    hac_fft_product<<<(n + 255) / 256, 256>>>(n, data);
+    GPU_CHECK_KERNEL
+    if (cufftExecZ2Z(plan, data, data, CUFFT_INVERSE) != CUFFT_SUCCESS)
+      PRINT_INPUT_ERROR("HAC inverse FFT failed.");
+    hac_fft_store<<<dim3((Nc + 255) / 256, 5), 256>>>(Nd, Nc, n, data, hac + size_t(lane) * 5 * Nc);
+    GPU_CHECK_KERNEL
+  }
+  CHECK(cudaDeviceSynchronize());
+  if (cufftDestroy(plan) != CUFFT_SUCCESS) PRINT_INPUT_ERROR("Cannot destroy HAC FFT plan.");
+  CHECK(cudaFree(data));
+  if (workspace) CHECK(cudaFree(workspace));
+  return true;
+}
+#endif
 static __global__ void gpu_find_batch_terms(
   int Nc, int Nd, const double* ku, const double* heat, double* result)
 {
@@ -339,8 +435,14 @@ void HAC::post_run(
     terms_gpu.resize(size_t(box.batch_count) * 15 * Nc);
     terms.resize(terms_gpu.size());
   }
-  gpu_find_hac<<<dim3(Nc, box.batch_count), 128>>>(Nc, Nd, heat_all.data(), hac_gpu.data());
-  GPU_CHECK_KERNEL
+  bool used_fft = false;
+#ifndef USE_HIP
+  if (!hac_terms) used_fft = find_hac_fft(Nd, Nc, box.batch_count, heat_all.data(), hac_gpu.data());
+#endif
+  if (!used_fft) {
+    gpu_find_hac<<<dim3(Nc, box.batch_count), 128>>>(Nc, Nd, heat_all.data(), hac_gpu.data());
+    GPU_CHECK_KERNEL
+  }
   if (hac_terms) {
     gpu_find_batch_terms<<<dim3(Nc, box.batch_count, 3), 128>>>(
       Nc, Nd, ku_all.data(), heat_all.data(), terms_gpu.data());
@@ -349,9 +451,14 @@ void HAC::post_run(
   hac_gpu.copy_to_host(correlations.data());
   if (hac_terms) terms_gpu.copy_to_host(terms.data());
 
-  const double factor = dt * 0.5 * KAPPA_UNIT_CONVERSION /
-    (K_B * temperature * temperature * box.get_volume());
+  if (!atom.batch_hac_temperatures.empty() &&
+      atom.batch_hac_temperatures.size() != static_cast<size_t>(box.batch_count))
+    PRINT_INPUT_ERROR("Invalid batch HAC temperatures.");
   for (int lane = 0; lane < box.batch_count; ++lane) {
+    const double lane_temperature = atom.batch_hac_temperatures.empty() ? temperature : atom.batch_hac_temperatures[lane];
+    const double lane_volume = box.batch_boxes_host ? box.batch_boxes_host[lane].get_volume() : box.get_volume();
+    const double factor = dt * 0.5 * KAPPA_UNIT_CONVERSION /
+      (K_B * lane_temperature * lane_temperature * lane_volume);
     const double* hac_cpu = correlations.data() + lane * stride;
     find_rtc(Nc, factor, hac_cpu, rtc.data());
 
@@ -386,9 +493,11 @@ void HAC::post_run(
       PRINT_INPUT_ERROR("Failed to write HAC output.");
     }
     if (hac_terms) {
-      const std::string terms_filename = "hac_terms_" + filename.substr(4);
+      const size_t separator = filename.find_last_of("/\\");
+      const std::string terms_filename = separator != std::string::npos && filename.substr(separator + 1) == "hac.out"
+        ? filename.substr(0, separator + 1) + "hac_terms.out" : "hac_terms_" + filename.substr(4);
       FILE* term_file = my_fopen(terms_filename.c_str(), "w");
-      write_hac_terms(term_file, Nc, output_interval, dt_in_ps, temperature, box.get_volume(),
+      write_hac_terms(term_file, Nc, output_interval, dt_in_ps, lane_temperature, lane_volume,
         hac_cpu, terms.data() + size_t(lane) * 15 * Nc);
       const bool terms_failed = ferror(term_file) != 0;
       if (fclose(term_file) != 0 || terms_failed) PRINT_INPUT_ERROR("Failed to write HAC terms output.");

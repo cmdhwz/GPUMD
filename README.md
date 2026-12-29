@@ -152,6 +152,10 @@ compute_proton_hopping 50 1.15 0.10 100
 
 参数为采样步间隔、最大 O–H 距离（Å）、最近两个氧距离的最小差（Å）、确认驻留时间（fs）。每个结构输出 proton_hopping.out（累计事件与频率）和 proton_events.out（换氧时间和原子编号）。每段 run 独立统计，阈值应根据体系验证。详细定义见 [npt_batch](doc/gpumd/input_parameters/npt_batch.rst#proton-hopping)。
 
+可在命令末尾加入 `detail`，或加入 `detail geometry`。前者另写首次确认和逐 H 候选连续段，后者还写正式事件的起始及确认几何。需要固定正时间步；普通经典运行、结构批处理和独立 `nve_batch` 均支持，`hnemd_batch` 和 PIMD 不支持。详细文件以实际采样步为时间主键，段头给出参数与旧事件文件的字节偏移标识，正常结束有段尾。可用 `python scripts/replay_proton_hopping.py case_A/proton_segments.out` 校验，加 `--dwell-fs 10` 可输出 10 fs 驻留时间的重放结果。候选段不能恢复更密采样或改变几何阈值，几何仅记录原判据下正式事件。
+
+可选的 `restrain_oh O H 1.15 15625 4 1000 1.25` 对初始固定配对施加四次软墙；它不会保证零换氧，系数仅为示例，需针对体系验证。绑定跨同次运行的各段及 HNEMD 预热交接保持，重启后重新建立；墙势能已计入势能。日志采样可能漏掉步间最大距离，需要逐步检查时将间隔设为 1。绑定后不支持 MC 类型交换，启用时不支持 PIMD。语法与日志位置见 [restrain_oh](doc/gpumd/input_parameters/restrain_oh.rst)。
+
 **注意：** 所有 batch 功能均为单 GPU 计算；不同进程可通过 CUDA_VISIBLE_DEVICES 分配至不同 GPU。普通 GPUMD 与 GPUMD-WPE 的后端支持范围不同，WPE 不兼容的批次可能回退至原生 NEP。建议先用小结构、少步数核对输入、能量和独立输出，再提交长时间计算。原始 GPUMD 英文文档与引用要求保留如下。
 
 ## Programs

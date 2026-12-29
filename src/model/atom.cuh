@@ -26,6 +26,7 @@ class Atom
 public:
   int number_of_atoms = 0;
   std::vector<std::string> batch_outputs;
+  std::vector<double> batch_hac_temperatures;
   std::vector<HnemdLane> hnemd_lanes;
   HnemdStep hnemd_step;
   std::vector<int> cpu_type;

@@ -81,10 +81,6 @@ __global__ void update_cells(int lanes, const int* offsets, const double* rows, 
   }
   update_batch_cell(cell, c.components, target, c.coupling, row, c.temperature,
                     c.stochastic ? rng + 2*b + 1 : nullptr, scale);
-  const double* g = cell.cpu_h + 9;
-  cell.thickness_x = 1.0 / sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]);
-  cell.thickness_y = 1.0 / sqrt(g[3]*g[3] + g[4]*g[4] + g[5]*g[5]);
-  cell.thickness_z = 1.0 / sqrt(g[6]*g[6] + g[7]*g[7] + g[8]*g[8]);
 }
 
 __global__ void rescale_atoms(int n, const int* lane_id, const double* scales, double* x, double* v)

@@ -21,6 +21,7 @@
 #include "utilities/gpu_vector.cuh"
 #include "ewald.cuh"
 #include "pppm.cuh"
+#include <vector>
 
 class RunInput;
 
@@ -121,6 +122,10 @@ public:
     GPU_Vector<int> NL_angular;
     GPU_Vector<float> r12;
     GPU_Vector<ExpandedBox> batch_eboxes;
+    std::vector<ExpandedBox> host_eboxes;
+    bool batch_eboxes_dirty = true;
+    GPU_Vector<int> candidate_lane_mask;
+    std::vector<int> host_candidate_lane_mask;
   } small_box_data;
 
   struct Charge_Para {
@@ -172,7 +177,8 @@ private:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
-  template <bool compact>
+  int compact_n_max = 0; // Zero selects the general descriptor layout.
+  template <int fixed_n_max>
   void compute_large_box(
     Box& box,
     const GPU_Vector<int>& type,

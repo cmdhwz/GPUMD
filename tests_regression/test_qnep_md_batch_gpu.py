@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from test_nvt_batch_gpu import compare_thermo, compare_xyz
-from test_qnep_hnemd_gpu import compact_model, water
+from test_qnep_hnemd_gpu import MODEL, compact_model, water
 
 
 def frame(index):
@@ -131,10 +131,53 @@ def hnemd(exe, root, model):
                               'ensemble nvt_lan 300 300 100', 'run 2',
                               'ensemble nvt_nhc 300 300 100',
                               'compute_hnemd 1 0.0001 0 0', 'run 4'])
-    assert '2 equilibrated structures, 6 driven trajectories; force backend: native' in log
+    assert [line for line in log.splitlines() if 'equilibrated structures' in line] == [
+        'hnemd_batch: 1 equilibrated structures, 3 driven trajectories; force backend: native.'] * 2
     for i in range(2):
         for axis in 'xyz':
             finite_rows(root / f'case_{i}' / f'kappa_{axis}.out')
+
+
+def check_single_channels(exe, root, mode):
+    for n_max in (4, 6, 8):
+        work = root / f'single_{mode}_{n_max}'
+        work.mkdir()
+        model = work / 'nep.txt'
+        if n_max == 4:
+            shutil.copyfile(MODEL, model)
+        else:
+            compact_model(model, n_max)
+        model.write_text(model.read_text().replace('nep4_charge1', f'nep4_charge{mode}', 1))
+        (work / 'model.xyz').write_text(water(), encoding='utf-8')
+        dump = 'dump_xyz 1 {}.xyz mass velocity force potential virial precision double'
+        execute(exe, work, ['potential nep.txt', 'kspace pppm 0.5', 'time_step 0.1',
+                            'ensemble nvt_nhc 300 300 100', dump.format('nvt'), 'run 2',
+                            'ensemble nve', dump.format('nve'), 'run 2'])
+        if n_max == 4:
+            reference = work
+        else:
+            for stage in ('nvt.xyz', 'nve.xyz'):
+                compare_xyz(reference / stage, work / stage, 2, rel_tol=5e-4, abs_tol=1e-4)
+
+
+def check_nine_channels(exe, root, mode):
+    # The original five-channel model uses the general kernels for the same potential.
+    model = root / 'nine.txt'
+    compact_model(model, n_max=8)
+    for name, source in [('general', MODEL), ('nine', model)]:
+        work = root / f'{mode}_{name}'
+        prepare(work, source)
+        path = work / 'nep.txt'
+        path.write_text(path.read_text().replace('nep4_charge1', f'nep4_charge{mode}', 1))
+        dump = 'dump_xyz 2 {}.xyz mass velocity force potential virial precision double'
+        execute(exe, work, ['nvt_batch 2 . native', 'potential nep.txt', 'kspace pppm 0.5',
+                            'velocity 300 seed 41', 'time_step 0.1', 'ensemble nvt_lan 300 300 100',
+                            dump.format('nvt'), 'run 2', 'ensemble nve', dump.format('nve'), 'run 2'])
+    for i in range(4):
+        for stage in ('nvt', 'nve'):
+            path = Path(f'case_{i}/{stage}.xyz')
+            compare_xyz(root / f'{mode}_general' / path, root / f'{mode}_nine' / path, 1,
+                        rel_tol=5e-4, abs_tol=1e-4)
 
 
 def main():
@@ -149,6 +192,9 @@ def main():
         compact_model(model)
         original = model.read_text(encoding='utf-8')
         for mode in (1, 2):
+            if not args.wpe:
+                check_single_channels(exe, root, mode)
+            check_nine_channels(exe, root, mode)
             model.write_text(original.replace('nep4_charge1', f'nep4_charge{mode}', 1), encoding='utf-8')
             for npt in (False, True):
                 reference, actual = root / f'{mode}_{npt}_one', root / f'{mode}_{npt}_grouped'

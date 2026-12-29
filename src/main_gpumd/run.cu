@@ -39,6 +39,7 @@ Run simulation according to the inputs in the run.in file.
 #include "velocity.cuh"
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 
@@ -436,12 +437,22 @@ Run::Run(const std::vector<const HnemdWarmupState*>& warmups, const std::vector<
     total, sources_gpu.data(), nvt_lane_offsets_gpu_.data(),
     atom.position_per_atom.data(), atom.velocity_per_atom.data());
   GPU_CHECK_KERNEL
+  oh_wall_.state.command = warmup.oh_wall.command;
+  for (size_t b = 0; b < source_lanes.size(); ++b) {
+    const auto& source = warmups[b]->oh_wall;
+    if (source.command != oh_wall_.state.command)
+      PRINT_INPUT_ERROR("Inconsistent restrain_oh warmup settings.");
+    if (!source.hosts.empty()) oh_wall_.state.hosts.push_back(source.hosts.at(source_lanes[b]));
+  }
+  if (!oh_wall_.state.command.empty())
+    oh_wall_.configure(oh_wall_.state.command, atom, box, nvt_lane_offsets_);
 }
 
 // Keep just the final states while releasing each warmup model and its RNG workspace.
 void Run::take_hnemd_warmup(HnemdWarmupState& state)
 {
   state.number_of_types = number_of_types;
+  state.oh_wall = oh_wall_.state;
   state.boxes.swap(nvt_boxes_);
   state.offsets.swap(nvt_lane_offsets_);
   state.groups.swap(nvt_groups_);
@@ -460,7 +471,7 @@ void Run::run_hnemd(const RunInput& run_input)
   execute_run_in(run_input);
 }
 
-Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch, bool hnemd_batch, const Atom* snapshot, const Box* snapshot_box)
+Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch, bool hnemd_batch, const Atom* snapshot, const Box* snapshot_box, const OhWallState* snapshot_wall)
 {
 #ifdef GPUMD_WPE_ENABLED
   force.set_nve_batch_native(native_batch);
@@ -540,10 +551,20 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
     print_line_2();
   }
 
+  if (snapshot_wall && !snapshot_wall->command.empty()) {
+    oh_wall_.state.command = snapshot_wall->command;
+    if (!snapshot_wall->hosts.empty())
+      oh_wall_.state.hosts.assign(box.batch_count, snapshot_wall->hosts.at(0));
+    std::vector<int> offsets;
+    for (int b = 0; b <= box.batch_count; ++b)
+      offsets.push_back(b * (atom.number_of_atoms / box.batch_count));
+    oh_wall_.configure(oh_wall_.state.command, atom, box, offsets);
+  }
+
   execute_run_in(run_input);
 }
 
-void Run::snapshot(Atom& output, Box& output_box)
+void Run::snapshot(Atom& output, Box& output_box, OhWallState* output_wall)
 {
   output.number_of_atoms = atom.number_of_atoms;
   output.cpu_atom_symbol = atom.cpu_atom_symbol;
@@ -553,11 +574,44 @@ void Run::snapshot(Atom& output, Box& output_box)
   output.position_per_atom.swap(atom.position_per_atom);
   output.velocity_per_atom.swap(atom.velocity_per_atom);
   output_box = box;
+  if (output_wall) *output_wall = oh_wall_.state;
 }
 
 void Run::execute_run_in(const RunInput& run_input)
 {
   const bool nve_batch = box.batch_mode && !nvt_batch_ && !box.hnemd_batch;
+  if (!box.batch_mode && (run_input.contains("compute_proton_hopping") || run_input.contains("restrain_oh"))) {
+    std::vector<std::string> names;
+    for (const auto& line : run_input.lines()) {
+      const auto& t = line.tokens;
+      double k = 0;
+      int interval = 1000;
+      if (t.size() >= 5 && t[0] == "restrain_oh" && is_valid_real(t[4], &k) && k > 0 &&
+          (t.size() < 7 || (is_valid_int(t[6], &interval) && interval != 0)))
+        names.push_back("oh_wall.out");
+      if (t.empty() || t[0] != "compute_proton_hopping") continue;
+      names.push_back("proton_hopping.out");
+      names.push_back("proton_events.out");
+      if (std::find(t.begin() + 1, t.end(), "detail") != t.end()) {
+        names.push_back("proton_initial.out");
+        names.push_back("proton_segments.out");
+      }
+      if (std::find(t.begin() + 1, t.end(), "geometry") != t.end())
+        names.push_back("proton_geometry.out");
+    }
+    for (const auto& line : run_input.lines()) {
+      const auto& t = line.tokens;
+      if (t.size() < 3 || (t[0] != "dump_xyz" && t[0] != "dump_netcdf")) continue;
+      std::string name = t[2];
+      while (name.size() >= 2 && name[0] == '.' && (name[1] == '/' || name[1] == '\\'))
+        name.erase(0, 2);
+#ifdef _WIN32
+      std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+#endif
+      if (std::find(names.begin(), names.end(), name) != names.end())
+        PRINT_INPUT_ERROR("Trajectory output conflicts with proton hopping or O-H wall output.");
+    }
+  }
   if (!nve_batch) {
     print_line_1();
     printf("Started executing the commands in run.in.\n");
@@ -579,7 +633,7 @@ void Run::execute_run_in(const RunInput& run_input)
       }
       first_effective_command = false;
       if (nvt_batch_ && tokens[0] == "velocity") continue;
-      if (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_netcdf" || tokens[0] == "compute_proton_hopping" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart")) {
+      if (tokens[0] == "compute_proton_hopping" || (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_netcdf" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart"))) {
         nvt_output_commands_.push_back(tokens);
         continue;
       }
@@ -589,6 +643,10 @@ void Run::execute_run_in(const RunInput& run_input)
 
   if (integrate.has_ensemble()) {
     PRINT_INPUT_ERROR("The last ensemble is not followed by a run.");
+  }
+  for (const auto& command : nvt_output_commands_) {
+    if (command[0] == "compute_proton_hopping")
+      PRINT_INPUT_ERROR("compute_proton_hopping must be followed by a run.");
   }
 
   if (!nve_batch) {
@@ -626,17 +684,28 @@ void Run::compute_force()
       atom.virial_per_atom,
       atom.velocity_per_atom,
       atom.mass,
-      atom.position_image.size() > 0 ? atom.position_image.data() : nullptr);
+      atom.position_image.size() > 0 ? atom.position_image.data() : nullptr,
+      oh_wall_.active() ? &oh_wall_ : nullptr);
   }
 }
 
 void Run::perform_a_run(const int number_of_steps)
 {
+  if ((oh_wall_.active() && is_pimd(integrate.get_type())) ||
+      (mc_pending_ && !oh_wall_.state.hosts.empty()))
+    PRINT_INPUT_ERROR("restrain_oh does not support PIMD or MC type swapping.");
   if (measure.hnemd_terms == 1 &&
       (max_distance_per_step > 0 || !std::isfinite(time_step) || time_step <= 0))
     PRINT_INPUT_ERROR("hnemd_terms on requires a fixed positive time_step.");
   if (nvt_batch_) {
     const auto& overrides = batch_temperatures_->at(batch_stage_++);
+    if (!structure_nve_) {
+      atom.batch_hac_temperatures.resize(nvt_ids_.size());
+      for (size_t b = 0; b < nvt_ids_.size(); ++b) {
+        const auto entry = overrides.find(nvt_ids_[b]);
+        atom.batch_hac_temperatures[b] = entry == overrides.end() ? integrate.get_temperature2() : entry->second.second;
+      }
+    }
     const double* targets = nullptr;
     if (!overrides.empty()) {
       std::vector<double> pairs(2 * nvt_ids_.size());
@@ -652,14 +721,14 @@ void Run::perform_a_run(const int number_of_steps)
     if (box.npt_batch) {
       npt_->set_temperature_pairs(targets);
       integrate.set_batch_npt(*npt_);
-    } else {
+    } else if (!structure_nve_) {
       // Keep Langevin draws distinct from the SCR generator in a mixed schedule.
       const auto lan_seed = npt_ ? (nvt_seed_ ^ (1ULL << 63)) : nvt_seed_;
       integrate.set_batch_rng(lan_seed, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data(), targets);
     }
   }
   std::unique_ptr<ProtonHopping> proton_hopping;
-  if (nvt_batch_) {
+  {
     auto command = nvt_output_commands_.end();
     for (auto it = nvt_output_commands_.begin(); it != nvt_output_commands_.end(); ++it) {
       if ((*it)[0] != "compute_proton_hopping") continue;
@@ -669,10 +738,29 @@ void Run::perform_a_run(const int number_of_steps)
     if (command != nvt_output_commands_.end()) {
       if (max_distance_per_step > 0 || !std::isfinite(time_step) || time_step <= 0)
         PRINT_INPUT_ERROR("compute_proton_hopping requires a fixed positive time_step.");
-      proton_hopping.reset(new ProtonHopping(*command, atom, nvt_lane_offsets_, nvt_directories_,
+      if (box.hnemd_batch || is_pimd(integrate.get_type()))
+        PRINT_INPUT_ERROR("compute_proton_hopping does not support hnemd_batch or PIMD.");
+      std::vector<int> offsets;
+      std::vector<std::string> directories;
+      if (nvt_batch_) {
+        offsets = nvt_lane_offsets_;
+        directories = nvt_directories_;
+      } else if (box.batch_mode) {
+        const int lanes = box.batch_count;
+        for (int b = 0; b <= lanes; ++b) offsets.push_back(b * (atom.number_of_atoms / lanes));
+      } else {
+        offsets = {0, atom.number_of_atoms};
+        directories = {"."};
+      }
+      proton_hopping.reset(new ProtonHopping(*command, atom, offsets, directories,
         time_step * TIME_UNIT_CONVERSION));
       nvt_output_commands_.erase(command);
     }
+  }
+  const bool structure_hac = nvt_batch_ && structure_nve_ && measure.hac_sample_interval() > 0;
+  if (structure_hac) {
+    atom.batch_outputs.clear();
+    for (const auto& directory : nvt_directories_) atom.batch_outputs.push_back(directory + "/hac.out");
   }
   integrate.initialize(time_step, atom, box, group);
   std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
@@ -681,9 +769,10 @@ void Run::perform_a_run(const int number_of_steps)
       batch_outputs.emplace_back(new Batch_Output(nvt_output_commands_, nvt_directories_[b], atom,
         nvt_lane_offsets_[b], nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b], nvt_groups_[b]));
     }
-  } else measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
+  }
+  if (!nvt_batch_ || structure_hac) measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
 
-  if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch || box.npt_batch;
+  if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch || box.npt_batch || structure_hac;
   box.batch_pppm_total_only = box.npt_batch;
   box.batch_report_energy = box.batch_mode && !nvt_batch_ &&
     (!box.hnemd_batch || measure.hnemd_terms == 1);
@@ -691,6 +780,17 @@ void Run::perform_a_run(const int number_of_steps)
   // The preceding barostat changed the cell after its last force evaluation.
   const bool active_npt = box.npt_batch;
   box.npt_batch = active_npt || previous_npt_stage_;
+  if (oh_wall_.active()) {
+    std::vector<std::string> paths;
+    if (nvt_batch_) {
+      for (const auto& dir : nvt_directories_) paths.push_back(dir + "/oh_wall.out");
+    } else if (box.hnemd_batch) {
+      for (const auto& name : atom.batch_outputs) paths.push_back(hnemd_output_path(name, "oh_wall"));
+    } else if (box.batch_mode) {
+      for (const auto& name : atom.batch_outputs) paths.push_back("oh_wall" + name.substr(3));
+    } else paths.push_back("oh_wall.out");
+    oh_wall_.begin_run(paths);
+  }
   compute_force();
   box.npt_batch = active_npt;
   previous_npt_stage_ = active_npt;
@@ -741,7 +841,7 @@ void Run::perform_a_run(const int number_of_steps)
 
   const auto time_begin = std::chrono::steady_clock::now();
 
-  const int batch_hac_interval = nve_batch ? measure.hac_sample_interval() : 0;
+  const int batch_hac_interval = (nve_batch || structure_hac) ? measure.hac_sample_interval() : 0;
   for (int step = 0; step < number_of_steps; ++step) {
 
     velocity.correct_velocity(step, group, atom);
@@ -761,14 +861,16 @@ void Run::perform_a_run(const int number_of_steps)
     const int output_fields = nvt_batch_ ? batch_outputs.front()->fields_at_step(step) : 0;
     if (box.batch_mode) {
       if (nvt_batch_) {
-        box.batch_sample_virial = box.npt_batch || (output_fields & Batch_Output::thermodynamics) != 0;
+        const bool hac_sample = structure_hac && (step + 1) % batch_hac_interval == 0;
+        box.batch_sample_virial = box.npt_batch || hac_sample || (output_fields & Batch_Output::thermodynamics) != 0;
+        box.batch_report_energy = hac_sample && measure.hac_terms;
         box.batch_pppm_total_only = box.npt_batch
           ? !(output_fields & Batch_Output::atomic_energy_or_virial)
-          : box.native_force_batch && output_fields == Batch_Output::thermodynamics;
+          : !hac_sample && box.native_force_batch && output_fields == Batch_Output::thermodynamics;
       } else if (box.hnemd_batch) {
         box.batch_sample_virial = true;
       } else {
-        box.batch_sample_virial = (step + 1) % batch_hac_interval == 0;
+        box.batch_sample_virial = batch_hac_interval > 0 && (step + 1) % batch_hac_interval == 0;
         box.batch_report_energy = report_energy || (measure.hac_terms && box.batch_sample_virial);
       }
     }
@@ -800,7 +902,8 @@ void Run::perform_a_run(const int number_of_steps)
               box.npt_batch ? npt_->thermo(b) : nullptr);
         }
       }
-    } else measure.end_of_step(
+    }
+    if (!nvt_batch_ || structure_hac) measure.end_of_step(
       number_of_steps,
       step,
       integrate.get_fixed_group(),
@@ -856,10 +959,12 @@ void Run::perform_a_run(const int number_of_steps)
   if (nvt_batch_) {
     for (int b = 0; b < box.batch_count; ++b)
       batch_outputs[b]->post_run(number_of_steps, time_step, integrate, nvt_boxes_[b]);
-  } else measure.post_run(
+  }
+  if (!nvt_batch_ || structure_hac) measure.post_run(
     atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
 
   if (proton_hopping) proton_hopping->finish();
+  if (oh_wall_.active()) oh_wall_.finish();
   integrate.finalize(atom, box);
   if (nvt_batch_) {
     nvt_output_commands_.clear();
@@ -867,6 +972,7 @@ void Run::perform_a_run(const int number_of_steps)
   velocity.finalize();
   force.finalize();
   max_distance_per_step = 0.0;
+  mc_pending_ = false;
 }
 
 void Run::parse_one_keyword(
@@ -877,11 +983,25 @@ void Run::parse_one_keyword(
   }
 
   const int num_param = tokens.size();
-  if (nvt_batch_ && tokens[0] == "ensemble")
+  if (nvt_batch_ && tokens[0] == "ensemble") {
     box.npt_batch = tokens[1] == "npt_scr" || tokens[1] == "npt_ber";
+    structure_nve_ = tokens[1] == "nve";
+  }
   const int max_num_param = 32;
   if (num_param > max_num_param)
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");
+
+  if (tokens[0] == "restrain_oh") {
+    std::vector<int> offsets;
+    if (nvt_batch_ || (box.hnemd_batch && !nvt_lane_offsets_.empty())) offsets = nvt_lane_offsets_;
+    else {
+      const int lanes = box.batch_mode ? box.batch_count : 1;
+      for (int b = 0; b <= lanes; ++b) offsets.push_back(b * (atom.number_of_atoms / lanes));
+    }
+    oh_wall_.configure(tokens, atom, box, offsets);
+    return;
+  }
+  if (tokens[0] == "mc") mc_pending_ = true;
 
   if (tokens[0] == "hnemd_terms") {
     if (measure.hnemd_terms != -1 || tokens.size() != 2 || (tokens[1] != "on" && tokens[1] != "off"))
@@ -890,8 +1010,8 @@ void Run::parse_one_keyword(
     return;
   }
   if (tokens[0] == "hac_terms") {
-    if (!box.batch_mode || box.hnemd_batch || nvt_batch_)
-      PRINT_INPUT_ERROR("hac_terms requires nve_batch.");
+    if (!box.batch_mode || box.hnemd_batch || (nvt_batch_ && !structure_nve_))
+      PRINT_INPUT_ERROR("hac_terms requires nve_batch or final NVE in nvt_batch.");
     // Validated once for all waves by execute_nve_batch. This is a GPUMD measurement option.
     measure.hac_terms = tokens[1] == "on";
     return;
@@ -902,7 +1022,9 @@ void Run::parse_one_keyword(
     force.set_wpe_batch_check_interval(get_int_from_token(tokens[1], __FILE__, __LINE__));
     return;
   }
-  force.wpe_process_command(tokens, atom.number_of_atoms, box);
+  force.wpe_process_command(tokens, atom.number_of_atoms, box,
+    tokens[0] == "run" && !box.batch_mode && (!nvt_output_commands_.empty() || oh_wall_.active()) &&
+      is_nep_charge_potential(first_potential_filename_));
 #endif
 
   if (tokens[0] == "potential") {

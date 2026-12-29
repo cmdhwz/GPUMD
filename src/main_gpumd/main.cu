@@ -201,6 +201,15 @@ static std::string batch_output_name(std::string name)
 
 struct BatchOutputName { std::string name; int interval; std::string kind = ""; };
 
+static bool wall_enabled(const std::vector<std::string>& tokens, bool require_log = false)
+{
+  double k = 0;
+  int interval = 1000;
+  return tokens.size() >= 5 && tokens[0] == "restrain_oh" &&
+    is_valid_real(tokens[4], &k) && k > 0 &&
+    (!require_log || tokens.size() < 7 || (is_valid_int(tokens[6], &interval) && interval != 0));
+}
+
 static bool batch_output_names_overlap(const BatchOutputName& left, int left_steps, const BatchOutputName& right, int right_steps)
 {
   const std::string& a = left.name;
@@ -374,15 +383,40 @@ static bool execute_structure_batch(const RunInput& input)
   int chosen_seed = 0;
   bool thermo_seen = false, restart_seen = false;
   bool velocity_seen = false, pending = false;
+  bool nve_stage = false, prior_npt = false, hac_seen = false, hac_terms_seen = false;
+  int hac_interval = 0, hac_nc = 0;
   int run_steps = 0;
   unsigned long long steps_per_trajectory = 0;
   std::string backup_directory;
   std::set<std::string> backup_directories;
   std::vector<std::pair<BatchOutputName, int>> previous_outputs;
   std::vector<BatchOutputName> output_names = {{"model.xyz", 0}, {"restart.xyz", 0}, {"thermo.out", 0}};
+  for (const auto& line : input.lines()) {
+    if (wall_enabled(line.tokens, true)) {
+      output_names.push_back({"oh_wall.out", 0, ""});
+      break;
+    }
+  }
   if (input.contains("compute_proton_hopping")) {
     output_names.push_back({"proton_hopping.out", 0, ""});
     output_names.push_back({"proton_events.out", 0, ""});
+    bool detail = false, geometry = false;
+    for (const auto& line : input.lines()) {
+      if (line.tokens.empty() || line.tokens[0] != "compute_proton_hopping") continue;
+      for (size_t i = 5; i < line.tokens.size(); ++i) {
+        detail = detail || line.tokens[i] == "detail";
+        geometry = geometry || line.tokens[i] == "geometry";
+      }
+    }
+    if (detail) {
+      output_names.push_back({"proton_initial.out", 0, ""});
+      output_names.push_back({"proton_segments.out", 0, ""});
+    }
+    if (geometry) output_names.push_back({"proton_geometry.out", 0, ""});
+  }
+  if (input.contains("compute_hac")) {
+    output_names.push_back({"hac.out", 0, ""});
+    output_names.push_back({"hac_terms.out", 0, ""});
   }
   const size_t reserved_outputs = output_names.size();
   double initial_temperature = 300.0;
@@ -424,9 +458,16 @@ static bool execute_structure_batch(const RunInput& input)
       if (t.size() != 2 || potentials != 1 || runs) PRINT_INPUT_ERROR("Structure batch requires one potential file before the first run.");
     } else if (t[0] == "ensemble") {
       ++ensembles;
+      if (nve_stage) PRINT_INPUT_ERROR("The NVE stage must be the final structure-batch stage.");
+      nve_stage = t.size() == 2 && t[1] == "nve";
+      if (nve_stage) {
+        if (command->tokens[0] != "nvt_batch" || runs == 0 || prior_npt)
+          PRINT_INPUT_ERROR("NVE requires a preceding NVT run in nvt_batch.");
+      }
       temperatures.emplace_back();
       pressure_components = 0;
       if (t.size() >= 2 && (t[1] == "npt_scr" || t[1] == "npt_ber")) {
+        prior_npt = true;
         if ((t.size() != 8 && t.size() != 12 && t.size() != 18) ||
             (t[1] != "npt_ber" && t[1] != "npt_scr"))
           PRINT_INPUT_ERROR("npt_batch requires ensemble npt_ber or npt_scr with 1, 3 or 6 pressures.");
@@ -437,18 +478,18 @@ static bool execute_structure_batch(const RunInput& input)
         }
         pressure_components = (t.size() - 6) / 2;
         pressures.emplace_back();
-      } else if (t.size() != 5 || t[1] != "nvt_lan") {
+      } else if (!nve_stage && (t.size() != 5 || t[1] != "nvt_lan")) {
         PRINT_INPUT_ERROR("nvt_batch requires ensemble nvt_lan.");
       }
       if (ensembles != 1) PRINT_INPUT_ERROR("Structure batch requires one ensemble per run.");
-      for (int i = 2; i < 5; ++i) {
+      for (int i = 2; !nve_stage && i < 5; ++i) {
         double value = 0;
         if (!is_valid_real(t[i], &value) || !std::isfinite(value) || value <= 0 || (i == 4 && value < 1))
           PRINT_INPUT_ERROR("Invalid batch ensemble parameters.");
       }
     } else if (t[0] == "batch_temperature") {
       double start, stop;
-      if (ensembles != 1 || t.size() != 4 || !is_valid_real(t[2], &start) ||
+      if (ensembles != 1 || nve_stage || t.size() != 4 || !is_valid_real(t[2], &start) ||
           !is_valid_real(t[3], &stop) || !std::isfinite(start) || !std::isfinite(stop) ||
           start <= 0 || stop <= 0)
         PRINT_INPUT_ERROR("Use batch_temperature <case> <positive start K> <positive stop K> after ensemble.");
@@ -457,6 +498,19 @@ static bool execute_structure_batch(const RunInput& input)
       if (!temperatures.back().emplace(id->second, std::make_pair(start, stop)).second)
         PRINT_INPUT_ERROR(("Duplicate batch_temperature for " + t[1]).c_str());
       continue;
+    } else if (t[0] == "compute_hac") {
+      int output_interval = 0;
+      if (!nve_stage || ensembles != 1 || hac_seen || t.size() != 4 ||
+          !is_valid_int(t[1], &hac_interval) || hac_interval <= 0 ||
+          !is_valid_int(t[2], &hac_nc) || hac_nc <= 0 ||
+          !is_valid_int(t[3], &output_interval) || output_interval <= 0)
+        PRINT_INPUT_ERROR("Use compute_hac <interval> <Nc> <output interval> once after the final NVE ensemble.");
+      hac_seen = true;
+    } else if (t[0] == "hac_terms") {
+      if (!nve_stage || ensembles != 1 || hac_terms_seen || t.size() != 2 ||
+          (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use hac_terms on|off once after the final NVE ensemble.");
+      hac_terms_seen = true;
     } else if (t[0] == "npt_pressure") {
       if (ensembles != 1 || !pressure_components || t.size() < 2)
         PRINT_INPUT_ERROR("Place npt_pressure <case> <start> <stop> after ensemble and before run.");
@@ -475,6 +529,9 @@ static bool execute_structure_batch(const RunInput& input)
       if (t.size() != 2 || !is_valid_int(t[1], &run_steps) || run_steps <= 0)
         PRINT_INPUT_ERROR("Invalid batch run length.");
       if (potentials != 1 || ensembles != 1) PRINT_INPUT_ERROR("Structure batch requires a potential and ensemble before each run.");
+      if (hac_terms_seen && !hac_seen) PRINT_INPUT_ERROR("hac_terms requires compute_hac in the same run.");
+      if (hac_seen && hac_nc > run_steps / hac_interval)
+        PRINT_INPUT_ERROR("HAC correlation length exceeds the number of sampled frames.");
       if (steps_per_trajectory > ULLONG_MAX - static_cast<unsigned long long>(run_steps))
         PRINT_INPUT_ERROR("Structure batch total step count is too large.");
       steps_per_trajectory += static_cast<unsigned long long>(run_steps);
@@ -508,7 +565,7 @@ static bool execute_structure_batch(const RunInput& input)
       chosen_seed = 0;
       if (t.size() == 4 && (t[2] != "seed" || !is_valid_int(t[3], &chosen_seed) || chosen_seed <= 0))
         PRINT_INPUT_ERROR("Invalid batch velocity seed.");
-    } else if (t[0] != "dump_xyz" && t[0] != "dump_netcdf" && t[0] != "compute_proton_hopping" && t[0] != "dump_thermo" && t[0] != "dump_restart" && t[0] != "kspace") {
+    } else if (t[0] != "dump_xyz" && t[0] != "dump_netcdf" && t[0] != "compute_proton_hopping" && t[0] != "restrain_oh" && t[0] != "dump_thermo" && t[0] != "dump_restart" && t[0] != "kspace") {
       PRINT_INPUT_ERROR("Command is not supported in this structure batch.");
     }
     lines.push_back(line.raw_line);
@@ -587,62 +644,8 @@ static bool batch_native_backend(const std::vector<std::string>& tokens, size_t 
   return native;
 }
 
-static bool execute_nve_batch(const RunInput& input)
+static std::vector<std::string> list_restart_names(const std::string& directory)
 {
-  const auto* command = input.find_first("nve_batch");
-  if (!command) return false;
-  for (const auto& line : input.lines()) {
-    if (!line.tokens.empty()) {
-      if (&line != command) PRINT_INPUT_ERROR("nve_batch must be the first effective command.");
-      break;
-    }
-  }
-  int batch_size = 0;
-  double temperature = 0;
-  if ((command->tokens.size() != 4 && command->tokens.size() != 5) || !is_valid_int(command->tokens[1], &batch_size) ||
-      batch_size <= 0 || batch_size > 65535 || !is_valid_real(command->tokens[3], &temperature) ||
-      !std::isfinite(temperature) || temperature <= 0)
-    PRINT_INPUT_ERROR("Use nve_batch <positive batch size> <restart directory> <positive T_ref> [wpe|native].");
-  bool native_backend = batch_native_backend(command->tokens, 4);
-  std::vector<std::string> lines;
-  bool terms_seen = false, terms_enabled = false;
-  int potentials = 0, ensembles = 0, runs = 0, hacs = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
-  for (const auto& line : input.lines()) {
-    if (line.tokens.empty() || &line == command) continue;
-    const auto& t = line.tokens;
-    if (runs) PRINT_INPUT_ERROR("run must be the last nve_batch command.");
-    if (t[0] == "potential") {
-      ++potentials;
-      if (t.size() != 2 && !(native_backend && t.size() == 3))
-        PRINT_INPUT_ERROR("nve_batch potential requires a model file, or DeepMD setting and model files with native backend.");
-    }
-    else if (t[0] == "ensemble") {
-      ++ensembles;
-      if (t.size() != 2 || t[1] != "nve") PRINT_INPUT_ERROR("nve_batch requires ensemble nve.");
-    } else if (t[0] == "run") ++runs;
-    else if (t[0] == "compute_hac") ++hacs;
-    else if (t[0] == "hac_terms") {
-      if (terms_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
-        PRINT_INPUT_ERROR("Use hac_terms on|off once in nve_batch.");
-      terms_seen = true;
-      terms_enabled = t[1] == "on";
-    }
-    else if (t[0] == "time_step") {
-      ++timesteps;
-      double dt = 0;
-      if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
-        PRINT_INPUT_ERROR("nve_batch requires a fixed positive time_step.");
-    } else if (t[0] == "kspace") ++kspaces;
-    else if (t[0] == "dp_batch") {
-      if (++dp_batches != 1 || !native_backend || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
-        PRINT_INPUT_ERROR("dp_batch requires native backend and one on or off value.");
-    }
-    else PRINT_INPUT_ERROR("Command is not supported with nve_batch.");
-    lines.push_back(line.raw_line);
-  }
-  if (potentials != 1 || ensembles != 1 || runs != 1 || hacs != 1 || timesteps > 1 || kspaces > 1)
-    PRINT_INPUT_ERROR("nve_batch requires one potential, ensemble nve, compute_hac and run, and at most one time_step.");
-  const std::string directory = command->tokens[2];
   std::vector<std::string> names;
 #ifdef _WIN32
   WIN32_FIND_DATAA entry;
@@ -696,6 +699,76 @@ static bool execute_nve_batch(const RunInput& input)
     }
     return a < b;
   });
+  return names;
+}
+
+static bool execute_nve_batch(const RunInput& input)
+{
+  const auto* command = input.find_first("nve_batch");
+  if (!command) return false;
+  for (const auto& line : input.lines()) {
+    if (!line.tokens.empty()) {
+      if (&line != command) PRINT_INPUT_ERROR("nve_batch must be the first effective command.");
+      break;
+    }
+  }
+  int batch_size = 0;
+  double temperature = 0;
+  if ((command->tokens.size() != 4 && command->tokens.size() != 5) || !is_valid_int(command->tokens[1], &batch_size) ||
+      batch_size <= 0 || batch_size > 65535 || !is_valid_real(command->tokens[3], &temperature) ||
+      !std::isfinite(temperature) || temperature <= 0)
+    PRINT_INPUT_ERROR("Use nve_batch <positive batch size> <restart directory> <positive T_ref> [wpe|native].");
+  bool native_backend = batch_native_backend(command->tokens, 4);
+  std::vector<std::string> lines;
+  bool terms_seen = false, terms_enabled = false, hopping_detail = false, wall_active = false, wall_log = false;
+  int potentials = 0, ensembles = 0, runs = 0, hacs = 0, hoppings = 0, walls = 0, timesteps = 0, kspaces = 0, dp_batches = 0;
+  for (const auto& line : input.lines()) {
+    if (line.tokens.empty() || &line == command) continue;
+    const auto& t = line.tokens;
+    if (runs) PRINT_INPUT_ERROR("run must be the last nve_batch command.");
+    if (t[0] == "potential") {
+      ++potentials;
+      if (t.size() != 2 && !(native_backend && t.size() == 3))
+        PRINT_INPUT_ERROR("nve_batch potential requires a model file, or DeepMD setting and model files with native backend.");
+    }
+    else if (t[0] == "ensemble") {
+      ++ensembles;
+      if (t.size() != 2 || t[1] != "nve") PRINT_INPUT_ERROR("nve_batch requires ensemble nve.");
+    } else if (t[0] == "run") ++runs;
+    else if (t[0] == "compute_hac") ++hacs;
+    else if (t[0] == "compute_proton_hopping") {
+      ++hoppings;
+      hopping_detail = std::find(t.begin() + 1, t.end(), "detail") != t.end();
+    }
+    else if (t[0] == "restrain_oh") {
+      ++walls;
+      wall_active = wall_enabled(t);
+      wall_log = wall_enabled(t, true);
+    }
+    else if (t[0] == "hac_terms") {
+      if (terms_seen || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("Use hac_terms on|off once in nve_batch.");
+      terms_seen = true;
+      terms_enabled = t[1] == "on";
+    }
+    else if (t[0] == "time_step") {
+      ++timesteps;
+      double dt = 0;
+      if (t.size() != 2 || !is_valid_real(t[1], &dt) || !std::isfinite(dt) || dt <= 0)
+        PRINT_INPUT_ERROR("nve_batch requires a fixed positive time_step.");
+    } else if (t[0] == "kspace") ++kspaces;
+    else if (t[0] == "dp_batch") {
+      if (++dp_batches != 1 || !native_backend || t.size() != 2 || (t[1] != "on" && t[1] != "off"))
+        PRINT_INPUT_ERROR("dp_batch requires native backend and one on or off value.");
+    }
+    else PRINT_INPUT_ERROR("Command is not supported with nve_batch.");
+    lines.push_back(line.raw_line);
+  }
+  if (potentials != 1 || ensembles != 1 || runs != 1 || hacs > 1 || hoppings > 1 || walls > 1 ||
+      (!hacs && !hoppings && !wall_active) || (terms_seen && !hacs) || timesteps > 1 || kspaces > 1)
+    PRINT_INPUT_ERROR("nve_batch requires one potential, ensemble nve and run, and at least one measurement or restrain_oh; hac_terms requires compute_hac.");
+  const std::string directory = command->tokens[2];
+  const auto names = list_restart_names(directory);
   std::vector<std::string> files, outputs;
 #ifdef _WIN32
   auto output_less = [](const std::wstring& a, const std::wstring& b) {
@@ -706,7 +779,7 @@ static bool execute_nve_batch(const RunInput& input)
   std::set<std::string> used_outputs;
 #endif
   const std::regex output_pattern("^restart_step_([0-9]{10})\\.xyz$");
-  const size_t name_limit = terms_enabled ? 255 - 6 : 255; // reserve "terms_"
+  const size_t name_limit = 255 - (hoppings ? (hopping_detail ? 12 : 11) : (terms_enabled ? 6 : (wall_log ? 4 : 0))); // reserve the longest output prefix
   for (const auto& name : names) {
     const std::string path = directory + "/" + name;
     std::ifstream backup(path, std::ios::binary);
@@ -772,12 +845,18 @@ static bool execute_nve_batch(const RunInput& input)
         const size_t id = group[i];
         paths.push_back(files[id]);
         output_names.push_back(outputs[id]);
-        fprintf(diagnostics, "nve_batch: %s -> %s\n", files[id].c_str(), outputs[id].c_str());
+        if (hacs || hoppings || wall_log) {
+          const std::string reported_output = hacs ? outputs[id] : (hoppings ? "proton_hopping" : "oh_wall") + outputs[id].substr(3);
+          fprintf(diagnostics, "nve_batch: %s -> %s\n", files[id].c_str(), reported_output.c_str());
+        } else fprintf(diagnostics, "nve_batch: %s (wall logging disabled)\n", files[id].c_str());
       }
       fflush(diagnostics);
       Run run(batch_input, paths, output_names, temperature, files[group.front()], native_backend);
       completed += last - first;
-      printf("nve_batch %zu/%zu complete. HAC written for %zu/%zu trajectories.\n", batch, batches, completed, files.size());
+      if (hacs)
+        printf("nve_batch %zu/%zu complete. HAC written for %zu/%zu trajectories.\n", batch, batches, completed, files.size());
+      else
+        printf("nve_batch %zu/%zu complete. %zu/%zu trajectories finished.\n", batch, batches, completed, files.size());
       fflush(stdout);
     }
   }
@@ -875,6 +954,8 @@ static double validate_hnemd_stage(const RunInput& batch_input, bool native_back
           !is_valid_int(t[1], &interval) || interval < 0)
         PRINT_INPUT_ERROR("Use wpe_batch_check_interval <nonnegative integer> once with the WPE HNEMD backend.");
       has_wpe_check_interval = true;
+    } else if (t[0] == "restrain_oh") {
+      // Validated when the wall is configured for the driven lanes.
     } else if (t[0] == "kspace") {
       ++kspaces;
       double spacing = 0;
@@ -1014,6 +1095,8 @@ static bool execute_hnemd_structure_batch(
         PRINT_INPUT_ERROR("HNEMD warmup requires ensemble nvt_lan T_start T_stop tau.");
       warmup_ensemble_line = warmup_lines.size();
       warmup_tau = tau;
+    } else if (t[0] == "restrain_oh") {
+      // The binding is carried from warmup into each driven lane.
     } else if (t[0] == "batch_temperature") {
       temperature_lines.push_back(&line);
       continue;
@@ -1176,11 +1259,11 @@ static bool execute_hnemd_structure_batch(
       else driven.run_hnemd(batch_input);
     }
   };
-  if (group_wpe && width > 1 && cases.size() > width) {
+  if ((native_backend || group_wpe) && width > 1) {
     // Align queue boundaries with compatible models before slicing the input into waves.
     std::map<std::string, std::vector<int>> queues;
     for (size_t id = 0; id < cases.size(); ++id) {
-      auto& queue = queues[batch_binding_key(cases[id])];
+      auto& queue = queues[batch_binding_key(cases[id], !native_backend)];
       queue.push_back(id);
       if (queue.size() == width) {
         run_wave(queue);
@@ -1199,11 +1282,64 @@ static bool execute_hnemd_structure_batch(
   return true;
 }
 
+static bool execute_hnemd_restart_replicas(const RunInput& input, const RunInputLine& command, int maximum)
+{
+  if (command.tokens.size() != 5 || command.tokens[3] != "replicas" ||
+      (command.tokens[4] != "native" && command.tokens[4] != "wpe") ||
+      maximum < 1 || maximum > 65535 / 3)
+    PRINT_INPUT_ERROR("Use hnemd_batch <count> <restart_directory> replicas native|wpe.");
+  for (const auto& line : input.lines()) {
+    if (line.tokens.empty()) continue;
+    if (&line != &command) PRINT_INPUT_ERROR("Restart replicas must be the first effective command.");
+    break;
+  }
+  const bool native_backend = batch_native_backend(command.tokens, 4);
+  std::vector<std::string> lines;
+  for (const auto& line : input.lines())
+    if (&line != &command && !line.tokens.empty()) lines.push_back(line.raw_line);
+  const RunInput batch_input(lines);
+  const double temperature = validate_hnemd_stage(batch_input, native_backend);
+  const std::string directory = command.tokens[2];
+  const auto names = list_restart_names(directory);
+  std::vector<BatchInput> cases;
+  std::set<std::string> used;
+  for (const auto& name : names) {
+    const std::string stem = name.substr(0, name.size() - 4);
+    if (stem.empty() || stem == "." || stem == ".." || !used.insert(batch_output_name(stem)).second)
+      PRINT_INPUT_ERROR("Restart output directory names collide.");
+    const std::string output = directory + "/" + stem;
+    ensure_batch_directory(output);
+    cases.push_back({directory + "/" + name, output, 0, 0});
+  }
+  check_batch_output_directories(cases);
+  std::map<std::string, std::vector<size_t>> groups;
+  for (size_t i = 0; i < cases.size(); ++i)
+    groups[batch_restart_key(batch_input, cases[i].xyz_path)].push_back(i);
+  const size_t width = native_backend ? maximum : std::min(maximum, WPE_MAX_QUEUE_LANES / 3);
+  for (const auto& entry : groups) {
+    const auto& group = entry.second;
+    for (size_t first = 0; first < group.size(); first += width) {
+      std::vector<std::string> paths, outputs;
+      for (size_t j = first; j < std::min(first + width, group.size()); ++j) {
+        const auto& item = cases[group[j]];
+        for (char axis : {'x', 'y', 'z'}) {
+          paths.push_back(item.xyz_path);
+          outputs.push_back(item.output_dir + "/" + axis);
+        }
+      }
+      Run run(batch_input, paths, outputs, temperature, paths.front(), native_backend, true);
+    }
+  }
+  return true;
+}
 static bool execute_hnemd_batch(const RunInput& input)
 {
   const auto* command = input.find_first("hnemd_batch");
   if (!command) return false;
   int maximum = 0;
+  if (command->tokens.size() >= 4 && command->tokens[3] == "replicas" &&
+      is_valid_int(command->tokens[1], &maximum))
+    return execute_hnemd_restart_replicas(input, *command, maximum);
   if (command->tokens.size() >= 3 && command->tokens.size() <= 5 &&
       is_valid_int(command->tokens[1], &maximum))
     return execute_hnemd_structure_batch(input, *command, maximum);
@@ -1230,7 +1366,7 @@ static bool execute_hnemd_batch(const RunInput& input)
       ++warmup_ensembles;
       if (t.size() < 2 || t[1].compare(0, 4, "nvt_") != 0)
         PRINT_INPUT_ERROR("hnemd_batch warmup requires an NVT ensemble.");
-    } else if (t[0] != "potential" && t[0] != "time_step" && t[0] != "kspace" &&
+    } else if (t[0] != "potential" && t[0] != "time_step" && t[0] != "kspace" && t[0] != "restrain_oh" &&
                t[0] != "velocity" && t[0] != "dump_thermo" && t[0] != "dump_restart")
       PRINT_INPUT_ERROR("Unsupported hnemd_batch warmup command.");
     warmup_lines.push_back(line.raw_line);
@@ -1249,13 +1385,14 @@ static bool execute_hnemd_batch(const RunInput& input)
   const std::vector<std::string> outputs = {"x", "y", "z"};
   Atom state;
   Box state_box{};
+  OhWallState state_wall;
   if (warmup) {
     RunInput warmup_input(warmup_lines);
     Run warmup_run(warmup_input, {}, {}, 0.0, {}, native_backend);
-    warmup_run.snapshot(state, state_box);
+    warmup_run.snapshot(state, state_box, &state_wall);
   }
   Run run(batch_input, files, outputs, temperature, command->tokens[1], native_backend, true,
-          warmup ? &state : nullptr, warmup ? &state_box : nullptr);
+          warmup ? &state : nullptr, warmup ? &state_box : nullptr, warmup ? &state_wall : nullptr);
   return true;
 }
 

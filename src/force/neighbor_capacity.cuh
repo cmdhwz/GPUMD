@@ -74,33 +74,14 @@ static void allocate_small_box_neighbors(Buffers& data, size_t atoms, const Box&
   data.r12.resize(slots * 6);
 }
 
-template <typename Buffers, typename ExpandedBox>
+template <typename Buffers>
 static void allocate_small_box_neighbors_het(
-  Buffers& data, size_t atoms, const Box& box, const ExpandedBox* eboxes)
+  Buffers& data, size_t atoms, size_t capacity, int batches)
 {
-  size_t capacity = 2000;
-  if (box.batch_mode) {
-    size_t max_candidates = 0;
-    for (int b = 0; b < box.batch_count; ++b) {
-      size_t candidates = static_cast<size_t>(get_lane_size_host(box, b, static_cast<int>(atoms)));
-      for (int i = 0; i < 3 && candidates < capacity; ++i) {
-        candidates *= static_cast<size_t>(eboxes[b].num_cells[i]);
-      }
-      if (candidates > max_candidates) {
-        max_candidates = candidates;
-      }
-    }
-    if (max_candidates < capacity) {
-      capacity = max_candidates;
-    }
-  }
   const size_t slots = atoms * capacity;
   if (data.NN_radial.size() == atoms && data.NL_radial.size() == slots) return;
-  if (box.batch_mode) {
-    const size_t bytes = 2 * atoms * sizeof(int) + slots * (2 * sizeof(int) + 6 * sizeof(float));
-    printf("Small-box neighbor storage for %d trajectories: %.1f MiB.\n",
-           box.batch_count, bytes / 1048576.0);
-  }
+  const size_t bytes = 2 * atoms * sizeof(int) + slots * (2 * sizeof(int) + 6 * sizeof(float));
+  printf("Small-box neighbor storage for %d trajectories: %.1f MiB.\n", batches, bytes / 1048576.0);
   data.NN_radial.resize(atoms);
   data.NL_radial.resize(slots);
   data.NN_angular.resize(atoms);

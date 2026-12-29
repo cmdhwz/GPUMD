@@ -137,6 +137,51 @@ ps. Rows are written about once per ps and at the last sample.
 previous O and new O IDs (one-based row numbers in that lane's XYZ input).
 State resets at every run. Both files contain a comment marking each segment.
 
+Add ``detail`` to write ``proton_initial.out`` and ``proton_segments.out``;
+add ``detail geometry`` to also write ``proton_geometry.out``. Segment rows
+cover each H's consecutive candidates on the actual sampling grid, including
+invalid candidates (O ID 0); endpoints are inclusive MD steps. Initial rows
+record the first confirmed assignment. Geometry records onset and confirmation
+for each confirmed hop, using that lane's cell at each sample, including the
+O--O minimum-image vector, O--H distances and nearest Na and Cl IDs and
+distances (absent species: ID 0, distance -1). IDs are lane-local and one-based.
+
+The whitespace-separated columns are::
+
+  proton_initial.out:  H_ID first_O first_onset_step first_confirm_step
+  proton_segments.out: H_ID candidate_O first_step last_step
+  proton_geometry.out: onset_step confirm_step H_ID from_O to_O phase dx_A dy_A dz_A rOH_from_A rOH_to_A Na_from_ID rNa_from_A Cl_from_ID rCl_from_A Na_to_ID rNa_to_A Cl_to_ID rCl_to_A
+
+An H never confirmed has ``first_O=0`` and both first-step fields ``-1``.
+Each H's candidate segments cover all sampled steps from zero to the final
+sample, without gaps or overlaps, with adjacent equal candidates merged.
+Both endpoints are inclusive: the number of samples is
+``(last_step-first_step)/interval_steps + 1``. The confirmation threshold is
+``dwell_steps = max(0, ceil(dwell_fs/(dt_fs*interval_steps) - 1e-9)) * interval_steps``.
+A valid candidate is confirmed at its first step plus ``dwell_steps`` if it
+remains valid through that sample. Invalid candidates break the dwell timer but
+do not clear the prior confirmed assignment.
+
+Each confirmed hop has two geometry rows: ``phase=0`` is the candidate onset
+and ``phase=1`` its confirmation. The vector points from the old O to the new O
+under the minimum-image convention; distances and coordinates are in angstrom.
+No nearest ion of a given species is represented by ID 0 and distance -1. When
+the dwell is zero the two rows describe the same sample.
+
+Detailed segment headers give schema, sampling parameters and ``segment_id``,
+the byte offset of the corresponding header in ``proton_events.out``. Normal
+completion writes an end marker and the last actual sample step; a missing end
+marker indicates an incomplete segment. To validate the records, run::
+
+  python scripts/replay_proton_hopping.py case_A/proton_segments.out
+  python scripts/replay_proton_hopping.py case_A/proton_segments.out --dwell-fs 10
+
+Add ``--dwell-fs FLOAT`` to print a replay with a different residence time.
+The candidate records cannot recover denser sampling or different geometric
+thresholds; geometry is available only for events confirmed in the original run.
+This command also works in ordinary classical runs and standalone ``nve_batch``;
+``hnemd_batch`` and PIMD are unsupported.
+
 Fixed-cell native NVT batches reuse the NEP or qNEP radial neighbor list when
 its cutoff covers the requested distance thresholds. NPT, WPE and cases where
 that coverage cannot be established search the lane's oxygen atoms directly.

@@ -21,6 +21,7 @@ class Measure;
 class RunInput;
 
 #include "force/force.cuh"
+#include "force/oh_wall.cuh"
 #include "integrate/integrate.cuh"
 #include "integrate/batch_npt.cuh"
 #include "measure/measure.cuh"
@@ -52,13 +53,14 @@ struct HnemdWarmupState
   std::vector<int> offsets;
   std::vector<std::vector<Group>> groups;
   int number_of_types;
+  OhWallState oh_wall;
   bool same_binding(int a, const HnemdWarmupState& other, int b) const;
 };
 
 class Run
 {
 public:
-  Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false, const Atom* snapshot = nullptr, const Box* snapshot_box = nullptr);
+  Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false, const Atom* snapshot = nullptr, const Box* snapshot_box = nullptr, const OhWallState* snapshot_wall = nullptr);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
       const BatchTemperatureSchedule& temperatures, bool force_native = false,
@@ -68,7 +70,7 @@ public:
       const std::vector<HnemdLane>& lanes);
   void take_hnemd_warmup(HnemdWarmupState& state);
   void run_hnemd(const RunInput& run_input);
-  void snapshot(Atom& output, Box& output_box);
+  void snapshot(Atom& output, Box& output_box, OhWallState* output_wall = nullptr);
 
 private:
   void execute_run_in(const RunInput& run_input);
@@ -90,6 +92,7 @@ private:
   bool has_seen_dftd3_command = false;
   bool has_seen_kspace_command = false;
   bool has_replicate_ = false;
+  bool mc_pending_ = false;
   int replicate_size_[3] = {1, 1, 1};
   std::string first_potential_filename_;
   double global_time = 0.0; // run time of entire simulation (fs)
@@ -101,6 +104,7 @@ private:
   Box box;
   std::vector<Group> group;
   StructureBatchProgress* structure_progress_ = nullptr;
+  bool structure_nve_ = false;
   bool nvt_batch_ = false; // shared structure-batch inputs and per-case outputs
   std::unique_ptr<Batch_NPT> npt_;
   const BatchTemperatureSchedule* batch_temperatures_ = nullptr;
@@ -119,6 +123,7 @@ private:
   std::vector<std::vector<std::string>> nvt_output_commands_;
 
   Force force;
+  OhWall oh_wall_;
   Integrate integrate;
   Measure measure;
 };

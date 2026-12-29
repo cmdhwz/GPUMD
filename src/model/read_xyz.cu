@@ -648,7 +648,7 @@ bool batch_small_box(const BatchInput& frame, double cutoff)
 }
 
 // Only used to schedule multiple WPE waves. The live boxes and types are rechecked by Run.
-std::string batch_binding_key(const BatchInput& frame)
+std::string batch_binding_key(const BatchInput& frame, bool include_species)
 {
   std::ifstream input(frame.xyz_path, std::ios::binary);
   input.seekg(frame.offset);
@@ -662,7 +662,7 @@ std::string batch_binding_key(const BatchInput& frame)
   std::ostringstream key;
   key << n << " " << box.pbc_x << box.pbc_y << box.pbc_z << std::setprecision(17);
   for (int i = 0; i < 9; ++i) key << " " << box.cpu_h[i];
-  for (int i = 0; i < n; ++i) {
+  if (include_species) for (int i = 0; i < n; ++i) {
     const auto tokens = get_tokens(input);
     if (tokens.size() != columns || offsets[0] < 0 || offsets[0] >= columns)
       PRINT_INPUT_ERROR("Invalid atom row in WPE batch input.");
@@ -671,6 +671,25 @@ std::string batch_binding_key(const BatchInput& frame)
   return key.str();
 }
 
+std::string batch_restart_key(const RunInput& input, const std::string& path)
+{
+  std::string potential = get_filename_potential(input);
+  auto symbols = get_atom_symbols(potential);
+  Atom atom;
+  Box box{};
+  std::vector<Group> groups;
+  int velocity = 0, types = 0;
+  read_one_xyz(path, symbols, velocity, types, box, groups, atom, 0, false);
+  if (!velocity) PRINT_INPUT_ERROR("Every batch restart must contain velocities.");
+  std::ostringstream key;
+  key << std::setprecision(17) << atom.number_of_atoms << " " << box.pbc_x << box.pbc_y << box.pbc_z;
+  for (int i = 0; i < 9; ++i) key << " " << box.cpu_h[i];
+  for (size_t i = 0; i < atom.cpu_atom_symbol.size(); ++i)
+    key << " " << atom.cpu_atom_symbol[i] << " " << atom.cpu_mass[i] << " " << atom.cpu_charge[i];
+  key << " " << groups.size();
+  for (const auto& group : groups) for (int label : group.cpu_label) key << " " << label;
+  return key.str();
+}
 void initialize_batch_frame(
   const RunInput& run_input, const BatchInput& input, int& has_velocity, int& number_of_types,
   Box& box, std::vector<Group>& group, Atom& atom, bool verbose)

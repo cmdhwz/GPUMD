@@ -34,16 +34,29 @@ velocities must be present and masses, charges and group labels are checked
 against the group's reference. Other models require all restarts to have
 identical atom count, species and order, masses, charges, groups, lattice and
 periodic boundaries, with velocities present; the first file is the reference.
-Only one each of ``potential``,
-``ensemble nve``, ``compute_hac`` and ``run`` is required; a fixed ``time_step`` is optional and defaults to 1 fs;
+One each of ``potential``, ``ensemble nve`` and ``run`` is required, along with
+at least one of ``compute_hac``, ``compute_proton_hopping`` or an active
+:ref:`restrain_oh <kw_restrain_oh>` wall (at most one of each). A wall alone is
+allowed, including when its logging interval is zero.
+``hac_terms`` requires ``compute_hac``. A fixed positive ``time_step`` is optional and defaults to 1 fs;
 ``run`` must be last. One ``kspace`` command is also permitted for qNEP.
 Use a temperature-independent NEP4 or qNEP model, optionally with ZBL.
 An ordinary DeePMD-enabled GPUMD also accepts
 ``potential dp_settings.txt model.pt2`` and ``dp_batch on|off`` with the native
 backend. See :ref:`kw_pimd_batch` for model requirements and force modes.
 For qNEP, both Ewald and PPPM use independent electrostatics per trajectory.
+For example, ``compute_proton_hopping 50 1.15 0.10 100 detail geometry``
+writes the files described in :ref:`kw_npt_batch`. Their suffix is the same as
+the HAC output after removing ``hac``: for example, ``hac_step_0000000001.out``
+maps to ``proton_events_step_0000000001.out`` and similarly for the other proton
+files. Proton files append segments; HAC files are overwritten. Longer prefixes
+are considered when choosing an index fallback for long input names.
 Other commands and DFT-D3 are unsupported. WPE batch execution is experimental.
 Explicit WPE multi-trajectory qNEP uses independent WPE instances per trajectory.
+For plain ``nep4_charge1`` and ``nep4_charge2``, setting
+``GPUMD_WPE_QNEP_QUEUE=1`` opts into a shared same-cell WPE force queue.
+This requires a WPE library supporting qNEP queues; older builds without that
+support reject them. Odd trajectory counts use one padding lane with no trajectory output.
 For multi-trajectory WPE batches, every real trajectory is checked against a fresh independent
 single-cell WPE evaluation on force evaluations 1, 2, 11 and 101, and every
 ``GPUMD_WPE_BATCH_CHECK_INTERVAL`` evaluations thereafter (default 10000).
@@ -53,8 +66,8 @@ the GPU. The working directory's ``batch_diagnostics.out`` records these
 comparisons, initial center-of-mass velocities and per-trajectory energy
 reports for all batches in the invocation. Each new invocation starts a new
 diagnostics file. The main log shows batch and trajectory ranges, step
-progress at approximately 10% intervals, and completion after the HAC files
-have been written. On glibc systems, identical NEP4 summaries appear once
+progress at approximately 10% intervals, and completion after the requested
+measurements have finished. On glibc systems, identical NEP4 summaries appear once
 per invocation, including when WPE reference checks are enabled.
 This mode uses one GPU. Within each batch the cell is shared, but interactions
 and HAC are computed independently for each trajectory.

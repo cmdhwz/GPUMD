@@ -51,9 +51,10 @@ struct Segment {
   std::string backups;
 };
 struct Settings {
-  Tokens potential;
+  Tokens potential, kspace;
+  bool qnep = false, wpe = false;
   std::vector<Segment> segments;
-  int maximum = 0, beads = 0;
+  int maximum = 0, beads = 0, force_batch = 0;
   std::map<std::string, int> case_beads;
   int beads_for(const std::string& name) const {
     const auto it = case_beads.find(name);
@@ -89,7 +90,9 @@ std::string filename_key(const std::string& name)
 Settings parse(const RunInput& input, const RunInputLine* command)
 {
   Settings s;
-  if (command->tokens.size() != 3) PRINT_INPUT_ERROR("Use pimd_batch <simultaneous trajectories> <directory or multiframe.xyz>.");
+  if (command->tokens.size() != 3 && !(command->tokens.size() == 4 && command->tokens[3] == "wpe"))
+    PRINT_INPUT_ERROR("Use pimd_batch <simultaneous trajectories> <directory or multiframe.xyz> [wpe].");
+  s.wpe = command->tokens.size() == 4;
   s.maximum = positive(command->tokens[1]);
   s.source = command->tokens[2];
   Segment segment;
@@ -103,10 +106,19 @@ Settings parse(const RunInput& input, const RunInputLine* command)
     if (&line == command) { seen = true; continue; }
     if (t[0] == "potential" && (t.size() == 2 || t.size() == 3) && s.potential.empty() && s.segments.empty()) {
       s.potential = t;
+    } else if (t[0] == "pimd_force_batch" && t.size() == 2 && s.segments.empty() && !s.force_batch) {
+      s.force_batch = positive(t[1]);
     } else if (t[0] == "dp_batch" && t.size() == 2 && s.segments.empty() &&
                (t[1] == "on" || t[1] == "off")) {
       dp_option = true;
       s.batch_force = t[1] == "on";
+    } else if (t[0] == "kspace" && s.kspace.empty() && s.segments.empty()) {
+      double spacing;
+      if (!((t.size() == 2 && (t[1] == "ewald" || t[1] == "pppm")) ||
+            (t.size() == 3 && t[1] == "pppm" && is_valid_real(t[2], &spacing) &&
+             std::isfinite(spacing) && spacing >= 0.2 && spacing <= 2.0)))
+        PRINT_INPUT_ERROR("kspace requires ewald or pppm [spacing between 0.2 and 2.0].");
+      s.kspace = t;
     } else if (t[0] == "seed" && t.size() == 2 && s.segments.empty()) {
       s.seed = positive(t[1]);
     } else if (t[0] == "read_pimd_restart" && (t.size() == 2 || (t.size() == 3 && t[2] == "continue")) &&
@@ -229,18 +241,25 @@ struct Replica {
 };
 
 struct Frame {
-  int base, n;
+  int n, lane;
   double *position, *potential, *force, *virial;
 };
 
+__global__ void expand_ring_boxes(int count, const Frame* frames, const Box* rings, Box* boxes)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) boxes[i] = rings[frames[i].lane];
+}
+
 template<bool gather>
 __global__ void transfer_frames(int n, const int* frame_id, const Frame* frames,
-                                double* x, double* e, double* f, double* v)
+                                const int* offsets, int skip, double* x, double* e, double* f, double* v)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
+  if (!gather && frame_id[i] < skip) return;
   const Frame frame = frames[frame_id[i]];
-  const int j = i - frame.base;
+  const int j = i - offsets[frame_id[i]];
   if (gather) {
     for (int d = 0; d < 3; ++d) x[i + d*n] = frame.position[j + d*frame.n];
   } else {
@@ -258,32 +277,41 @@ struct RingForces {
   GPU_Vector<Box> device_frame_boxes;
   Box packed;
   GPU_Vector<double> x, e, f, v;
+  int width = 0, frame_count = 0;
 
-  explicit RingForces(const std::vector<Replica*>& lanes)
+  explicit RingForces(const std::vector<Replica*>& lanes, int requested_width = 0)
   {
     std::vector<int> host_types, host_ids;
     std::vector<Frame> desc;
-    for (auto* lane : lanes) {
+    for (size_t lane_index = 0; lane_index < lanes.size(); ++lane_index) {
+      auto* lane = lanes[lane_index];
       Atom& a = lane->atom;
       for (int bead = 0; bead < a.number_of_beads; ++bead) {
-        const int n = a.number_of_atoms, base = offsets.back();
-        if (n > INT_MAX / 9 - base) PRINT_INPUT_ERROR("Too many PIMD atoms times beads in this batch.");
-        host_types.insert(host_types.end(), a.cpu_type.begin(), a.cpu_type.end());
-        host_ids.insert(host_ids.end(), n, static_cast<int>(desc.size()));
-        offsets.push_back(base+n);
-        desc.push_back({base,n,a.position_beads[bead].data(),a.potential_beads[bead].data(),
+        const int n = a.number_of_atoms;
+        const bool first_batch = !requested_width || static_cast<int>(desc.size()) < requested_width;
+        if (first_batch) {
+          const int base = offsets.back();
+          if (n > INT_MAX / 9 - base) PRINT_INPUT_ERROR("Too many PIMD atoms times beads in this batch.");
+          host_types.insert(host_types.end(), a.cpu_type.begin(), a.cpu_type.end());
+          host_ids.insert(host_ids.end(), n, static_cast<int>(desc.size()));
+          offsets.push_back(base+n);
+        }
+        desc.push_back({n,static_cast<int>(lane_index),a.position_beads[bead].data(),a.potential_beads[bead].data(),
                         a.force_beads[bead].data(),a.virial_beads[bead].data()});
       }
     }
     const int n = offsets.back();
-    boxes.resize(desc.size());
+    frame_count = static_cast<int>(desc.size());
+    width = requested_width ? std::min(requested_width, frame_count) : frame_count;
+    boxes.resize(width);
     frames.resize(desc.size()); frames.copy_from_host(desc.data());
     frame_ids.resize(n); frame_ids.copy_from_host(host_ids.data());
     types.resize(n); types.copy_from_host(host_types.data());
+    device_offsets.resize(offsets.size()); device_offsets.copy_from_host(offsets.data());
     x.resize(3*n); e.resize(n); f.resize(3*n); v.resize(9*n);
   }
 
-  void update_boxes(const std::vector<Replica*>& lanes, bool native, bool changing)
+  void update_boxes(const std::vector<Replica*>& lanes, bool native, bool changing, const Box* device_rings = nullptr)
   {
     size_t frame = 0;
     for (auto* lane : lanes) {
@@ -297,15 +325,16 @@ struct RingForces {
         cell.thickness_y = volume / cell.get_area(1);
         cell.thickness_z = volume / cell.get_area(2);
       }
-      for (int k = 0; k < lane->atom.number_of_beads; ++k) boxes[frame++] = cell;
+      for (int k = 0; k < lane->atom.number_of_beads && frame < boxes.size(); ++k) boxes[frame++] = cell;
     }
     if (!native) return;
     if (device_frame_boxes.size() == 0) {
       device_frame_boxes.resize(boxes.size());
-      device_offsets.resize(offsets.size());
-      device_offsets.copy_from_host(offsets.data());
     }
-    device_frame_boxes.copy_from_host(boxes.data());
+    if (device_rings) {
+      expand_ring_boxes<<<(width+127)/128,128>>>(width, frames.data(), device_rings, device_frame_boxes.data());
+      GPU_CHECK_KERNEL
+    } else device_frame_boxes.copy_from_host(boxes.data());
     packed = boxes.front();
     packed.batch_mode = packed.native_force_batch = true;
     packed.npt_batch = changing;
@@ -320,32 +349,35 @@ struct RingForces {
   void compute(DP* dp, Force& force, bool batch, const std::vector<Replica*>& lanes, Box* device_boxes)
   {
     const int n = offsets.back(), grid = (n-1)/128+1;
-    transfer_frames<true><<<grid,128>>>(n,frame_ids.data(),frames.data(),x.data(),e.data(),f.data(),v.data());
-    GPU_CHECK_KERNEL
-    if (!dp) {
-      // Force::compute wraps its position argument. Keep the physical ring in continuous coordinates.
-      force.compute(packed,x,types,{},e,f,v);
-    }
-#ifdef USE_DEEPMD
-    else {
-      const bool ok = batch ? dp->compute_frame_batch(boxes,offsets,types,x,e,f,v,device_boxes,lanes.front()->atom.number_of_beads)
-                            : dp->compute_frame_reference(boxes,offsets,types,x,e,f,v);
-      if (!ok) {
-        if (batch && device_boxes) {
-          std::vector<Box> failed_boxes(lanes.size());
-          CHECK(gpuMemcpy(failed_boxes.data(), device_boxes, failed_boxes.size() * sizeof(Box), gpuMemcpyDeviceToHost));
-          for (size_t i = 0; i < lanes.size(); ++i)
-            if (!std::isfinite(failed_boxes[i].cpu_h[0]))
-              PRINT_INPUT_ERROR(("Invalid PIMD pressure/cell update in " + lanes[i]->directory).c_str());
-        }
-        PRINT_INPUT_ERROR("DeePMD could not evaluate the requested pimd_batch backend.");
+    for (int first = 0; first < frame_count; first += width) {
+      const int start = std::min(first, frame_count - width);
+      transfer_frames<true><<<grid,128>>>(n,frame_ids.data(),frames.data()+start,device_offsets.data(),0,x.data(),e.data(),f.data(),v.data());
+      GPU_CHECK_KERNEL
+      if (!dp) {
+        // Force::compute wraps its position argument. Keep the physical ring in continuous coordinates.
+        force.compute(packed,x,types,{},e,f,v);
       }
-    }
+#ifdef USE_DEEPMD
+      else {
+        const bool ok = batch ? dp->compute_frame_batch(boxes,offsets,types,x,e,f,v,device_boxes,lanes.front()->atom.number_of_beads)
+                              : dp->compute_frame_reference(boxes,offsets,types,x,e,f,v);
+        if (!ok) {
+          if (batch && device_boxes) {
+            std::vector<Box> failed_boxes(lanes.size());
+            CHECK(gpuMemcpy(failed_boxes.data(), device_boxes, failed_boxes.size() * sizeof(Box), gpuMemcpyDeviceToHost));
+            for (size_t i = 0; i < lanes.size(); ++i)
+              if (!std::isfinite(failed_boxes[i].cpu_h[0]))
+                PRINT_INPUT_ERROR(("Invalid PIMD pressure/cell update in " + lanes[i]->directory).c_str());
+          }
+          PRINT_INPUT_ERROR("DeePMD could not evaluate the requested pimd_batch backend.");
+        }
+      }
 #endif
-    const bool sample = dp || packed.batch_sample_virial;
-    transfer_frames<false><<<grid,128>>>(n,frame_ids.data(),frames.data(),x.data(),
-                                       sample ? e.data() : nullptr,f.data(),sample ? v.data() : nullptr);
-    GPU_CHECK_KERNEL
+      const bool sample = dp || packed.batch_sample_virial;
+      transfer_frames<false><<<grid,128>>>(n,frame_ids.data(),frames.data()+start,device_offsets.data(),first-start,x.data(),
+                                         sample ? e.data() : nullptr,f.data(),sample ? v.data() : nullptr);
+      GPU_CHECK_KERNEL
+    }
   }
 };
 
@@ -355,6 +387,9 @@ std::string protocol(const Settings& s, int index, const std::string& case_name)
   out << std::setprecision(17) << s.potential[1];
   if (s.deepmd()) out << ' ' << s.potential[2];
   out << ' ' << s.model_hashes << ' ' << s.batch_force;
+  if (s.force_batch) out << " pimd_force_batch " << s.force_batch;
+  if (!s.kspace.empty()) for (const auto& token : s.kspace) out << ' ' << token;
+  if (s.wpe) out << " wpe";
   for (int i = 0; i <= index; ++i) {
     const auto& seg = s.segments[i];
     out << '\n' << seg.steps << ' ' << seg.dt;
@@ -449,7 +484,8 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
 {
   Force force;
 #ifdef GPUMD_WPE_ENABLED
-  bool use_wpe = !dp;
+  bool use_wpe = !dp && (!settings.qnep || settings.wpe);
+  if (settings.qnep && !settings.wpe) force.set_nve_batch_native(true);
 #else
   const bool use_wpe = false;
 #endif
@@ -504,6 +540,17 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
     const bool host_cells = !dp || !settings.batch_force || mixed;
     int frame_count = 0;
     for (const auto* r : lanes) frame_count += r->atom.number_of_beads;
+    if (settings.force_batch) {
+      if (changing)
+        PRINT_INPUT_ERROR("pimd_force_batch requires fixed cells.");
+      const auto* first = lanes.front();
+      for (const auto* r : lanes)
+        if (r->atom.cpu_type != first->atom.cpu_type ||
+            r->box.pbc_x != first->box.pbc_x || r->box.pbc_y != first->box.pbc_y ||
+            r->box.pbc_z != first->box.pbc_z ||
+            !std::equal(r->box.cpu_h, r->box.cpu_h + 9, first->box.cpu_h))
+          PRINT_INPUT_ERROR("pimd_force_batch requires identical atom types and cells within each group.");
+    }
     printf("pimd_batch: segment %d, %zu lanes, %d frames, starting at step %d of %d.\n",
            stage + 1, lanes.size(), frame_count, begin, seg.steps);
     std::fflush(stdout);
@@ -514,6 +561,8 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
     auto initialize_wpe = [&](Replica* r) {
       if (!r->wpe_force.get_number_of_potentials()) {
         r->wpe_force.wpe_process_command(settings.potential, r->atom.number_of_atoms, r->box);
+        if (settings.wpe && !settings.kspace.empty())
+          r->wpe_force.wpe_process_command(settings.kspace, r->atom.number_of_atoms, r->box);
         r->wpe_force.parse_potential(settings.potential, r->box, r->atom.number_of_atoms, input);
       }
     };
@@ -531,7 +580,7 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
           const double area = r->box.get_area(d);
           if (!std::isfinite(area) || area <= 0)
             PRINT_INPUT_ERROR("Invalid PIMD batch cell area.");
-          if (volume / area < 3 * cutoff) return false;
+          if (!settings.wpe && volume / area < 3 * cutoff) return false;
         }
       }
       return true;
@@ -543,17 +592,29 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
       std::fill(output_forces.begin(), output_forces.end(), &force);
       printf("pimd_batch: falling back to native NEP batch for the entire group (cell or eco compatibility).\n");
     };
-    if (use_wpe && !wpe_compatible()) fallback_native();
+    const bool join = use_wpe && settings.wpe;
+    if (join) {
+      if (changing || frame_count > WPE_MAX_QUEUE_LANES || !wpe_compatible())
+        PRINT_INPUT_ERROR("pimd_batch wpe requires fixed fully periodic cells, no eco, and at most 128 frames per group.");
+      for (auto* r : lanes) {
+        const auto& h = r->box.cpu_h;
+        if (h[1] != 0 || h[2] != 0 || h[3] != 0 || h[5] != 0 || h[6] != 0 || h[7] != 0 ||
+            r->atom.cpu_type != lanes.front()->atom.cpu_type ||
+            !std::equal(h, h + 9, lanes.front()->box.cpu_h))
+          PRINT_INPUT_ERROR("pimd_batch wpe requires identical atom types and orthogonal cells in each group.");
+      }
+    }
+    if (use_wpe && !join && !wpe_compatible()) fallback_native();
     if (use_wpe) {
       std::vector<PimdWpeFrame> frames;
       for (size_t lane = 0; lane < lanes.size(); ++lane) {
         auto* r = lanes[lane];
-        initialize_wpe(r);
+        if (!join) initialize_wpe(r);
         if (r->wpe_positions.empty()) {
           r->wpe_positions.resize(r->atom.number_of_beads);
           for (auto& position : r->wpe_positions) position.resize(3 * r->atom.number_of_atoms);
         }
-        output_forces[lane] = &r->wpe_force;
+        output_forces[lane] = &(join ? lanes.front() : r)->wpe_force;
         const int n = r->atom.number_of_atoms;
         max_atoms = std::max(max_atoms, n);
         for (int bead = 0; bead < r->atom.number_of_beads; ++bead)
@@ -567,6 +628,8 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
     if (use_wpe) for (auto* r : lanes) {
       // WPE supplies forces only; GPUMD retains the actual SCR integrator.
       Tokens wpe_ensemble = seg.ensemble_for(r->state.case_name);
+      if (join && r != lanes.front()) continue;
+      if (join) wpe_ensemble[2] = std::to_string(frame_count);
       wpe_ensemble[1] = "pimd";
       r->wpe_force.wpe_process_command(wpe_ensemble, r->atom.number_of_atoms, r->box);
       for (const auto& dump : seg.dumps) r->wpe_force.wpe_process_command(dump, r->atom.number_of_atoms, r->box);
@@ -575,7 +638,7 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
 #endif
     auto initialize_native = [&]() {
       if (forces) return;
-      forces.reset(new RingForces(lanes));
+      forces.reset(new RingForces(lanes, settings.force_batch));
       if (host_cells) forces->update_boxes(lanes, !dp, changing);
       if (!dp && !force.get_number_of_potentials()) {
         Box model_box = *boxes.front();
@@ -590,9 +653,10 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
         prepare_pimd_wpe_frames(device_frames.data(), integrators.front()->pimd_batch_device_boxes(),
                                 frame_count, max_atoms);
         for (auto* r : lanes) {
-          auto& potential = r->wpe_force.get_potential(0);
+          auto* owner = join ? lanes.front() : r;
+          auto& potential = owner->wpe_force.get_potential(0);
           for (int bead = 0; bead < r->atom.number_of_beads; ++bead)
-            potential.compute(r->box, r->atom.type, r->wpe_positions[bead],
+            potential.compute(owner->box, owner->atom.type, r->wpe_positions[bead],
               r->atom.potential_beads[bead], r->atom.force_beads[bead], r->atom.virial_beads[bead]);
         }
         return;
@@ -615,7 +679,8 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
           initialize_native();
         } else
 #endif
-        if (!use_wpe) forces->update_boxes(lanes, !dp, true);
+        if (!use_wpe) forces->update_boxes(lanes, !dp, true,
+          settings.qnep ? integrators.front()->pimd_batch_device_boxes() : nullptr);
       }
       const bool restart_due = seg.restart_interval && (step+1) % seg.restart_interval == 0;
       bool output_due = restart_due;
@@ -624,7 +689,10 @@ void run_group(const Settings& settings, std::vector<Replica*>& lanes, DP* dp, c
         output_due = true;
         sample_centroid = sample_centroid || dump.second;
       }
-      if (!dp && !use_wpe) forces->packed.batch_sample_virial = changing || sample_centroid;
+      if (!dp && !use_wpe) {
+        forces->packed.batch_sample_virial = changing || sample_centroid;
+        forces->packed.batch_pppm_total_only = settings.qnep && changing && !sample_centroid;
+      }
       compute_forces();
       Integrate::pimd_batch_compute2(seg.dt,step,seg.steps,no_constraints,integrators,atoms,boxes,thermos,sample_centroid);
       if (output_due && changing && !host_cells) integrators.front()->pimd_batch_sync_boxes(boxes);
@@ -708,8 +776,24 @@ bool execute_pimd_batch(const RunInput& input)
   std::string settings_file = settings.potential[1];
   std::ifstream header(settings_file);
   auto tokens = get_tokens(header);
-  if (tokens.empty() || (settings.deepmd() ? tokens[0] != "dp" : (tokens[0] != "nep4" && tokens[0] != "nep4_zbl")))
-    PRINT_INPUT_ERROR("Use potential <nep4 or nep4_zbl file> or potential <dp settings> <DeePMD model> with pimd_batch.");
+  settings.qnep = !settings.deepmd() && !tokens.empty() &&
+    (tokens[0] == "nep4_charge1" || tokens[0] == "nep4_charge2");
+  if (settings.force_batch && (!settings.qnep || settings.wpe))
+    PRINT_INPUT_ERROR("pimd_force_batch requires the native qNEP backend.");
+  if (tokens.empty() || (settings.deepmd() ? tokens[0] != "dp" :
+      (tokens[0] != "nep4" && tokens[0] != "nep4_zbl" && !settings.qnep)))
+    PRINT_INPUT_ERROR("pimd_batch requires nep4, nep4_zbl, nep4_charge1/2, or DeePMD.");
+  if (!settings.kspace.empty() && !settings.qnep)
+    PRINT_INPUT_ERROR("kspace in pimd_batch requires nep4_charge1 or nep4_charge2.");
+  if (settings.qnep) for (const auto& segment : settings.segments)
+    for (const auto& dump : segment.dumps) if (dump[0] == "dump_xyz")
+      for (size_t i = 3; i < dump.size(); ++i)
+        if (dump[i] == "charge") PRINT_INPUT_ERROR("qNEP charge output is unavailable in pimd_batch XYZ.");
+  if (settings.wpe && !settings.qnep)
+    PRINT_INPUT_ERROR("pimd_batch wpe requires nep4_charge1 or nep4_charge2.");
+#ifndef GPUMD_WPE_ENABLED
+  if (settings.wpe) PRINT_INPUT_ERROR("pimd_batch wpe requires a WPE-enabled executable.");
+#endif
   int largest = 0;
   for (const auto& item : inputs) {
     if (item.number_of_atoms < 2 || item.number_of_atoms > INT_MAX/9/settings.beads_for(batch_case_name(item.output_dir)))
@@ -733,8 +817,10 @@ bool execute_pimd_batch(const RunInput& input)
   const char* backend = !dp ? "native NEP batch" :
     (settings.batch_force ? "DeePMD batch" : "DeePMD single-frame reference");
 #ifdef GPUMD_WPE_ENABLED
-  if (!dp) backend = "WPE PIMD queue (subject to compatibility fallback)";
+  if (!dp && !settings.qnep) backend = "WPE PIMD queue (subject to compatibility fallback)";
+  if (settings.wpe) backend = "WPE qNEP shared PIMD queue";
 #endif
+  if (settings.qnep && !settings.wpe) backend = "native qNEP batch";
   printf("pimd_batch: %zu trajectories, up to %zu at once, default %d beads, %s, seed %llu.\n",
          inputs.size(),std::min(maximum,inputs.size()),settings.beads,backend,settings.seed);
   std::set<unsigned long long> resumed_streams;
@@ -757,7 +843,7 @@ bool execute_pimd_batch(const RunInput& input)
     int batch_frames = 0;
     while (last < inputs.size() && last - first < maximum) {
       const int beads = settings.beads_for(batch_case_name(inputs[last].output_dir));
-      if (batch_frames + beads > 65535 ||
+      if (batch_frames + beads > (settings.wpe ? WPE_MAX_QUEUE_LANES : 65535) ||
           batch_atoms + static_cast<long long>(inputs[last].number_of_atoms) * beads > INT_MAX / 9) break;
       batch_frames += beads;
       batch_atoms += static_cast<long long>(inputs[last].number_of_atoms) * beads;
