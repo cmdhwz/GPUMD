@@ -22,13 +22,20 @@ Run simulation according to the inputs in the run.in file.
 #include "integrate/ensemble.cuh"
 #include "integrate/integrate.cuh"
 #include "measure/measure.cuh"
+#include "measure/qhc.cuh"
 #include "measure/proton_hopping.cuh"
 #include "minimize/minimize.cuh"
+#include "force/nep.cuh"
+#include "force/nep_charge.cuh"
+#include "force/nep_multigpu.cuh"
 #include "model/box.cuh"
 #include "model/read_xyz.cuh"
+#include "measure/batch_heat.cuh"
 #include "phonon/hessian.cuh"
 #include "replicate.cuh"
 #include "run.cuh"
+#include "pimd_batch.cuh"
+#include "measure/slab_dynamics.cuh"
 #include "utilities/batch_diagnostics.cuh"
 #include "utilities/error.cuh"
 #include "utilities/compact_nep.cuh"
@@ -42,6 +49,16 @@ Run simulation according to the inputs in the run.in file.
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <fstream>
+
+struct QhcBatchLane {
+  Atom atom;
+  Box box;
+  std::vector<Group> group;
+  GPU_Vector<double> thermo;
+  std::unique_ptr<QHC> action;
+  int offset;
+};
 
 static __global__ void gpu_batch_energy(
   int n, int total, const double* mass, const double* velocity,
@@ -204,7 +221,7 @@ static bool parse_initial_replicate(
 
 Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
          unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
-         const BatchTemperatureSchedule& temperatures, bool force_native, StructureBatchProgress* progress)
+         const BatchTemperatureSchedule& temperatures, StructureBackend backend, StructureBatchProgress* progress)
   : structure_progress_(progress), nvt_batch_(true), batch_temperatures_(&temperatures), nvt_ids_(ids), nvt_seed_(seed)
 {
   const bool npt = !pressures.empty();
@@ -303,7 +320,9 @@ Run::Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const
   allocate_memory_gpu(group, atom, thermo);
 #ifdef GPUMD_WPE_ENABLED
   box.native_force_batch = force.set_nvt_batch_info(nvt_boxes_, !npt && same_cell && same_size && same_type);
-  if (force_native) {
+  if (backend == StructureBackend::Wpe && box.native_force_batch)
+    PRINT_INPUT_ERROR("nvt_batch wpe requires equal cells, PBC, atom counts and type order. Use width 1 or native for mixed inputs.");
+  if (backend == StructureBackend::Native) {
     force.set_nve_batch_native(true);
     box.native_force_batch = true;
   }
@@ -443,6 +462,7 @@ Run::Run(const std::vector<const HnemdWarmupState*>& warmups, const std::vector<
     if (source.command != oh_wall_.state.command)
       PRINT_INPUT_ERROR("Inconsistent restrain_oh warmup settings.");
     if (!source.hosts.empty()) oh_wall_.state.hosts.push_back(source.hosts.at(source_lanes[b]));
+    if (!source.fixed_pairs.empty()) oh_wall_.state.fixed_pairs.push_back(source.fixed_pairs.at(source_lanes[b]));
   }
   if (!oh_wall_.state.command.empty())
     oh_wall_.configure(oh_wall_.state.command, atom, box, nvt_lane_offsets_);
@@ -472,6 +492,7 @@ void Run::run_hnemd(const RunInput& run_input)
 }
 
 Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files, const std::vector<std::string>& batch_outputs, double batch_temperature, const std::string& reference_file, bool native_batch, bool hnemd_batch, const Atom* snapshot, const Box* snapshot_box, const OhWallState* snapshot_wall)
+  : integrate{}
 {
 #ifdef GPUMD_WPE_ENABLED
   force.set_nve_batch_native(native_batch);
@@ -495,6 +516,10 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
     box.native_force_batch = native_batch;
     box.batch_count = batch_files.size();
     atom.batch_outputs = batch_outputs;
+    if (nve_batch && run_input.contains("restrain_oh")) {
+      for (const auto& path : batch_files)
+        nve_restart_stems_.push_back(path.substr(0, path.size() - 4));
+    }
     integrate.set_batch_temperature(batch_temperature);
   }
   first_potential_filename_ = get_first_potential_filename(run_input);
@@ -555,6 +580,8 @@ Run::Run(const RunInput& run_input, const std::vector<std::string>& batch_files,
     oh_wall_.state.command = snapshot_wall->command;
     if (!snapshot_wall->hosts.empty())
       oh_wall_.state.hosts.assign(box.batch_count, snapshot_wall->hosts.at(0));
+    if (!snapshot_wall->fixed_pairs.empty())
+      oh_wall_.state.fixed_pairs.assign(box.batch_count, snapshot_wall->fixed_pairs.at(0));
     std::vector<int> offsets;
     for (int b = 0; b <= box.batch_count; ++b)
       offsets.push_back(b * (atom.number_of_atoms / box.batch_count));
@@ -633,14 +660,22 @@ void Run::execute_run_in(const RunInput& run_input)
       }
       first_effective_command = false;
       if (nvt_batch_ && tokens[0] == "velocity") continue;
+      if (nvt_batch_ && (slab_command(tokens[0]) || tokens[0] == "nemd_output" || tokens[0] == "nemd_checkpoint" || tokens[0] == "compute" || tokens[0] == "interface_geometry" || tokens[0] == "compute_interface_profile" || tokens[0] == "compute_interface_dos" || tokens[0] == "compute_interface_shc")) {
+        heat_output_commands_.push_back(tokens);
+        continue;
+      }
       if (tokens[0] == "compute_proton_hopping" || (nvt_batch_ && (tokens[0] == "dump_xyz" || tokens[0] == "dump_netcdf" || tokens[0] == "dump_thermo" || tokens[0] == "dump_restart"))) {
         nvt_output_commands_.push_back(tokens);
         continue;
       }
+      if (tokens[0] != "run") stage_commands_.push_back(tokens);
+      if (box.batch_mode && !box.hnemd_batch && tokens[0] == "compute_qhc") continue;
       parse_one_keyword(tokens, run_input);
     }
   }
 
+  if (!pimd_input_.empty() || pimd_dump_.interval)
+    PRINT_INPUT_ERROR("PIMD restart commands must be followed by a run.");
   if (integrate.has_ensemble()) {
     PRINT_INPUT_ERROR("The last ensemble is not followed by a run.");
   }
@@ -662,6 +697,7 @@ void Run::compute_force()
 {
   if (is_pimd(integrate.get_type())) {
     for (int k = 0; k < integrate.get_number_of_beads(); ++k) {
+      box.neighbor_slot = k;
       force.compute(
         box,
         atom.position_beads[k],
@@ -673,6 +709,7 @@ void Run::compute_force()
         atom.velocity_beads[k],
         atom.mass);
     }
+    box.neighbor_slot = 0;
   } else {
     force.compute(
       box,
@@ -689,8 +726,66 @@ void Run::compute_force()
   }
 }
 
-void Run::perform_a_run(const int number_of_steps)
+void Run::perform_a_run(const int number_of_steps, const RunInput& run_input)
 {
+  const bool has_qhc = std::any_of(stage_commands_.begin(), stage_commands_.end(),
+    [](const std::vector<std::string>& t) { return t[0] == "compute_qhc"; });
+  if (has_qhc) {
+    if (std::count_if(stage_commands_.begin(), stage_commands_.end(),
+        [](const std::vector<std::string>& t) { return t[0] == "compute_qhc"; }) != 1)
+      PRINT_INPUT_ERROR("Use compute_qhc once per stage.");
+    const auto type = integrate.get_type();
+    if (type == EnsembleType::NVE && integrate.get_temperature1() != integrate.get_temperature2()) {
+      int potentials = 0;
+      for (const auto& line : run_input.lines()) {
+        if (line.tokens.size() < 2 || line.tokens[0] != "potential") continue;
+        if (potentials++ >= force.get_number_of_potentials()) break;
+        std::ifstream file(get_compact_nep_filename(line.tokens[1]));
+        std::string header;
+        file >> header;
+        if (header == "nep4_temperature" || header == "nep4_zbl_temperature")
+          PRINT_INPUT_ERROR("compute_qhc rejects an inherited temperature ramp with a temperature-dependent NEP in NVE.");
+      }
+    }
+    const bool fixed = type == EnsembleType::NVE || is_standard_nvt(type) ||
+      (is_pimd(type) && integrate.get_num_target_pressure_components() == 0);
+    const char* driven[] = {"deform", "add_force", "add_spring", "add_efield", "add_random_force",
+      "compute_hnemd", "compute_hnemdec", "compute_hnema", "plumed", "electron_stop", "enhanced_sampling", "active", "restrain_oh", "move"};
+    bool invalid_action = oh_wall_.active();
+    for (const auto& t : stage_commands_)
+      for (const char* name : driven) invalid_action = invalid_action || t[0] == name;
+    if (!fixed || (box.batch_mode && (box.hnemd_batch || box.npt_batch || structure_heat_)) || max_distance_per_step > 0 || !std::isfinite(time_step) ||
+        time_step <= 0 || mc_pending_ || invalid_action)
+      PRINT_INPUT_ERROR("compute_qhc requires fixed-cell, fixed-step equilibrium NVE/NVT or PIMD/RPMD/TRPMD.");
+    const auto check_output = [](const std::vector<std::vector<std::string>>& commands) {
+      for (const auto& t : commands) {
+        if (t.size() < 3 || (t[0] != "dump_xyz" && t[0] != "dump_netcdf")) continue;
+        std::string name = t[2].substr(t[2].find_last_of("/\\") + 1);
+#ifdef _WIN32
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+#endif
+        if (name.compare(0, 3, "qhc") == 0 &&
+            (name.find('*') != std::string::npos ||
+             (name.size() >= 4 && (name.compare(name.size() - 4, 4, ".out") == 0 ||
+                                   name.compare(name.size() - 4, 4, ".bin") == 0))))
+          PRINT_INPUT_ERROR("Trajectory output conflicts with compute_qhc output names.");
+      }
+    };
+    check_output(stage_commands_);
+    check_output(nvt_output_commands_);
+  }
+  for (const auto& t : stage_commands_) if (slab_command(t[0]) ||
+      (t[0] == "compute_interface_profile" && t.size() == 7 && t[6] == "1")) {
+    const auto type = integrate.get_type();
+    const bool fixed = type == EnsembleType::NVE || is_standard_nvt(type) ||
+      type == EnsembleType::HEAT_LAN || type == EnsembleType::HEAT_PROFILE ||
+      type == EnsembleType::HEAT_NHC || type == EnsembleType::HEAT_BDP ||
+      type == EnsembleType::HEAT_TTM || type == EnsembleType::TTM;
+    if (!fixed || max_distance_per_step > 0 || !std::isfinite(time_step) || time_step <= 0 ||
+        mc_pending_ || std::any_of(stage_commands_.begin(), stage_commands_.end(),
+          [](const std::vector<std::string>& command) { return command[0] == "deform"; }))
+      PRINT_INPUT_ERROR("Interface slab sampling requires fixed-step classical MD with a fixed cell and species.");
+  }
   if ((oh_wall_.active() && is_pimd(integrate.get_type())) ||
       (mc_pending_ && !oh_wall_.state.hosts.empty()))
     PRINT_INPUT_ERROR("restrain_oh does not support PIMD or MC type swapping.");
@@ -699,7 +794,15 @@ void Run::perform_a_run(const int number_of_steps)
     PRINT_INPUT_ERROR("hnemd_terms on requires a fixed positive time_step.");
   if (nvt_batch_) {
     const auto& overrides = batch_temperatures_->at(batch_stage_++);
-    if (!structure_nve_) {
+    if (has_qhc && !structure_nve_) {
+      for (size_t b = 0; b < nvt_ids_.size(); ++b) {
+        const auto entry = overrides.find(nvt_ids_[b]);
+        const double start = entry == overrides.end() ? integrate.get_temperature1() : entry->second.first;
+        const double stop = entry == overrides.end() ? integrate.get_temperature2() : entry->second.second;
+        if (start != stop) PRINT_INPUT_ERROR("compute_qhc requires constant batch temperatures.");
+      }
+    }
+    if (!structure_nve_ && !structure_heat_) {
       atom.batch_hac_temperatures.resize(nvt_ids_.size());
       for (size_t b = 0; b < nvt_ids_.size(); ++b) {
         const auto entry = overrides.find(nvt_ids_[b]);
@@ -725,6 +828,7 @@ void Run::perform_a_run(const int number_of_steps)
       // Keep Langevin draws distinct from the SCR generator in a mixed schedule.
       const auto lan_seed = npt_ ? (nvt_seed_ ^ (1ULL << 63)) : nvt_seed_;
       integrate.set_batch_rng(lan_seed, nvt_ids_, nvt_lane_offsets_, nvt_lane_offsets_gpu_.data(), targets);
+      integrate.set_batch_groups(nvt_groups_);
     }
   }
   std::unique_ptr<ProtonHopping> proton_hopping;
@@ -738,11 +842,15 @@ void Run::perform_a_run(const int number_of_steps)
     if (command != nvt_output_commands_.end()) {
       if (max_distance_per_step > 0 || !std::isfinite(time_step) || time_step <= 0)
         PRINT_INPUT_ERROR("compute_proton_hopping requires a fixed positive time_step.");
-      if (box.hnemd_batch || is_pimd(integrate.get_type()))
-        PRINT_INPUT_ERROR("compute_proton_hopping does not support hnemd_batch or PIMD.");
+      if ((box.hnemd_batch && (atom.hnemd_lanes.empty() || !box.native_force_batch)) || is_pimd(integrate.get_type()))
+        PRINT_INPUT_ERROR("compute_proton_hopping supports single-direction native HNEMD only and does not support PIMD.");
       std::vector<int> offsets;
       std::vector<std::string> directories;
-      if (nvt_batch_) {
+      if (box.hnemd_batch) {
+        offsets = nvt_lane_offsets_;
+        for (const auto& path : atom.batch_outputs)
+          directories.push_back(path.substr(0, path.find_last_of('/')));
+      } else if (nvt_batch_) {
         offsets = nvt_lane_offsets_;
         directories = nvt_directories_;
       } else if (box.batch_mode) {
@@ -763,14 +871,82 @@ void Run::perform_a_run(const int number_of_steps)
     for (const auto& directory : nvt_directories_) atom.batch_outputs.push_back(directory + "/hac.out");
   }
   integrate.initialize(time_step, atom, box, group);
+  if (lift_pimd_) integrate.pimd_batch_lift_legacy(box, atom);
+  BatchHeatOutput heat_output;
+  if (structure_heat_) heat_output.initialize(heat_output_commands_, nvt_directories_, nvt_boxes_,
+    nvt_groups_, nvt_lane_offsets_, atom, integrate, force, run_input, first_potential_filename_, number_of_types, time_step, number_of_steps);
   std::vector<std::unique_ptr<Batch_Output>> batch_outputs;
   if (nvt_batch_) {
     for (int b = 0; b < box.batch_count; ++b) {
       batch_outputs.emplace_back(new Batch_Output(nvt_output_commands_, nvt_directories_[b], atom,
-        nvt_lane_offsets_[b], nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b], nvt_groups_[b]));
+        nvt_lane_offsets_[b], nvt_lane_offsets_[b + 1] - nvt_lane_offsets_[b], nvt_groups_[b], heat_output.compact_writer()));
     }
   }
-  if (!nvt_batch_ || structure_hac) measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
+  std::vector<std::string> replay_lines;
+  if (has_qhc) {
+    int potentials = 0;
+    for (const auto& line : run_input.lines()) {
+      if (line.tokens.empty()) continue;
+      if (line.tokens[0] == "potential") {
+        if (potentials++ < force.get_number_of_potentials()) replay_lines.push_back(line.raw_line);
+      } else if (line.tokens[0] == "kspace" || line.tokens[0] == "dftd3") {
+        replay_lines.push_back(line.raw_line);
+      }
+    }
+    for (const auto& tokens : stage_commands_) {
+      if (tokens[0] == "dump_observer") {
+        replay_lines.push_back("dump_observer " + tokens[1]);
+      }
+    }
+    if (!box.batch_mode) measure.set_replay_run_input(replay_lines);
+  }
+  std::vector<std::unique_ptr<QhcBatchLane>> qhc_lanes;
+  if (has_qhc && box.batch_mode) {
+    const auto command = std::find_if(stage_commands_.begin(), stage_commands_.end(),
+      [](const std::vector<std::string>& t) { return t[0] == "compute_qhc"; });
+    for (int b = 0; b < box.batch_count; ++b) {
+      std::unique_ptr<QhcBatchLane> lane(new QhcBatchLane);
+      lane->offset = nvt_batch_ ? nvt_lane_offsets_[b] : b * (atom.number_of_atoms / box.batch_count);
+      const int n = nvt_batch_ ? nvt_lane_offsets_[b + 1] - lane->offset : atom.number_of_atoms / box.batch_count;
+      lane->atom.number_of_atoms = n;
+      lane->atom.type.resize(n);
+      lane->atom.mass.resize(n);
+      lane->atom.type.copy_from_device(atom.type.data() + lane->offset, n);
+      lane->atom.mass.copy_from_device(atom.mass.data() + lane->offset, n);
+      lane->box = nvt_batch_ ? nvt_boxes_[b] : box;
+      lane->box.batch_mode = false;
+      lane->box.native_force_batch = false;
+      lane->box.batch_count = 1;
+      lane->box.batch_boxes_host = nullptr;
+      lane->box.batch_boxes_device = nullptr;
+      lane->box.batch_atom_lane = nullptr;
+      lane->box.batch_lane_offsets_host = nullptr;
+      lane->box.batch_lane_offsets_device = nullptr;
+      lane->action.reset(new QHC(*command));
+      lane->action->set_replay_lines(replay_lines);
+#ifdef GPUMD_WPE_ENABLED
+      lane->action->set_replay_context(!box.native_force_batch, box.batch_count);
+#else
+      lane->action->set_replay_context(false, box.batch_count);
+#endif
+      if (nvt_batch_) {
+        lane->action->set_output_directory(nvt_directories_[b] + "/");
+        lane->action->set_default_temperature(atom.batch_hac_temperatures[b]);
+      } else {
+        const std::string& name = atom.batch_outputs[b];
+        if (name.size() < 7 || name.compare(0, 3, "hac") || name.compare(name.size() - 4, 4, ".out"))
+          PRINT_INPUT_ERROR("Invalid nve_batch QHC output filename.");
+        lane->action->set_output_suffix(name.substr(3, name.size() - 7));
+        lane->action->set_default_temperature(integrate.get_temperature2());
+      }
+      lane->action->set_packed_source(atom, lane->offset);
+      lane->action->pre_run(number_of_steps, time_step, integrate, lane->group, lane->atom, lane->box, force);
+      qhc_lanes.push_back(std::move(lane));
+    }
+  }
+  box.set_is_orthogonal();
+  if (!nvt_batch_ || structure_hac) measure.pre_run(
+    number_of_steps, time_step, integrate, group, atom, box, force, velocity.do_velocity_correction);
 
   if (box.batch_mode) box.batch_sample_virial = box.hnemd_batch || box.npt_batch || structure_hac;
   box.batch_pppm_total_only = box.npt_batch;
@@ -791,7 +967,76 @@ void Run::perform_a_run(const int number_of_steps)
     } else paths.push_back("oh_wall.out");
     oh_wall_.begin_run(paths);
   }
-  compute_force();
+  std::function<void(int)> ring_force;
+  if (is_pimd(integrate.get_type()) && !box.batch_mode)
+    ring_force = single_ring_force(run_input, stage_commands_, has_seen_dftd3_command, atom, box,
+      integrate.get_num_target_pressure_components() > 0, number_of_steps);
+  // Unknown consumers and coupled electron baths require the complete force outputs.
+  const auto ensemble = integrate.get_type();
+  const bool heat = !box.batch_mode && (ensemble == EnsembleType::HEAT_LAN ||
+    ensemble == EnsembleType::HEAT_NHC || ensemble == EnsembleType::HEAT_NHC_POWER ||
+    ensemble == EnsembleType::HEAT_BDP || ensemble == EnsembleType::HEAT_HYBRID ||
+    ensemble == EnsembleType::HEAT_PROFILE);
+  const bool single_fixed = !box.batch_mode && (ensemble == EnsembleType::NVE ||
+    ensemble == EnsembleType::NVT_LAN || ensemble == EnsembleType::NVT_NHC ||
+    ensemble == EnsembleType::NVT_BDP || ensemble == EnsembleType::NVT_BER);
+  bool heat_only = (heat || single_fixed) && !has_seen_dftd3_command && !oh_wall_.active() && !mc_pending_ &&
+    force.get_number_of_potentials() == 1 &&
+    (dynamic_cast<NEP*>(&force.get_potential(0)) ||
+     dynamic_cast<NEP_MULTIGPU*>(&force.get_potential(0)) ||
+     dynamic_cast<NEP_Charge*>(&force.get_potential(0)));
+  std::vector<int> full_samples, local_virial_samples, energy_samples, thermo_samples;
+  for (const auto& t : stage_commands_) {
+    if (!(heat || single_fixed) || t.empty()) continue;
+    const auto& key = t[0];
+    if (key == "compute_local_flux_series" ||
+        (key == "compute_interface_profile" && t.size() == 7 && t[6] == "1")) {
+      local_virial_samples.push_back(get_int_from_token(t[1], __FILE__, __LINE__));
+      if (key == "compute_interface_profile")
+        energy_samples.push_back(get_int_from_token(t[1], __FILE__, __LINE__));
+      continue;
+    }
+    if (slab_command(key) || key == "ensemble" || key == "potential" || key == "velocity" || key == "time_step" ||
+        key == "run" || key == "fix" || key == "move" || key == "correct_velocity" ||
+        key == "change_box" || key == "kspace" || key == "dump_restart" || key == "dump_position" ||
+        key == "dump_velocity" || key == "dump_force" || key == "interface_geometry" ||
+        key == "compute_interface_dos" || key == "compute_qhc" ||
+        (key == "compute_interface_shc" && force.get_interface_observer() != nullptr)) continue;
+    if (key == "compute" && t.size() > 4 &&
+        std::all_of(t.begin() + 4, t.end(), [](const std::string& field) {
+          return field == "temperature" || field == "force" || field == "momentum";
+        })) continue;
+    if (key == "compute_chunk" && std::find(t.begin(), t.end(), "interface") == t.end()) {
+      continue;
+    } else if (key == "dump_thermo" || key == "dump_xyz" || key == "dump_exyz" || key == "dump_netcdf" || key == "compute" ||
+               key == "compute_chunk" || key == "compute_interface_profile") {
+      const size_t index = key == "compute" ? 2 : 1;
+      int interval;
+      if (t.size() <= index || !is_valid_int(t[index], &interval) || interval <= 0) heat_only = false;
+      else if (key == "compute_chunk" || key == "compute_interface_profile") energy_samples.push_back(interval);
+      else {
+        full_samples.push_back(interval);
+        if (key == "dump_thermo" || key == "dump_xyz" || key == "dump_exyz" || key == "dump_netcdf") thermo_samples.push_back(interval);
+      }
+    } else {
+      heat_only = false;
+    }
+  }
+  auto evaluate_force = [&](int step) {
+    if (heat_only && step > 0 && step < number_of_steps) {
+      auto due = [step](int interval) { return step % interval == 0; };
+      const bool need_full = std::any_of(full_samples.begin(), full_samples.end(), due);
+      const bool need_local = std::any_of(local_virial_samples.begin(), local_virial_samples.end(), due);
+      box.skip_force_virial = !(need_full || need_local);
+      box.virial_mode = need_full ? 2 : (need_local ? 1 : 0);
+      box.skip_force_energy = !need_full && std::none_of(energy_samples.begin(), energy_samples.end(), due);
+    }
+    if (ring_force) ring_force(step);
+    else compute_force();
+  };
+  evaluate_force(0);
+  box.skip_force_energy = box.skip_force_virial = false;
+  box.virial_mode = 2;
   box.npt_batch = active_npt;
   previous_npt_stage_ = active_npt;
   if (box.batch_mode) CHECK(gpuDeviceSynchronize());
@@ -862,20 +1107,25 @@ void Run::perform_a_run(const int number_of_steps)
     if (box.batch_mode) {
       if (nvt_batch_) {
         const bool hac_sample = structure_hac && (step + 1) % batch_hac_interval == 0;
-        box.batch_sample_virial = box.npt_batch || hac_sample || (output_fields & Batch_Output::thermodynamics) != 0;
-        box.batch_report_energy = hac_sample && measure.hac_terms;
+        const bool local_virial = heat_output.needs_virial(step);
+        box.batch_sample_virial = box.npt_batch || hac_sample || local_virial || (output_fields & Batch_Output::thermodynamics) != 0;
+        const bool heat_potential = heat_output.needs_potential(step);
+        box.batch_report_energy = (hac_sample && measure.hac_terms) || heat_potential;
         box.batch_pppm_total_only = box.npt_batch
           ? !(output_fields & Batch_Output::atomic_energy_or_virial)
-          : !hac_sample && box.native_force_batch && output_fields == Batch_Output::thermodynamics;
+          : !hac_sample && !local_virial && !heat_potential && box.native_force_batch && output_fields == Batch_Output::thermodynamics;
       } else if (box.hnemd_batch) {
         box.batch_sample_virial = true;
       } else {
-        box.batch_sample_virial = batch_hac_interval > 0 && (step + 1) % batch_hac_interval == 0;
-        box.batch_report_energy = report_energy || (measure.hac_terms && box.batch_sample_virial);
+        const bool hac_sample = batch_hac_interval > 0 && (step + 1) % batch_hac_interval == 0;
+        const bool thermo_sample = measure.nve_thermo_interval > 0 && (step + 1) % measure.nve_thermo_interval == 0;
+        box.batch_sample_virial = hac_sample || thermo_sample;
+        box.batch_report_energy = report_energy || thermo_sample || (measure.hac_terms && hac_sample);
       }
     }
     if (!nvt_batch_) measure.pre_force(step, time_step, integrate, group, atom, box, force);
-    compute_force();
+    if (structure_heat_) heat_output.prepare_force(step, force);
+    evaluate_force(step + 1);
 
     if (!nvt_batch_) {
       atom.update_unwrapped_position(box);
@@ -883,6 +1133,14 @@ void Run::perform_a_run(const int number_of_steps)
     }
 
     integrate.compute2(time_step, step, number_of_steps, group, box, atom, thermo, force);
+    box.skip_force_energy = box.skip_force_virial = false;
+    box.virial_mode = 2;
+    // Group thermostats update bath work, but do not refresh global dump values.
+    if (heat && std::any_of(thermo_samples.begin(), thermo_samples.end(),
+                            [step](int interval) { return (step + 1) % interval == 0; }))
+      integrate.find_thermo(box.get_volume(), group, atom.mass, atom.potential_per_atom,
+                            atom.velocity_per_atom, atom.virial_per_atom, thermo);
+    if (structure_heat_) heat_output.sample(step, global_time, atom, integrate, force, thermo, time_step);
     if (proton_hopping && (step + 1) % proton_hopping->interval() == 0)
       proton_hopping->sample(step + 1, atom, box,
         number_of_steps - (step + 1) < proton_hopping->interval(), force,
@@ -894,8 +1152,8 @@ void Run::perform_a_run(const int number_of_steps)
     if (nvt_batch_) {
       if (output_fields) {
         if (!box.npt_batch && output_fields == Batch_Output::thermodynamics &&
-            integrate.get_fixed_group() == -1 && integrate.get_move_group() == -1) {
-          Batch_Output::write_batch_thermo(batch_outputs, step, box, nvt_boxes_, atom);
+            (integrate.get_fixed_group() == -1 || structure_heat_) && integrate.get_move_group() == -1) {
+          Batch_Output::write_batch_thermo(batch_outputs, step, box, nvt_boxes_, atom, integrate);
         } else {
           for (int b = 0; b < box.batch_count; ++b)
             batch_outputs[b]->end_of_step(number_of_steps, step, global_time, integrate, nvt_boxes_[b], atom, force, output_fields,
@@ -917,6 +1175,18 @@ void Run::perform_a_run(const int number_of_steps)
       atom,
       force);
 
+    for (auto& lane : qhc_lanes) if ((step + 1) % lane->action->sample_interval == 0) {
+      lane->action->end_of_step(number_of_steps, step, -1, -1, global_time, integrate.get_temperature2(),
+        integrate, lane->box, lane->group, lane->thermo, lane->atom, force);
+    }
+    if (pimd_dump_.interval && (step+1) % pimd_dump_.interval == 0) {
+      PimdBatchCheckpoint state;
+      state.total_steps = completed_steps_ + step + 1;
+      state.time = global_time;
+      state.rng = integrate.get_pimd_rng_state();
+      write_batch_checkpoint(".", pimd_dump_.backups, atom, box,
+                             integrate.get_target_temperature_of_step(), state, pimd_dump_.cdf);
+    }
     int base = (10 <= number_of_steps) ? (number_of_steps / 10) : 1;
     if (report_energy) {
       printf("    NVE %d/%d steps (%lld%%)\n", step + 1, number_of_steps, 100LL * (step + 1) / number_of_steps);
@@ -944,6 +1214,7 @@ void Run::perform_a_run(const int number_of_steps)
     }
   }
 
+  if (ring_force) box.batch_sample_virial = true;
   if (structure_progress_) structure_progress_->completed +=
     static_cast<long double>(number_of_steps) * structure_progress_->lanes;
   print_line_1();
@@ -956,21 +1227,38 @@ void Run::perform_a_run(const int number_of_steps)
   printf("Speed of this run = %g atom*step/second.\n", run_speed);
   print_line_2();
 
+  const auto post_run_begin = std::chrono::steady_clock::now();
   if (nvt_batch_) {
     for (int b = 0; b < box.batch_count; ++b)
       batch_outputs[b]->post_run(number_of_steps, time_step, integrate, nvt_boxes_[b]);
   }
   if (!nvt_batch_ || structure_hac) measure.post_run(
     atom, box, integrate, number_of_steps, time_step, integrate.get_temperature2());
-
+  for (auto& lane : qhc_lanes)
+    lane->action->post_run(lane->atom, lane->box, integrate, number_of_steps, time_step, integrate.get_temperature2());
   if (proton_hopping) proton_hopping->finish();
+  if (structure_heat_) heat_output.finish(integrate, time_step);
   if (oh_wall_.active()) oh_wall_.finish();
+  const auto post_run_finish = std::chrono::steady_clock::now();
+  const std::chrono::duration<double> post_run_time = post_run_finish - post_run_begin;
+  const std::chrono::duration<double> total_time = post_run_finish - time_begin;
+  printf("Post-run time = %g second.\n", post_run_time.count());
+  printf("Total time including post_run = %g second.\n", total_time.count());
+  printf("Total speed including post_run = %g atom*step/second.\n",
+    atom.number_of_atoms * (number_of_steps * 1.0 / total_time.count()));
+
   integrate.finalize(atom, box);
   if (nvt_batch_) {
     nvt_output_commands_.clear();
+    heat_output_commands_.clear();
   }
   velocity.finalize();
   force.finalize();
+  stage_commands_.clear();
+  completed_steps_ += number_of_steps;
+  pimd_dump_ = {};
+  pimd_input_.clear();
+  lift_pimd_ = false;
   max_distance_per_step = 0.0;
   mc_pending_ = false;
 }
@@ -983,12 +1271,49 @@ void Run::parse_one_keyword(
   }
 
   const int num_param = tokens.size();
+  if (tokens[0] == "read_pimd_restart" || tokens[0] == "dump_pimd_restart") {
+    if (box.batch_mode) PRINT_INPUT_ERROR("Use single ring dynamics or pimd_batch for PIMD restart.");
+    if (tokens[0] == "read_pimd_restart") {
+      if (num_param != 2 || !pimd_input_.empty()) PRINT_INPUT_ERROR("Use read_pimd_restart <file> once per run.");
+      pimd_input_ = tokens[1];
+    } else {
+      if (pimd_dump_.interval) PRINT_INPUT_ERROR("Duplicate dump_pimd_restart.");
+      pimd_dump_ = parse_pimd_dump(tokens);
+    }
+    return;
+  }
+  if (tokens[0] == "run" && (!pimd_input_.empty() || pimd_dump_.interval)) {
+    if (!integrate.has_ensemble() || !is_pimd(integrate.get_type()))
+      PRINT_INPUT_ERROR("PIMD restart requires a PIMD, RPMD or TRPMD ensemble.");
+    const std::string latest = pimd_dump_.cdf ? "restart_beads.cdf" : "restart_beads.xyz";
+    bool explicit_temperature = false;
+    for (const auto& t : stage_commands_) {
+      if (t[0] == "ensemble" && t.size() == 4) explicit_temperature = true;
+      if ((t[0] == "dump_xyz" || t[0] == "dump_netcdf") && t.size() > 2 &&
+          (t[2] == pimd_input_ || (pimd_dump_.interval &&
+           (t[2] == latest || t[2] == latest+".tmp" || t[2] == pimd_dump_.backups))))
+        PRINT_INPUT_ERROR("Trajectory and PIMD restart paths overlap.");
+    }
+    if (!pimd_input_.empty()) {
+      double target = 0;
+      auto saved = read_batch_checkpoint(pimd_input_, integrate.get_number_of_beads(), &box, &atom, &target);
+      if (integrate.get_type() != EnsembleType::PIMD && !explicit_temperature) {
+        if (!(target > 0)) PRINT_INPUT_ERROR("Missing checkpoint temperature. Specify ensemble rpmd|trpmd <beads> <temperature_K>.");
+        integrate.set_batch_temperature(target);
+      }
+      integrate.set_pimd_rng_state(saved.rng);
+      global_time = saved.time;
+      completed_steps_ = saved.total_steps;
+      lift_pimd_ = saved.version < 2;
+    }
+  }
   if (nvt_batch_ && tokens[0] == "ensemble") {
     box.npt_batch = tokens[1] == "npt_scr" || tokens[1] == "npt_ber";
     structure_nve_ = tokens[1] == "nve";
+    structure_heat_ = tokens[1] == "heat_lan";
   }
   const int max_num_param = 32;
-  if (num_param > max_num_param)
+  if (num_param > max_num_param && tokens[0] != "restrain_oh")
     PRINT_INPUT_ERROR("The number of parameters should be less than 32.\n");
 
   if (tokens[0] == "restrain_oh") {
@@ -998,7 +1323,7 @@ void Run::parse_one_keyword(
       const int lanes = box.batch_mode ? box.batch_count : 1;
       for (int b = 0; b <= lanes; ++b) offsets.push_back(b * (atom.number_of_atoms / lanes));
     }
-    oh_wall_.configure(tokens, atom, box, offsets);
+    oh_wall_.configure(tokens, atom, box, offsets, nvt_batch_ ? nvt_directories_ : nve_restart_stems_);
     return;
   }
   if (tokens[0] == "mc") mc_pending_ = true;
@@ -1022,9 +1347,14 @@ void Run::parse_one_keyword(
     force.set_wpe_batch_check_interval(get_int_from_token(tokens[1], __FILE__, __LINE__));
     return;
   }
-  force.wpe_process_command(tokens, atom.number_of_atoms, box,
+  if (tokens[0] != "compute_proton_ring") force.wpe_process_command(tokens, atom.number_of_atoms, box,
     tokens[0] == "run" && !box.batch_mode && (!nvt_output_commands_.empty() || oh_wall_.active()) &&
-      is_nep_charge_potential(first_potential_filename_));
+      is_nep_charge_potential(first_potential_filename_),
+    tokens[0] == "run" && !box.batch_mode &&
+      std::any_of(stage_commands_.begin(), stage_commands_.end(), [](const auto& t) {
+        return t[0] == "compute_local_flux_series" ||
+          (t[0] == "compute_interface_profile" && t.size() == 7 && t[6] == "1");
+      }));
 #endif
 
   if (tokens[0] == "potential") {
@@ -1064,13 +1394,14 @@ void Run::parse_one_keyword(
   } else if (tokens[0] == "velocity") {
     parse_velocity(tokens);
   } else if (tokens[0] == "ensemble") {
-    integrate.parse_ensemble(tokens, atom, box, group);
+    integrate.parse_ensemble(tokens, atom, box,
+      nvt_batch_ && (tokens[1] == "nvt_lan" || tokens[1] == "heat_lan") ? nvt_groups_.front() : group);
   } else if (tokens[0] == "time_step") {
     parse_time_step(tokens);
   } else if (tokens[0] == "correct_velocity") {
     parse_correct_velocity(tokens, group);
   } else if (tokens[0] == "fix") {
-    integrate.parse_fix(tokens, group);
+    integrate.parse_fix(tokens, nvt_batch_ ? nvt_groups_.front() : group);
   } else if (tokens[0] == "move") {
     integrate.parse_move(tokens, group);
   } else if (tokens[0] == "kspace") {
@@ -1084,7 +1415,7 @@ void Run::parse_one_keyword(
     }
     has_seen_dftd3_command = true;
   } else if (tokens[0] == "run") {
-    parse_run(tokens);
+    parse_run(tokens, run_input);
   } else if (!measure.parse_action(
                tokens,
                number_of_types,
@@ -1199,7 +1530,7 @@ void Run::parse_time_step(const std::vector<std::string>& tokens)
   }
 }
 
-void Run::parse_run(const std::vector<std::string>& tokens)
+void Run::parse_run(const std::vector<std::string>& tokens, const RunInput& run_input)
 {
   const int num_param = tokens.size();
   int number_of_steps;
@@ -1221,7 +1552,7 @@ void Run::parse_run(const std::vector<std::string>& tokens)
   force.set_temperature_range(
     integrate.get_temperature1(), integrate.get_temperature2(), number_of_steps);
 
-  perform_a_run(number_of_steps);
+  perform_a_run(number_of_steps, run_input);
 }
 
 static __global__ void gpu_deform_atom(

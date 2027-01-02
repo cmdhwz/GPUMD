@@ -69,6 +69,8 @@ public:
   void set_pimd_rng_state(const std::string& state);
   void set_batch_temperature(double value) { temperature1 = temperature2 = temperature = value; }
   void set_batch_npt(Batch_NPT& batch);
+  void set_batch_groups(const std::vector<std::vector<Group>>& groups);
+  const double* batch_heat_energy() const;
   void set_batch_rng(
     unsigned long long seed,
     const std::vector<int>& trajectory_ids,
@@ -77,6 +79,9 @@ public:
     const double* temperature_pairs = nullptr);
   bool has_ensemble() const;
   EnsembleType get_type() const;
+  // Returns true for heat_lan/heat_nhc/heat_bdp. Group modes fill method-0 IDs;
+  // regional heat_lan reports uses_region=true and leaves the IDs at -1.
+  bool get_heat_bath_groups(int& source, int& sink, bool& uses_region) const;
   int get_fixed_group() const;
   int get_move_group() const;
   int get_fixed_grouping_method() const;
@@ -119,6 +124,7 @@ public:
     const std::vector<Group>& group);
 
   void finalize(const Atom& atom, const Box& box);
+  bool sample_pimd_centroid_qv(Atom& atom, double* dst_q, double* dst_v, const Box& box);
 
   void compute1(
     const double time_step,

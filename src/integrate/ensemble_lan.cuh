@@ -39,6 +39,10 @@ public:
     const int* lane_offsets_gpu,
     GPU_Vector<gpurandState>* states,
     const double* temperature_pairs);
+  bool uses_region_heat_bath() const;
+  const double* get_energy_transferred() override;
+  void set_batch_groups(const std::vector<std::vector<Group>>& groups) { batch_groups_ = &groups; }
+  const double* batch_heat_energy() const { return batch_energy_.size() ? batch_energy_.data() : nullptr; }
 
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
@@ -73,6 +77,7 @@ protected:
   bool batch_mass_initialized_ = false;
   GPU_Vector<gpurandState> curand_states_source;
   GPU_Vector<gpurandState> curand_states_sink;
+  GPU_Vector<double> heat_group_partials_, heat_group_energy_;
 
   void
   integrate_nvt_lan_half(const GPU_Vector<double>& mass, GPU_Vector<double>& velocity_per_atom,
@@ -115,4 +120,9 @@ private:
   const double* batch_temperature_pairs_ = nullptr;
   int batch_max_atoms_ = 0;
   GPU_Vector<gpurandState>* batch_states_ = nullptr;
+  const std::vector<std::vector<Group>>* batch_groups_ = nullptr;
+  GPU_Vector<int> batch_fixed_, batch_bath_indices_, batch_bath_offsets_;
+  GPU_Vector<double> batch_energy_;
+  void batch_verlet(bool first, double time_step, Atom& atom);
+  void batch_heat_half(Atom& atom);
 };

@@ -76,7 +76,7 @@ def run(executable, work, names, wpe, terms, changed=False):
     if result.returncode:
         raise AssertionError(f"GPUMD failed in {work}:\n{result.stdout}")
     if len(names) == len(CASES):
-        sizes = [3, 3] if wpe else [3, 1, 2]
+        sizes = [3, 3]
         backend = "wpe" if wpe else "native"
         assert [line for line in result.stdout.splitlines() if "equilibrated structures" in line] == [
             f"hnemd_batch: {size} equilibrated structures, {size} driven trajectories; force backend: {backend}."

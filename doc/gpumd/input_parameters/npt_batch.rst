@@ -180,7 +180,7 @@ Add ``--dwell-fs FLOAT`` to print a replay with a different residence time.
 The candidate records cannot recover denser sampling or different geometric
 thresholds; geometry is available only for events confirmed in the original run.
 This command also works in ordinary classical runs and standalone ``nve_batch``;
-``hnemd_batch`` and PIMD are unsupported.
+native single-direction ``hnemd_batch`` is also supported; PIMD is unsupported.
 
 Fixed-cell native NVT batches reuse the NEP or qNEP radial neighbor list when
 its cutoff covers the requested distance thresholds. NPT, WPE and cases where

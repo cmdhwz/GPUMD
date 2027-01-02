@@ -34,18 +34,17 @@ static __device__ __forceinline__ void weight_q222(const float* f, const float* 
 template <int L, int channels>
 static __device__ __forceinline__ void accumulate_b4(
   const float* tile, const int fp_rows, const float* gn, const float* gp,
-  const float inv, const float* u, float* f12)
+  const float inv, const float* u, float* f12, int count = channels)
 {
   float a[2 * L + 1] = {}, b[2 * L + 1] = {};
 #pragma unroll
   for (int j = 0; j < 2 * L + 1; ++j) {
 #pragma unroll
-    for (int n = 0; n < channels; ++n) {
+    for (int n = 0; n < count; ++n) {
       const float w = tile[(fp_rows + n * 24 + L * L - 1 + j) * 32 + threadIdx.x];
       a[j] += w * gn[n];
       b[j] += w * gp[n];
     }
   }
-  accumulate_f12_one<L>(inv, 1.0f, 0.0f, a, u, f12);
-  accumulate_f12_one<L>(inv, 0.0f, 1.0f, b, u, f12);
+  accumulate_f12_one_ab<L>(inv, a, b, u, f12);
 }

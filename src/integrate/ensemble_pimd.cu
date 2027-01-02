@@ -38,6 +38,7 @@ References for implementation:
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <sstream>
 #include <utility>
 #include <tuple>
@@ -74,19 +75,17 @@ Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& 
   const int num_param = tokens.size();
   int pimd_num_param = num_param;
 
-  if (tokens[1] == "rpmd") {
-    type = EnsembleType::RPMD;
-    thermostat_internal = false;
+  if (tokens[1] == "rpmd" || tokens[1] == "trpmd") {
+    type = tokens[1] == "rpmd" ? EnsembleType::RPMD : EnsembleType::TRPMD;
+    temperature_coupling = 1.0;
+    thermostat_internal = type == EnsembleType::TRPMD;
     thermostat_centroid = false;
-    if (num_param != 3) {
-      PRINT_INPUT_ERROR("ensemble rpmd should have 1 parameter.");
-    }
-  } else if (tokens[1] == "trpmd") {
-    type = EnsembleType::TRPMD;
-    thermostat_internal = true;
-    thermostat_centroid = false;
-    if (num_param != 3) {
-      PRINT_INPUT_ERROR("ensemble trpmd should have 1 parameter.");
+    if (num_param != 3 && num_param != 4)
+      PRINT_INPUT_ERROR("Use ensemble rpmd|trpmd <beads> [temperature_K].");
+    if (num_param == 4) {
+      if (!is_valid_real(tokens[3], &temperature1_) || !std::isfinite(temperature1_) || temperature1_ <= 0)
+        PRINT_INPUT_ERROR("RPMD/TRPMD temperature must be positive and finite.");
+      temperature = temperature2_ = temperature1_;
     }
   } else {
     type = EnsembleType::PIMD;
@@ -348,7 +347,7 @@ void Ensemble_PIMD::initialize(Atom& atom)
 
   if (atom.number_of_beads == 0) {
     if (!thermostat_centroid) {
-      PRINT_INPUT_ERROR("Cannot use RPMD or TRPMD before PIMD\n.");
+      PRINT_INPUT_ERROR("RPMD/TRPMD requires preceding PIMD or read_pimd_restart.");
     }
     atom.position_beads.resize(number_of_beads);
     atom.velocity_beads.resize(number_of_beads);
@@ -523,8 +522,8 @@ static bool operator==(const PimdPropagationLane& a, const PimdPropagationLane& 
 
 static bool operator==(const PimdLangevinLane& a, const PimdLangevinLane& b)
 {
-  return std::tie(a.atoms, a.beads, a.active, a.centroid, a.eco, a.temperature, a.coupling, a.omega, a.eco_factors, a.matrix, a.mass, a.velocity, a.velocity_normal, a.random, a.states, a.momentum) ==
-    std::tie(b.atoms, b.beads, b.active, b.centroid, b.eco, b.temperature, b.coupling, b.omega, b.eco_factors, b.matrix, b.mass, b.velocity, b.velocity_normal, b.random, b.states, b.momentum);
+  return std::tie(a.atoms, a.beads, a.active, a.centroid, a.eco, a.temperature, a.coupling, a.omega, a.eco_factors, a.matrix, a.mass, a.velocity, a.velocity_normal, a.states, a.momentum) ==
+    std::tie(b.atoms, b.beads, b.active, b.centroid, b.eco, b.temperature, b.coupling, b.omega, b.eco_factors, b.matrix, b.mass, b.velocity, b.velocity_normal, b.states, b.momentum);
 }
 
 static bool operator==(const PimdThermoLane& a, const PimdThermoLane& b)
@@ -581,10 +580,10 @@ static __device__ __forceinline__ void nve_forward_device(
   double** position,
   double** velocity,
   double* position_normal,
-  double* velocity_normal)
+  double* velocity_normal, bool tiled = false)
 {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  const int k = blockIdx.y;
+  const int k = tiled ? threadIdx.y : blockIdx.y;
   if (n < number_of_atoms && k < number_of_beads) {
     double temp_velocity[3] = {0.0};
     double temp_position[3] = {0.0};
@@ -625,7 +624,8 @@ static __device__ __forceinline__ void nve_forward_device(
     }
 
     for (int d = 0; d < 3; ++d) {
-      size_t index_kdn = (static_cast<size_t>(k) * 3 + d) * number_of_atoms + n;
+      size_t index_kdn = (static_cast<size_t>(k) * 3 + d) *
+        (tiled ? blockDim.x : number_of_atoms) + (tiled ? threadIdx.x : n);
       velocity_normal[index_kdn] = temp_velocity[d];
       position_normal[index_kdn] = temp_position[d];
     }
@@ -657,17 +657,18 @@ static __device__ __forceinline__ void nve_inverse_device(
   const double* position_normal,
   const double* velocity_normal,
   double** position,
-  double** velocity)
+  double** velocity, bool tiled = false)
 {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  const int j = blockIdx.y;
+  const int j = tiled ? threadIdx.y : blockIdx.y;
   if (n < number_of_atoms && j < number_of_beads) {
     double temp_velocity[3] = {0.0};
     double temp_position[3] = {0.0};
     for (int k = 0; k < number_of_beads; ++k) {
       int index_jk = j * number_of_beads + k;
       for (int d = 0; d < 3; ++d) {
-        size_t index_kdn = (static_cast<size_t>(k) * 3 + d) * number_of_atoms + n;
+        size_t index_kdn = (static_cast<size_t>(k) * 3 + d) *
+          (tiled ? blockDim.x : number_of_atoms) + (tiled ? threadIdx.x : n);
         temp_velocity[d] += velocity_normal[index_kdn] * transformation_matrix[index_jk];
         temp_position[d] += position_normal[index_kdn] * transformation_matrix[index_jk];
       }
@@ -711,6 +712,26 @@ static __global__ void gpu_pimd_batch_inverse(const PimdPropagationLane* lanes)
     lane.position, lane.velocity);
 }
 
+static __global__ void gpu_propagate_ring(double dt, PimdPropagationLane single, const PimdPropagationLane* lanes)
+{
+  const auto& p = lanes ? lanes[blockIdx.z] : single;
+  extern __shared__ double modes[];
+  double* v = modes + 3 * blockDim.x * p.beads;
+  nve_forward_device(p.atoms, p.beads, p.omega, p.eco, p.eco_factors, dt, p.matrix,
+    p.position, p.velocity, modes, v, true);
+  __syncthreads();
+  nve_inverse_device(p.atoms, p.beads, p.matrix, modes, v, p.position, p.velocity, true);
+}
+
+static void propagate_ring(double dt, int atoms, int beads, int count, PimdPropagationLane single,
+                           const PimdPropagationLane* lanes)
+{
+  const int width = std::min(32, 256 / beads);
+  const dim3 grid((atoms - 1) / width + 1, 1, count);
+  gpu_propagate_ring<<<grid, dim3(width, beads), 6 * width * beads * sizeof(double)>>>(dt, single, lanes);
+  GPU_CHECK_KERNEL
+}
+
 void Ensemble_PIMD::batch_propagate(double time_step, const std::vector<Ensemble_PIMD*>& lanes)
 {
   auto& owner = *lanes.front();
@@ -728,6 +749,10 @@ void Ensemble_PIMD::batch_propagate(double time_step, const std::vector<Ensemble
   auto& device = owner.batch_propagation_device_;
   if (device.size() < lanes.size()) { device.resize(lanes.size()); changed = true; }
   if (changed) device.copy_from_host(host.data(), host.size());
+  if (max_beads <= 64) {
+    propagate_ring(time_step, max_atoms, max_beads, lanes.size(), {}, device.data());
+    return;
+  }
   const dim3 grid((max_atoms - 1) / 64 + 1, max_beads, lanes.size());
   gpu_pimd_batch_forward<<<grid, 64>>>(time_step, device.data());
   GPU_CHECK_KERNEL
@@ -771,103 +796,31 @@ static __global__ void gpu_langevin_forward(
     number_of_atoms, number_of_beads, transformation_matrix, velocity, velocity_normal);
 }
 
-static __device__ __forceinline__ void langevin_generate_random_device(
-  const bool thermostat_centroid,
-  const int number_of_atoms,
-  const int number_of_beads,
-  gpurandState* g_state,
-  double* random_numbers)
+// Keep one RNG stream per atom and the checkpoint's k,d draw order.
+static __global__ void gpu_apply_langevin(double dt, PimdLangevinLane single, const PimdLangevinLane* lanes)
 {
-  const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < number_of_atoms) {
-    gpurandState state = g_state[n];
-    for (int k = 0; k < number_of_beads; ++k) {
-      if (k == 0 && !thermostat_centroid) {
-        continue;
-      }
-      for (int d = 0; d < 3; ++d) {
-        size_t index_kdn = (static_cast<size_t>(k) * 3 + d) * number_of_atoms + n;
-        random_numbers[index_kdn] = CURAND_NORMAL(&state);
-      }
-    }
-    g_state[n] = state;
-  }
-}
-
-static __global__ void gpu_langevin_generate_random(
-  const bool thermostat_centroid,
-  const int number_of_atoms,
-  const int number_of_beads,
-  gpurandState* g_state,
-  double* random_numbers)
-{
-  langevin_generate_random_device(
-    thermostat_centroid, number_of_atoms, number_of_beads, g_state, random_numbers);
-}
-
-static __device__ __forceinline__ void langevin_thermostat_device(
-  const bool thermostat_centroid,
-  const int number_of_atoms,
-  const int number_of_beads,
-  const double temperature,
-  const double temperature_coupling,
-  const double omega_n,
-  const bool use_eco_pimd,
-  const double* eco_mode_factors,
-  const double time_step,
-  const double* g_mass,
-  const double* random_numbers,
-  double* velocity_normal)
-{
-  const int k = blockIdx.y;
-  if (k >= number_of_beads || (k == 0 && !thermostat_centroid)) {
-    return;
-  }
-
-  __shared__ double s_c1;
-  __shared__ double s_thermal_numerator;
-  if (threadIdx.x == 0) {
-    if (k == 0) {
-      s_c1 = exp(-0.5 / temperature_coupling);
-    } else if (use_eco_pimd) {
-      s_c1 = exp(-0.5 * time_step * omega_n * eco_mode_factors[k]);
-    } else {
-      s_c1 = exp(-time_step * omega_n * sin(k * PI / number_of_beads));
-    }
-    s_thermal_numerator =
-      (1 - s_c1 * s_c1) * K_B * temperature * number_of_beads;
+  const auto& p = lanes ? lanes[blockIdx.z] : single;
+  if (!p.active) return;
+  extern __shared__ double damping[];
+  for (int k = threadIdx.x; k < p.beads; k += blockDim.x) {
+    damping[k] = k == 0 ? exp(-0.5 / p.coupling) :
+      p.eco ? exp(-0.5 * dt * p.omega * p.eco_factors[k]) :
+              exp(-dt * p.omega * sin(k * PI / p.beads));
   }
   __syncthreads();
-
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < number_of_atoms) {
-    const double c2 = sqrt(s_thermal_numerator / g_mass[n]);
+  if (n >= p.atoms) return;
+  gpurandState state = p.states[n];
+  for (int k = p.centroid ? 0 : 1; k < p.beads; ++k) {
+    const double c1 = damping[k];
+    const double c2 = sqrt((1 - c1 * c1) * K_B * p.temperature * p.beads / p.mass[n]);
     for (int d = 0; d < 3; ++d) {
-      size_t index_kdn = (static_cast<size_t>(k) * 3 + d) * number_of_atoms + n;
-      velocity_normal[index_kdn] =
-        s_c1 * velocity_normal[index_kdn] + c2 * random_numbers[index_kdn];
+      const size_t i = (size_t(k) * 3 + d) * p.atoms + n;
+      const double noise = CURAND_NORMAL(&state);
+      p.velocity_normal[i] = c1 * p.velocity_normal[i] + c2 * noise;
     }
   }
-}
-
-static __global__ void gpu_langevin_thermostat(
-  const bool thermostat_centroid,
-  const int number_of_atoms,
-  const int number_of_beads,
-  const double temperature,
-  const double temperature_coupling,
-  const double omega_n,
-  const bool use_eco_pimd,
-  const double* eco_mode_factors,
-  const double time_step,
-  const double* g_mass,
-  const double* random_numbers,
-  double* velocity_normal)
-{
-  langevin_thermostat_device(
-    thermostat_centroid, number_of_atoms, number_of_beads, temperature, temperature_coupling,
-    omega_n, use_eco_pimd, eco_mode_factors, time_step, g_mass, random_numbers,
-    velocity_normal);
+  p.states[n] = state;
 }
 
 static __device__ __forceinline__ void langevin_inverse_device(
@@ -983,23 +936,6 @@ static __global__ void batch_gpu_langevin_forward(double time_step, const PimdLa
     lane.atoms, lane.beads, lane.matrix, lane.velocity, lane.velocity_normal);
 }
 
-static __global__ void batch_gpu_langevin_generate_random(double time_step, const PimdLangevinLane* lanes)
-{
-  const auto& lane = lanes[blockIdx.z];
-  if (!lane.active) return;
-  langevin_generate_random_device(
-    lane.centroid, lane.atoms, lane.beads, lane.states, lane.random);
-}
-
-static __global__ void batch_gpu_langevin_thermostat(double time_step, const PimdLangevinLane* lanes)
-{
-  const auto& lane = lanes[blockIdx.z];
-  if (!lane.active) return;
-  langevin_thermostat_device(
-    lane.centroid, lane.atoms, lane.beads, lane.temperature, lane.coupling, lane.omega,
-    lane.eco, lane.eco_factors, time_step, lane.mass, lane.random, lane.velocity_normal);
-}
-
 static __global__ void batch_gpu_langevin_inverse(double time_step, const PimdLangevinLane* lanes)
 {
   const auto& lane = lanes[blockIdx.z];
@@ -1039,6 +975,133 @@ static __global__ void batch_gpu_sum_ring_momentum(const PimdLangevinLane* lanes
   }
 }
 
+static __global__ void batch_gpu_find_centroid_momentum(const PimdLangevinLane* lanes)
+{
+  const auto& lane = lanes[blockIdx.x];
+  if (!lane.active) return;
+  const int tid = threadIdx.x;
+  __shared__ double s_m[1024];
+  __shared__ double s_px[1024];
+  __shared__ double s_py[1024];
+  __shared__ double s_pz[1024];
+  double m_sum = 0.0, px_sum = 0.0, py_sum = 0.0, pz_sum = 0.0;
+  for (int i = tid; i < lane.atoms; i += blockDim.x) {
+    const double m = lane.mass[i];
+    m_sum += m;
+    px_sum += m * lane.velocity_normal[i];
+    py_sum += m * lane.velocity_normal[i + lane.atoms];
+    pz_sum += m * lane.velocity_normal[i + 2 * lane.atoms];
+  }
+  s_m[tid] = m_sum;
+  s_px[tid] = px_sum;
+  s_py[tid] = py_sum;
+  s_pz[tid] = pz_sum;
+  __syncthreads();
+  for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+    if (tid < offset) {
+      s_m[tid] += s_m[tid + offset];
+      s_px[tid] += s_px[tid + offset];
+      s_py[tid] += s_py[tid + offset];
+      s_pz[tid] += s_pz[tid + offset];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    lane.momentum[0] = s_px[0];
+    lane.momentum[1] = s_py[0];
+    lane.momentum[2] = s_pz[0];
+    lane.momentum[3] = s_m[0];
+  }
+}
+
+static __global__ void batch_gpu_correct_centroid_momentum(const PimdLangevinLane* lanes)
+{
+  const auto& lane = lanes[blockIdx.z];
+  if (!lane.active) return;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= lane.atoms) return;
+  const double inv_m = 1.0 / lane.momentum[3];
+  for (int d = 0; d < 3; ++d) {
+    lane.velocity_normal[i + d * lane.atoms] -= lane.momentum[d] * inv_m;
+  }
+}
+
+template <bool write_centroid>
+static __global__ void gpu_langevin_ring(double dt, PimdLangevinLane single, const PimdLangevinLane* lanes)
+{
+  const auto& p = lanes ? lanes[blockIdx.z] : single;
+  if (!p.active) return;
+  extern __shared__ double smem[];
+  const int width = blockDim.x;
+  const int tx = threadIdx.x;
+  const int k = threadIdx.y;
+  double* s_v = smem;
+  double* damping = s_v + 3 * width * p.beads;
+  if (tx == 0 && k < p.beads) {
+    damping[k] = k == 0 ? exp(-0.5 / p.coupling) :
+      p.eco ? exp(-0.5 * dt * p.omega * p.eco_factors[k]) :
+              exp(-dt * p.omega * sin(k * PI / p.beads));
+  }
+  const int n = blockIdx.x * width + tx;
+  if (n < p.atoms && k < p.beads) {
+    double tmp[3] = {0.0, 0.0, 0.0};
+    for (int j = 0; j < p.beads; ++j) {
+      const double c = p.matrix[j * p.beads + k];
+      tmp[0] += p.velocity[j][n] * c;
+      tmp[1] += p.velocity[j][p.atoms + n] * c;
+      tmp[2] += p.velocity[j][2 * p.atoms + n] * c;
+    }
+    s_v[(k * 3 + 0) * width + tx] = tmp[0];
+    s_v[(k * 3 + 1) * width + tx] = tmp[1];
+    s_v[(k * 3 + 2) * width + tx] = tmp[2];
+  }
+  __syncthreads();
+  if (n < p.atoms && k == 0) {
+    gpurandState state = p.states[n];
+    for (int mode = p.centroid ? 0 : 1; mode < p.beads; ++mode) {
+      const double c1 = damping[mode];
+      const double c2 = sqrt((1.0 - c1 * c1) * K_B * p.temperature * p.beads / p.mass[n]);
+      for (int d = 0; d < 3; ++d) {
+        const int idx = (mode * 3 + d) * width + tx;
+        const double noise = CURAND_NORMAL(&state);
+        s_v[idx] = c1 * s_v[idx] + c2 * noise;
+      }
+    }
+    p.states[n] = state;
+    if (write_centroid) {
+      for (int d = 0; d < 3; ++d) {
+        p.velocity_normal[d * p.atoms + n] = s_v[d * width + tx];
+      }
+    }
+  }
+  __syncthreads();
+  if (n < p.atoms && k < p.beads) {
+    double tmp[3] = {0.0, 0.0, 0.0};
+    for (int mode = 0; mode < p.beads; ++mode) {
+      const double c = p.matrix[k * p.beads + mode];
+      tmp[0] += s_v[(mode * 3 + 0) * width + tx] * c;
+      tmp[1] += s_v[(mode * 3 + 1) * width + tx] * c;
+      tmp[2] += s_v[(mode * 3 + 2) * width + tx] * c;
+    }
+    p.velocity[k][n] = tmp[0];
+    p.velocity[k][p.atoms + n] = tmp[1];
+    p.velocity[k][2 * p.atoms + n] = tmp[2];
+  }
+}
+
+static __global__ void batch_gpu_correct_beads_from_centroid_momentum(const PimdLangevinLane* lanes)
+{
+  const auto& lane = lanes[blockIdx.z];
+  if (!lane.active) return;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int k = blockIdx.y;
+  if (i >= lane.atoms || k >= lane.beads) return;
+  const double scale = lane.matrix[0] / lane.momentum[3];
+  for (int d = 0; d < 3; ++d) {
+    lane.velocity[k][i + d * lane.atoms] -= lane.momentum[d] * scale;
+  }
+}
+
 void Ensemble_PIMD::batch_langevin(double time_step, const std::vector<Ensemble_PIMD*>& lanes, const std::vector<Atom*>& atoms)
 {
   auto& owner = *lanes.front();
@@ -1048,7 +1111,7 @@ void Ensemble_PIMD::batch_langevin(double time_step, const std::vector<Ensemble_
   int max_atoms = 0, max_beads = 0;
   for (size_t i = 0; i < lanes.size(); ++i) {
     auto* p = lanes[i];
-    const PimdLangevinLane next = {p->number_of_atoms, p->number_of_beads, p->thermostat_internal, p->thermostat_centroid, p->use_eco_pimd, p->temperature, p->temperature_coupling, p->omega_n, p->use_eco_pimd ? p->eco_mode_factors.data() : nullptr, p->transformation_matrix.data(), atoms[i]->mass.data(), p->velocity_beads.data(), p->velocity_normal.data(), p->position_normal.data(), p->curand_states.data(), p->momentum_beads_.data()};
+    const PimdLangevinLane next = {p->number_of_atoms, p->number_of_beads, p->thermostat_internal, p->thermostat_centroid, p->use_eco_pimd, p->temperature, p->temperature_coupling, p->omega_n, p->use_eco_pimd ? p->eco_mode_factors.data() : nullptr, p->transformation_matrix.data(), atoms[i]->mass.data(), p->velocity_beads.data(), p->velocity_normal.data(), p->curand_states.data(), p->momentum_beads_.data()};
     if (!(host[i] == next)) { host[i] = next; changed = true; }
     max_atoms = std::max(max_atoms, p->number_of_atoms);
     max_beads = std::max(max_beads, p->number_of_beads);
@@ -1057,19 +1120,27 @@ void Ensemble_PIMD::batch_langevin(double time_step, const std::vector<Ensemble_
   if (device.size() < lanes.size()) { device.resize(lanes.size()); changed = true; }
   if (changed) device.copy_from_host(host.data(), host.size());
   dim3 grid((max_atoms - 1) / 64 + 1, max_beads, lanes.size());
+  if (max_beads <= 64) {
+    const int width = std::min(32, 256 / max_beads);
+    const dim3 fused_grid((max_atoms - 1) / width + 1, 1, lanes.size());
+    const size_t smem = (3 * size_t(width) * max_beads + max_beads) * sizeof(double);
+    gpu_langevin_ring<true><<<fused_grid, dim3(width, max_beads), smem>>>(time_step, {}, device.data());
+    GPU_CHECK_KERNEL
+    batch_gpu_find_centroid_momentum<<<lanes.size(), 1024>>>(device.data());
+    GPU_CHECK_KERNEL
+    batch_gpu_correct_beads_from_centroid_momentum<<<grid, 64>>>(device.data());
+    GPU_CHECK_KERNEL
+    return;
+  }
   batch_gpu_langevin_forward<<<grid, 64>>>(time_step, device.data());
   GPU_CHECK_KERNEL
-  batch_gpu_langevin_generate_random<<<dim3((max_atoms - 1) / 64 + 1, 1, lanes.size()), 64>>>(time_step, device.data());
+  gpu_apply_langevin<<<dim3(grid.x, 1, grid.z), 64, max_beads * sizeof(double)>>>(time_step, {}, device.data());
   GPU_CHECK_KERNEL
-  batch_gpu_langevin_thermostat<<<grid, 64>>>(time_step, device.data());
+  batch_gpu_find_centroid_momentum<<<lanes.size(), 1024>>>(device.data());
+  GPU_CHECK_KERNEL
+  batch_gpu_correct_centroid_momentum<<<dim3(grid.x, 1, grid.z), 64>>>(device.data());
   GPU_CHECK_KERNEL
   batch_gpu_langevin_inverse<<<grid, 64>>>(time_step, device.data());
-  GPU_CHECK_KERNEL
-  batch_gpu_find_momentum_beads<<<dim3(max_beads, 1, lanes.size()), 1024>>>(time_step, device.data());
-  GPU_CHECK_KERNEL
-  batch_gpu_sum_ring_momentum<<<lanes.size(), 1>>>(device.data());
-  GPU_CHECK_KERNEL
-  batch_gpu_correct_momentum_beads<<<grid, 64>>>(time_step, device.data());
   GPU_CHECK_KERNEL
 }
 
@@ -1569,46 +1640,38 @@ static __global__ void gpu_pressure_triclinic(
 void Ensemble_PIMD::langevin(const double time_step, Atom& atom)
 {
   if (thermostat_internal) {
-    const dim3 grid((number_of_atoms - 1) / 64 + 1, number_of_beads);
-    gpu_langevin_forward<<<grid, 64>>>(
-      number_of_atoms,
-      number_of_beads,
-      transformation_matrix.data(),
-      velocity_beads.data(),
-      velocity_normal.data());
-    GPU_CHECK_KERNEL
+    const PimdLangevinLane single = {
+      number_of_atoms, number_of_beads, true, thermostat_centroid, use_eco_pimd, temperature,
+      temperature_coupling, omega_n, use_eco_pimd ? eco_mode_factors.data() : nullptr,
+      transformation_matrix.data(), atom.mass.data(), velocity_beads.data(), velocity_normal.data(),
+      curand_states.data(), momentum_beads_.data()};
+    if (number_of_beads <= 64) {
+      const int width = std::min(32, 256 / number_of_beads);
+      const dim3 fused_grid((number_of_atoms - 1) / width + 1, 1, 1);
+      const size_t smem = (3 * size_t(width) * number_of_beads + number_of_beads) * sizeof(double);
+      gpu_langevin_ring<false><<<fused_grid, dim3(width, number_of_beads), smem>>>(time_step, single, nullptr);
+      GPU_CHECK_KERNEL
+    } else {
+      const dim3 grid((number_of_atoms - 1) / 64 + 1, number_of_beads);
+      gpu_langevin_forward<<<grid, 64>>>(
+        number_of_atoms,
+        number_of_beads,
+        transformation_matrix.data(),
+        velocity_beads.data(),
+        velocity_normal.data());
+      GPU_CHECK_KERNEL
 
-    // Reuse position_normal as random-number workspace.
-    gpu_langevin_generate_random<<<(number_of_atoms - 1) / 64 + 1, 64>>>(
-      thermostat_centroid,
-      number_of_atoms,
-      number_of_beads,
-      curand_states.data(),
-      position_normal.data());
-    GPU_CHECK_KERNEL
+      gpu_apply_langevin<<<grid.x, 64, number_of_beads * sizeof(double)>>>(time_step, single, nullptr);
+      GPU_CHECK_KERNEL
 
-    gpu_langevin_thermostat<<<grid, 64>>>(
-      thermostat_centroid,
-      number_of_atoms,
-      number_of_beads,
-      temperature,
-      temperature_coupling,
-      omega_n,
-      use_eco_pimd,
-      use_eco_pimd ? eco_mode_factors.data() : nullptr,
-      time_step,
-      atom.mass.data(),
-      position_normal.data(),
-      velocity_normal.data());
-    GPU_CHECK_KERNEL
-
-    gpu_langevin_inverse<<<grid, 64>>>(
-      number_of_atoms,
-      number_of_beads,
-      transformation_matrix.data(),
-      velocity_normal.data(),
-      velocity_beads.data());
-    GPU_CHECK_KERNEL
+      gpu_langevin_inverse<<<grid, 64>>>(
+        number_of_atoms,
+        number_of_beads,
+        transformation_matrix.data(),
+        velocity_normal.data(),
+        velocity_beads.data());
+      GPU_CHECK_KERNEL
+    }
 
     gpu_find_momentum_beads<<<number_of_beads, 1024>>>(
       number_of_atoms, atom.mass.data(), velocity_beads.data(), momentum_beads_.data());
@@ -1745,6 +1808,13 @@ void Ensemble_PIMD::batch_finish1(const double time_step, const int step, const 
     apply_barostat_(step, number_of_steps, box, atom, thermo);
   }
 
+  if (number_of_beads <= 64) {
+    propagate_ring(time_step, number_of_atoms, number_of_beads, 1,
+      {number_of_atoms, number_of_beads, omega_n, use_eco_pimd,
+       use_eco_pimd ? eco_mode_factors.data() : nullptr, transformation_matrix.data(),
+       position_beads.data(), velocity_beads.data(), nullptr, nullptr}, nullptr);
+    return;
+  }
   gpu_nve_forward<<<grid, 64>>>(
     number_of_atoms,
     number_of_beads,
@@ -1777,7 +1847,7 @@ void Ensemble_PIMD::batch_finish2(const double time_step, const int step, const 
 
   apply_pbc(box, number_of_atoms, number_of_beads, position_beads.data());
 
-  update_thermo_(box, atom, thermo);
+  if (box.batch_sample_virial) update_thermo_(box, atom, thermo);
 }
 
 void Ensemble_PIMD::compute1(const double time_step, const int step, const int number_of_steps, const std::vector<Group>& group, Box& box, Atom& atom, GPU_Vector<double>& thermo)
@@ -2008,6 +2078,45 @@ void Ensemble_PIMD::batch_barostat(int step, int steps, const std::vector<Ensemb
   GPU_CHECK_KERNEL
 }
 
+static __global__ void gpu_pimd_centroid_qv(
+  const int number_of_atoms,
+  const int number_of_beads,
+  const Box box,
+  double** __restrict__ position,
+  double** __restrict__ velocity,
+  double* __restrict__ dst_q,
+  double* __restrict__ dst_v)
+{
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= number_of_atoms) return;
+  const double inv = 1.0 / double(number_of_beads);
+  double q[3] = {position[0][n], position[0][number_of_atoms + n], position[0][2 * number_of_atoms + n]};
+  double sum[3] = {0.0, 0.0, 0.0};
+  for (int k = 0; k < number_of_beads; ++k) {
+    double dx = position[k][n] - q[0], dy = position[k][number_of_atoms + n] - q[1];
+    double dz = position[k][2 * number_of_atoms + n] - q[2];
+    apply_mic(box, dx, dy, dz);
+    sum[0] += dx; sum[1] += dy; sum[2] += dz;
+  }
+  for (int d = 0; d < 3; ++d) {
+    const int idx = d * number_of_atoms + n;
+    double sv = 0.0;
+    for (int k = 0; k < number_of_beads; ++k) {
+      sv += velocity[k][idx];
+    }
+    dst_q[idx] = q[d] + sum[d] * inv;
+    dst_v[idx] = sv * inv;
+  }
+}
+
+bool Ensemble_PIMD::sample_centroid_qv(Atom& /*atom*/, double* dst_q, double* dst_v, const Box& box)
+{
+  gpu_pimd_centroid_qv<<<(number_of_atoms + 127) / 128, 128>>>(
+    number_of_atoms, number_of_beads, box, position_beads.data(), velocity_beads.data(), dst_q, dst_v);
+  GPU_CHECK_KERNEL
+  return true;
+}
+
 void Ensemble_PIMD::apply_barostat_(int step, int number_of_steps, Box& box, Atom& atom, GPU_Vector<double>& thermo)
 {
   double pressure_target_ramped[6];
@@ -2092,13 +2201,15 @@ void Ensemble_PIMD::apply_barostat_(int step, int number_of_steps, Box& box, Ato
 std::string Ensemble_PIMD::get_rng_state()
 {
   std::ostringstream out;
-  out << number_of_atoms << " " << sizeof(gpurandState) << " " << rng << "\n";
+  out << number_of_atoms << " " << sizeof(gpurandState) << " " << rng;
+  if (!replica_seeded_) out << ' ' << gasdev_ready << ' ' << std::setprecision(17) << gasdev_spare;
+  out << '\n';
   std::vector<gpurandState> states(number_of_atoms);
   curand_states.copy_to_host(states.data());
   std::string result = out.str();
   result.append(reinterpret_cast<const char*>(states.data()), states.size() * sizeof(gpurandState));
-  gpurandState barostat;
-  barostat_state_.copy_to_host(&barostat);
+  gpurandState barostat{};
+  if (replica_seeded_) barostat_state_.copy_to_host(&barostat);
   result.append(reinterpret_cast<const char*>(&barostat), sizeof(barostat));
   return result;
 }
@@ -2112,10 +2223,18 @@ void Ensemble_PIMD::set_rng_state(const std::string& state)
   if (!(in >> n >> bytes >> rng) || n != number_of_atoms || bytes != sizeof(gpurandState) ||
       state.size() - split - 1 != (static_cast<size_t>(n) + 1) * bytes)
     PRINT_INPUT_ERROR("Incompatible PIMD random state.");
+  if (!replica_seeded_) {
+    gasdev_ready = 0;
+    gasdev_spare = 0;
+    if (in >> std::ws && !in.eof() &&
+        (!(in >> gasdev_ready >> gasdev_spare) || (gasdev_ready != 0 && gasdev_ready != 1) ||
+         !std::isfinite(gasdev_spare)))
+      PRINT_INPUT_ERROR("Invalid PIMD Gaussian state.");
+  }
   std::vector<gpurandState> states(n);
   std::memcpy(states.data(), state.data() + split + 1, n * bytes);
   curand_states.copy_from_host(states.data());
   gpurandState barostat;
   std::memcpy(&barostat, state.data() + split + 1 + n * bytes, bytes);
-  barostat_state_.copy_from_host(&barostat);
+  if (replica_seeded_) barostat_state_.copy_from_host(&barostat);
 }

@@ -178,7 +178,7 @@ private:
     GPU_Vector<double>& virial);
 
   int compact_n_max = 0; // Zero selects the general descriptor layout.
-  template <int fixed_n_max>
+  template <int fixed_n_max, int radial_basis = -1, int angular_basis = -1>
   void compute_large_box(
     Box& box,
     const GPU_Vector<int>& type,
@@ -191,6 +191,7 @@ private:
 
   bool need_bec = false;
   void check_need_bec(const RunInput& run_input);
+  bool need_peratom_virial_ = false;
   bool use_pppm = true; // use PPPM by default
   double pppm_spacing;
   void check_ewald_pppm(const RunInput& run_input);

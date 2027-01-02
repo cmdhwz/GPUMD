@@ -180,126 +180,7 @@ static __global__ void find_neighbor_list_small_box(
   }
 }
 
-static __global__ void find_descriptor_small_box(
-  NEP_Charge::ParaMB paramb,
-  NEP_Charge::ANN annmb,
-  const int N,
-  const int N1,
-  const int N2,
-  const int* g_NN_radial,
-  const int* g_NL_radial,
-  const int* g_NN_angular,
-  const int* g_NL_angular,
-  const int* __restrict__ g_type,
-  const float* __restrict__ g_x12_radial,
-  const float* __restrict__ g_y12_radial,
-  const float* __restrict__ g_z12_radial,
-  const float* __restrict__ g_x12_angular,
-  const float* __restrict__ g_y12_angular,
-  const float* __restrict__ g_z12_angular,
-  double* g_pe,
-  float* g_Fp,
-  float* g_charge,
-  float* g_charge_derivative,
-  double* g_virial,
-  float* g_sum_fxyz)
-{
-  int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
-  if (n1 < N2) {
-    int t1 = g_type[n1];
-    float q[MAX_DIM] = {0.0f};
 
-    // get radial descriptors
-    for (int i1 = 0; i1 < g_NN_radial[n1]; ++i1) {
-      size_t index = static_cast<size_t>(i1) * N + n1;
-      int n2 = g_NL_radial[index];
-      float r12[3] = {g_x12_radial[index], g_y12_radial[index], g_z12_radial[index]};
-      float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
-      float fc12;
-      int t2 = g_type[n2];
-      float rc = paramb.rc_radial;
-      float rcinv = 1.0f / rc;
-      find_fc(rc, rcinv, d12, fc12);
-      float fn12[MAX_NUM_N];
-      find_fn(paramb.basis_size_radial, rcinv, d12, fc12, fn12);
-      for (int n = 0; n <= paramb.n_max_radial; ++n) {
-        float gn12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_radial; ++k) {
-          int c_index = get_c_index(
-            t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
-          gn12 += fn12[k] * annmb.c_type_pair[c_index];
-        }
-        q[n] += gn12;
-      }
-    }
-
-    // get angular descriptors
-    for (int n = 0; n <= paramb.n_max_angular; ++n) {
-      float s[NUM_OF_ABC] = {0.0f};
-      for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
-        size_t index = static_cast<size_t>(i1) * N + n1;
-        int n2 = g_NL_angular[index];
-        float r12[3] = {g_x12_angular[index], g_y12_angular[index], g_z12_angular[index]};
-        float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
-        float fc12;
-        int t2 = g_type[n2];
-        float rc = paramb.rc_angular;
-        float rcinv = 1.0f / rc;
-        find_fc(rc, rcinv, d12, fc12);
-        float fn12[MAX_NUM_N];
-        find_fn(paramb.basis_size_angular, rcinv, d12, fc12, fn12);
-        float gn12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_angular; ++k) {
-          int c_index = get_c_index(
-            t1 * paramb.num_types + t2,
-            n,
-            k,
-            paramb.n_max_angular,
-            paramb.basis_size_angular,
-            paramb.num_c_radial);
-          gn12 += fn12[k] * annmb.c_type_pair[c_index];
-        }
-        accumulate_s(paramb.L_max, d12, r12[0], r12[1], r12[2], gn12, s);
-      }
-      find_q(
-        paramb.L_max, paramb.has_q_222, paramb.has_q_1111, paramb.has_q_112, paramb.has_q_123, paramb.has_q_233, paramb.has_q_134,
-        paramb.n_max_angular + 1, n, s, q + (paramb.n_max_radial + 1));
-      for (int abc = 0; abc < (paramb.L_max + 1) * (paramb.L_max + 1) - 1; ++abc) {
-        g_sum_fxyz[(n * ((paramb.L_max + 1) * (paramb.L_max + 1) - 1) + abc) * N + n1] = s[abc];
-      }
-    }
-
-    // normalize descriptor
-    for (int d = 0; d < annmb.dim; ++d) {
-      q[d] = q[d] * annmb.q_scaler[d];
-    }
-
-      float F = 0.0f, Fp[MAX_DIM] = {0.0f};
-      float charge = 0.0f;
-      float charge_derivative[MAX_DIM] = {0.0f};
-
-      apply_ann_one_layer_charge(
-        annmb.dim,
-        annmb.num_neurons1,
-        annmb.w0[t1],
-        annmb.b0[t1],
-        annmb.w1[t1],
-        annmb.b1,
-        q,
-        F,
-        Fp,
-        charge,
-        charge_derivative);
-
-      if (g_pe) g_pe[n1] += F;
-      g_charge[n1] = charge;
-
-      for (int d = 0; d < annmb.dim; ++d) {
-        g_Fp[d * N + n1] = Fp[d] * annmb.q_scaler[d];
-        g_charge_derivative[d * N + n1] = charge_derivative[d] * annmb.q_scaler[d];
-      }
-  }
-}
 
 static __global__ void find_force_charge_real_space_small_box(
   const int N,
@@ -370,9 +251,11 @@ static __global__ void find_force_charge_real_space_small_box(
         s_szz -= r12[2] * f12[2];
       }
     }
-    g_fx[n1] += s_fx;
-    g_fy[n1] += s_fy;
-    g_fz[n1] += s_fz;
+    if (g_fx) {
+      g_fx[n1] += s_fx;
+      g_fy[n1] += s_fy;
+      g_fz[n1] += s_fz;
+    }
     if (g_virial) {
       g_virial[n1 + 0 * N] += s_sxx;
       g_virial[n1 + 1 * N] += s_syy;
@@ -494,6 +377,7 @@ static __global__ void find_force_radial_small_box(
   const float* __restrict__ g_Fp,
   const float* g_charge_derivative,
   const float* g_D_real,
+  const float* u,
   double* g_fx,
   double* g_fy,
   double* g_fz,
@@ -502,6 +386,9 @@ static __global__ void find_force_radial_small_box(
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
     int t1 = g_type[n1];
+    double s_fx = 0.0;
+    double s_fy = 0.0;
+    double s_fz = 0.0;
     for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
       size_t index = static_cast<size_t>(i1) * N + n1;
       int n2 = g_NL[index];
@@ -517,17 +404,25 @@ static __global__ void find_force_radial_small_box(
       float fn12[MAX_NUM_N];
       float fnp12[MAX_NUM_N];
       find_fn_and_fnp(paramb.basis_size_radial, rcinv, d12, fc12, fcp12, fn12, fnp12);
-      for (int n = 0; n <= paramb.n_max_radial; ++n) {
-        float gnp12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_radial; ++k) {
-          int c_index = get_c_index(
-            t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
-          gnp12 += fnp12[k] * annmb.c_type_pair[c_index];
-        }
-        float tmp12 = g_Fp[n1 + n * N] + g_charge_derivative[n1 + n * N] * g_D_real[n1];
-        tmp12 *= gnp12 * d12inv;
-        for (int d = 0; d < 3; ++d) {
-          f12[d] += tmp12 * r12[d];
+      if (u) {
+        const int width = paramb.basis_size_radial + 1;
+        float slope = 0.0f;
+        for (int k = 0; k < width; ++k)
+          slope += fnp12[k] * u[n1 + size_t(N) * (t2 * width + k)];
+        for (int d = 0; d < 3; ++d) f12[d] = slope * d12inv * r12[d];
+      } else {
+        for (int n = 0; n <= paramb.n_max_radial; ++n) {
+          float gnp12 = 0.0f;
+          for (int k = 0; k <= paramb.basis_size_radial; ++k) {
+            int c_index = get_c_index(
+              t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
+            gnp12 += fnp12[k] * annmb.c_type_pair[c_index];
+          }
+          float tmp12 = g_Fp[n1 + n * N] + g_charge_derivative[n1 + n * N] * g_D_real[n1];
+          tmp12 *= gnp12 * d12inv;
+          for (int d = 0; d < 3; ++d) {
+            f12[d] += tmp12 * r12[d];
+          }
         }
       }
       double s_sxx = 0.0;
@@ -551,12 +446,14 @@ static __global__ void find_force_radial_small_box(
         s_szy -= r12[2] * f12[1];
       }
 
-      atomicAdd(&g_fx[n1], double(f12[0]));
-      atomicAdd(&g_fy[n1], double(f12[1]));
-      atomicAdd(&g_fz[n1], double(f12[2]));
-      atomicAdd(&g_fx[n2], double(-f12[0]));
-      atomicAdd(&g_fy[n2], double(-f12[1]));
-      atomicAdd(&g_fz[n2], double(-f12[2]));
+      if (g_fx) {
+        s_fx += double(f12[0]);
+        s_fy += double(f12[1]);
+        s_fz += double(f12[2]);
+        atomicAdd(&g_fx[n2], double(-f12[0]));
+        atomicAdd(&g_fy[n2], double(-f12[1]));
+        atomicAdd(&g_fz[n2], double(-f12[2]));
+      }
       // save virial
       // xx xy xz    0 3 4
       // yx yy yz    6 1 5
@@ -572,6 +469,11 @@ static __global__ void find_force_radial_small_box(
         atomicAdd(&g_virial[n2 + 7 * N], s_szx);
         atomicAdd(&g_virial[n2 + 8 * N], s_szy);
       }
+    }
+    if (g_fx) {
+      atomicAdd(&g_fx[n1], s_fx);
+      atomicAdd(&g_fy[n1], s_fy);
+      atomicAdd(&g_fz[n1], s_fz);
     }
   }
 }
@@ -615,6 +517,9 @@ static __global__ void find_force_angular_small_box(
     }
 
     int t1 = g_type[n1];
+    double s_fx = 0.0;
+    double s_fy = 0.0;
+    double s_fz = 0.0;
 
     for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
       size_t index = static_cast<size_t>(i1) * N + n1;
@@ -679,12 +584,14 @@ static __global__ void find_force_angular_small_box(
         s_szy -= r12[2] * f12[1];
       }
 
-      atomicAdd(&g_fx[n1], double(f12[0]));
-      atomicAdd(&g_fy[n1], double(f12[1]));
-      atomicAdd(&g_fz[n1], double(f12[2]));
-      atomicAdd(&g_fx[n2], double(-f12[0]));
-      atomicAdd(&g_fy[n2], double(-f12[1]));
-      atomicAdd(&g_fz[n2], double(-f12[2]));
+      if (g_fx) {
+        s_fx += double(f12[0]);
+        s_fy += double(f12[1]);
+        s_fz += double(f12[2]);
+        atomicAdd(&g_fx[n2], double(-f12[0]));
+        atomicAdd(&g_fy[n2], double(-f12[1]));
+        atomicAdd(&g_fz[n2], double(-f12[2]));
+      }
       // save virial
       // xx xy xz    0 3 4
       // yx yy yz    6 1 5
@@ -700,6 +607,11 @@ static __global__ void find_force_angular_small_box(
         atomicAdd(&g_virial[n2 + 7 * N], s_szx);
         atomicAdd(&g_virial[n2 + 8 * N], s_szy);
       }
+    }
+    if (g_fx) {
+      atomicAdd(&g_fx[n1], s_fx);
+      atomicAdd(&g_fy[n1], s_fy);
+      atomicAdd(&g_fz[n1], s_fz);
     }
   }
 }
@@ -956,12 +868,14 @@ static __global__ void find_force_ZBL_small_box(
       }
       float f2 = fp * d12inv * 0.5f;
       float f12[3] = {r12[0] * f2, r12[1] * f2, r12[2] * f2};
-      atomicAdd(&g_fx[n1], double(f12[0]));
-      atomicAdd(&g_fy[n1], double(f12[1]));
-      atomicAdd(&g_fz[n1], double(f12[2]));
-      atomicAdd(&g_fx[n2], double(-f12[0]));
-      atomicAdd(&g_fy[n2], double(-f12[1]));
-      atomicAdd(&g_fz[n2], double(-f12[2]));
+      if (g_fx) {
+        atomicAdd(&g_fx[n1], double(f12[0]));
+        atomicAdd(&g_fy[n1], double(f12[1]));
+        atomicAdd(&g_fz[n1], double(f12[2]));
+        atomicAdd(&g_fx[n2], double(-f12[0]));
+        atomicAdd(&g_fy[n2], double(-f12[1]));
+        atomicAdd(&g_fz[n2], double(-f12[2]));
+      }
       if (g_virial) {
         atomicAdd(&g_virial[n2 + 0 * N], double(-r12[0] * f12[0]));
         atomicAdd(&g_virial[n2 + 1 * N], double(-r12[1] * f12[1]));

@@ -42,17 +42,20 @@ static __global__ void gpu_find_thermo_single(
   const double* g_syz,
   double* g_thermo, const int* offsets, const Box* cells)
 {
-  if (offsets) {
+  if (offsets || gridDim.y > 1) {
     const int lane = blockIdx.y;
-    const int start = offsets[lane];
-    N = N_temperature = offsets[lane + 1] - start;
+    // Standalone NVE batches share a cell and have equal-sized lanes.
+    const int start = offsets ? offsets[lane] : lane * (N / gridDim.y);
+    N = N_temperature = offsets ? offsets[lane + 1] - start : N / gridDim.y;
     g_mass += start;
     g_potential += start;
     g_vx += start; g_vy += start; g_vz += start;
     g_sxx += start; g_syy += start; g_szz += start;
     g_sxy += start; g_sxz += start; g_syz += start;
     g_thermo += 8 * lane;
-    const double* h = cells[lane].cpu_h;
+  }
+  if (cells) {
+    const double* h = cells[blockIdx.y].cpu_h;
     volume = fabs(h[0] * (h[4] * h[8] - h[5] * h[7]) +
                   h[1] * (h[5] * h[6] - h[3] * h[8]) + h[2] * (h[3] * h[7] - h[4] * h[6]));
   }

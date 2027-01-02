@@ -20,6 +20,9 @@ The force constant potential (FCP)
 #include "fcp.cuh"
 #include "utilities/error.cuh"
 #include "utilities/gpu_macro.cuh"
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -42,6 +45,9 @@ FCP::FCP(FILE* fid, const int num_types, const int N, const Box& box)
   printf("    and compute heat current up to order-%d.\n", heat_order);
   if (heat_order != 2 && heat_order != 3) {
     PRINT_INPUT_ERROR("heat current order should be 2 or 3.");
+  }
+  if (std::getenv("GPUMD_FCP_LAMBDA4") && order != 4) {
+    PRINT_INPUT_ERROR("GPUMD_FCP_LAMBDA4 requires FCP highest order 4.");
   }
 
   // get the path of the files related to the force constants
@@ -257,6 +263,16 @@ void FCP::read_fc3(const int N, const Box& box)
 
 void FCP::read_fc4(const int N)
 {
+  double lambda4 = 1.0;
+  if (const char* value = std::getenv("GPUMD_FCP_LAMBDA4")) {
+    char* end = nullptr;
+    errno = 0;
+    lambda4 = std::strtod(value, &end);
+    if (errno || end == value || *end || !std::isfinite(lambda4) || lambda4 < 0.0 || lambda4 > 1.0) {
+      PRINT_INPUT_ERROR("GPUMD_FCP_LAMBDA4 must be finite and in [0, 1].");
+    }
+    printf("    Scale fourth-order FCP by %.17g.\n", lambda4);
+  }
   // reading fcs_order4.in
   char file_fc[200];
   strcpy(file_fc, file_path);
@@ -282,6 +298,7 @@ void FCP::read_fc4(const int N)
             int aa, bb, cc, dd; // not used
             count = fscanf(fid_fc, "%d%d%d%d%f", &aa, &bb, &cc, &dd, &fcp_data.phi4[index]);
             PRINT_SCANF_ERROR(count, 5, "Reading error for fcs_order4.in.");
+            fcp_data.phi4[index] *= lambda4;
           }
 
   // reading clusters_order4.in

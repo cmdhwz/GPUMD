@@ -32,6 +32,7 @@ stops iterations in the flat valley of an already-converged fit.
 #include "utilities/error.cuh"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -168,18 +169,64 @@ void validate_eigendecomposition(
   }
 }
 
+// The Newton Hessian is already on the host. Avoid a solver allocation per tiny solve.
+static bool small_jacobi(std::vector<double> a, std::vector<double>& w, std::vector<double>& v)
+{
+  const int n = int(w.size());
+  for (int i = 0; i < n; ++i) v[matrix_index(i, i, n)] = 1.0;
+  double scale = 0;
+  for (double x : a) scale = std::max(scale, std::abs(x));
+  const double tol = std::numeric_limits<double>::epsilon() * scale;
+  for (int sweep = 0; sweep < 50; ++sweep) {
+    bool rotated = false;
+    for (int q = 1; q < n; ++q) for (int p = 0; p < q; ++p) {
+      const double off = a[matrix_index(p, q, n)];
+      if (std::abs(off) <= tol) continue;
+      rotated = true;
+      double& app = a[matrix_index(p, p, n)];
+      double& aqq = a[matrix_index(q, q, n)];
+      const double tau = (aqq - app) / (2 * off);
+      const double t = std::copysign(1.0, tau) / (std::abs(tau) + std::hypot(1.0, tau));
+      const double c = 1.0 / std::sqrt(1 + t * t), s = t * c;
+      auto rotate = [=](double& x, double& y) {
+        const double old = x;
+        x = c * old - s * y;
+        y = s * old + c * y;
+      };
+      for (int i = 0; i < n; ++i) {
+        rotate(v[matrix_index(i, p, n)], v[matrix_index(i, q, n)]);
+        if (i == p || i == q) continue;
+        rotate(a[matrix_index(i, p, n)], a[matrix_index(i, q, n)]);
+        a[matrix_index(p, i, n)] = a[matrix_index(i, p, n)];
+        a[matrix_index(q, i, n)] = a[matrix_index(i, q, n)];
+      }
+      app -= t * off;
+      aqq += t * off;
+      a[matrix_index(p, q, n)] = a[matrix_index(q, p, n)] = 0;
+    }
+    if (rotated) continue;
+    for (int i = 0; i < n; ++i) {
+      w[i] = a[matrix_index(i, i, n)];
+      for (int j = i; j > 0 && w[j] < w[j - 1]; --j) {
+        std::swap(w[j], w[j - 1]);
+        for (int k = 0; k < n; ++k) std::swap(v[matrix_index(k, j, n)], v[matrix_index(k, j - 1, n)]);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 std::vector<double> find_newton_direction(const Objective& objective)
 {
   const int number_of_modes = static_cast<int>(objective.gradient.size());
   std::vector<double> eigenvalues(number_of_modes, 0.0);
   std::vector<double> eigenvectors(number_of_modes * number_of_modes, 0.0);
-  std::vector<double> hessian_for_solver = objective.hessian;
-
-  eigenvectors_symmetric_Jacobi(
-    number_of_modes,
-    hessian_for_solver.data(),
-    eigenvalues.data(),
-    eigenvectors.data());
+  if (number_of_modes > 16 || !small_jacobi(objective.hessian, eigenvalues, eigenvectors)) {
+    std::vector<double> hessian_for_solver = objective.hessian;
+    eigenvectors_symmetric_Jacobi(
+      number_of_modes, hessian_for_solver.data(), eigenvalues.data(), eigenvectors.data());
+  }
   validate_eigendecomposition(objective.hessian, eigenvalues, eigenvectors);
 
   std::vector<double> gradient_in_eigenbasis(number_of_modes, 0.0);

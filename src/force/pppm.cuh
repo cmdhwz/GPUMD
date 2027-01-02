@@ -66,14 +66,16 @@ private:
   GPU_Vector<gpufftComplex> mesh;
   GPU_Vector<gpufftComplex> mesh_fields;
   gpufftHandle plan_fields;
+  int plan_fields_count_ = 0;
   int plan_mesh_[3] = {};
   bool hnemd_plan_mode = false;
   int batch_count = 1;
   gpufftHandle plan;
   bool plan_initialized = false;
+  bool plan_fields_initialized = false;
   bool plan_virial_initialized = false;
   void destroy_plans();
-  void allocate_memory(const bool batch_mode, const bool hnemd_mode);
+  void allocate_memory(const bool batch_mode, const bool hnemd_mode, const bool no_force_fields = false);
   void find_para(const int N, const Box& box);
   void print_mesh(const int N1, const int N2, const Box& box, const GPU_Vector<float>& charge);
 
@@ -113,12 +115,13 @@ private:
   gpuEvent_t het_start_event_{};
   bool het_start_event_initialized_ = false;
   bool het_initialized_ = false;
+  bool het_packed_mode_ = false;
   void destroy_heterogeneous_groups();
   void setup_heterogeneous(
     const int N1,
     const int N2,
     const Box& box,
-    const GPU_Vector<float>& charge);
+    const bool packed);
   void find_force_heterogeneous(
     const int N,
     const int N1,

@@ -29,7 +29,7 @@ struct PimdKickLane { int atoms; int beads; const double* mass; double** force; 
 
 struct PimdPropagationLane { int atoms, beads; double omega; bool eco; const double* eco_factors; const double* matrix; double** position; double** velocity; double* position_normal; double* velocity_normal; };
 
-struct PimdLangevinLane { int atoms, beads; bool active, centroid, eco; double temperature, coupling, omega; const double* eco_factors; const double* matrix; const double* mass; double** velocity; double* velocity_normal; double* random; gpurandState* states; double* momentum; };
+struct PimdLangevinLane { int atoms, beads; bool active, centroid, eco; double temperature, coupling, omega; const double* eco_factors; const double* matrix; const double* mass; double** velocity; double* velocity_normal; gpurandState* states; double* momentum; };
 
 struct PimdThermoLane { int atoms; double nkbt; const double* kinetic; const double* potential; const double* virial; double* thermo; bool active; };
 struct PimdThermoPrepLane { int atoms, beads; bool active; double** position; double** velocity; double** potential; double** force; double** virial; double* avg_position; double* avg_velocity; double* avg_potential; double* avg_force; double* avg_virial; double* kinetic; };
@@ -110,6 +110,8 @@ public:
     Atom& atom,
     GPU_Vector<double>& thermo,
     Force& force) override;
+
+  bool sample_centroid_qv(Atom& atom, double* dst_q, double* dst_v, const Box& box) override;
 
 protected:
   int number_of_atoms = 0;

@@ -42,7 +42,7 @@
 #include <cstring>
 #define DIM 3
 
-static double nhc(
+static __device__ double nhc(
   int M,
   double* pos_eta,
   double* vel_eta,
@@ -108,43 +108,27 @@ static double nhc(
   return factor;
 }
 
-static __global__ void gpu_scale_velocity_n_groups(
-  const int number_of_particles,
-  const int num_groups,
-  const int* g_group_labels, // Array of group labels to scale
-  const double* g_factors,   // Array of scaling factors (one per group)
-  const int* g_atom_label,
-  const double* g_vcx,
-  const double* g_vcy,
-  const double* g_vcz,
-  const double* g_ke,
-  double* g_vx,
-  double* g_vy,
-  double* g_vz)
+static __global__ void hybrid_chain(int label, int atoms, double kT, double dt,
+  const double* ke, double* pos, double* vel, double* mass, double* factor, double* work)
 {
-  int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < number_of_particles) {
-    int atom_label = g_atom_label[n];
-    double factor = 1.0;
+  *factor = nhc(NOSE_HOOVER_CHAIN_LENGTH, pos, vel, mass, ke[label], kT, DIM * double(atoms), dt * 0.5);
+  *work += ke[label] * 0.5 * (1.0 - *factor * *factor);
+}
 
-    // Find if this atom belongs to any of the groups we're scaling
-    for (int i = 0; i < num_groups; i++) {
-      if (atom_label == g_group_labels[i]) {
-        factor = g_factors[i];
-        break;
-      }
-    }
-
-    if (factor != 1.0) {
-      double vcx = g_vcx[atom_label];
-      double vcy = g_vcy[atom_label];
-      double vcz = g_vcz[atom_label];
-
-      // Scale velocity while conserving momentum
-      g_vx[n] = vcx + factor * (g_vx[n] - vcx);
-      g_vy[n] = vcy + factor * (g_vy[n] - vcy);
-      g_vz[n] = vcz + factor * (g_vz[n] - vcz);
-    }
+static __global__ void gpu_scale_velocity_n_groups(
+  const int* labels, const double* factors, const int* sizes, const int* offsets,
+  const int* contents, const double* vcx, const double* vcy, const double* vcz,
+  double* vx, double* vy, double* vz)
+{
+  const int bath = blockIdx.y;
+  const int label = labels[bath];
+  const int m = blockIdx.x * blockDim.x + threadIdx.x;
+  const double factor = factors[bath];
+  if (m < sizes[label] && factor != 1.0) {
+    const int n = contents[offsets[label] + m];
+    vx[n] = vcx[label] + factor * (vx[n] - vcx[label]);
+    vy[n] = vcy[label] + factor * (vy[n] - vcy[label]);
+    vz[n] = vcz[label] + factor * (vz[n] - vcz[label]);
   }
 }
 
@@ -164,19 +148,15 @@ void Ensemble_Heat_Hybrid::scale_velocity_groups(
   if (num_groups == 0)
     return;
 
-  gpu_scale_velocity_n_groups<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
-    number_of_atoms,
-    num_groups,
-    labels.data(),
-    factors.data(),
-    group[0].label.data(),
-    vcx,
-    vcy,
-    vcz,
-    ke,
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms);
+  int max_size = 0;
+  for (int label : nhc_labels) {
+    if (group[0].cpu_size[label] > max_size) max_size = group[0].cpu_size[label];
+  }
+  if (max_size == 0) return;
+  gpu_scale_velocity_n_groups<<<dim3((max_size + 127) / 128, num_groups), 128>>>(
+    labels.data(), factors.data(), group[0].size.data(), group[0].size_sum.data(),
+    group[0].contents.data(), vcx, vcy, vcz, velocity_per_atom.data(),
+    velocity_per_atom.data() + number_of_atoms, velocity_per_atom.data() + 2 * number_of_atoms);
   GPU_CHECK_KERNEL
 }
 
@@ -302,6 +282,7 @@ void Ensemble_Heat_Hybrid::initialize_run(
   c2.resize(num_thermostats);
   curand_states.resize(num_thermostats);
   energy_transferred_n.resize(num_thermostats, 0.0);
+  bath_work_n.resize(3 * num_thermostats, 0.0);
 
   // Resize NHC arrays
   pos_nhc.resize(num_thermostats * NOSE_HOOVER_CHAIN_LENGTH);
@@ -334,12 +315,23 @@ void Ensemble_Heat_Hybrid::initialize_run(
     }
   }
 
-  initialize_group_kinetic_energy_workspace(group[0].number);
+  if (has_lan) {
+    int largest = 0;
+    for (int i = 0; i < num_thermostats; ++i)
+      if (thermostat_type[i] == 1 && size[i] > largest) largest = size[i];
+    lan_work_.resize((largest + 127) / 128);
+  }
   if (has_nhc) {
+    initialize_group_kinetic_energy_workspace(group[0].number);
     initialize_group_com_velocity_workspace(group[0].number);
-    nhc_factors.resize(nhc_labels.size());
+    d_pos_.resize(pos_nhc.size());
+    d_vel_.resize(vel_nhc.size());
+    d_mass_.resize(mas_nhc.size());
+    d_pos_.copy_from_host(pos_nhc.data());
+    d_vel_.copy_from_host(vel_nhc.data());
+    d_mass_.copy_from_host(mas_nhc.data());
     gpu_nhc_labels.resize(nhc_labels.size());
-    gpu_nhc_factors.resize(nhc_factors.size());
+    gpu_nhc_factors.resize(nhc_labels.size());
     gpu_nhc_labels.copy_from_host(nhc_labels.data());
   }
 }
@@ -371,41 +363,24 @@ void Ensemble_Heat_Hybrid::integrate_heat_hybrid_half(
   GPU_Vector<double>& velocity_per_atom)
 {
   const int number_of_atoms = mass.size();
-  const int number_of_groups = group[0].number;
 
   if (has_nhc) {
-    std::vector<double>& ek2 = group_kinetic_energy_cpu_;
     GPU_Vector<double>& vcx = group_com_velocity_x_;
     GPU_Vector<double>& vcy = group_com_velocity_y_;
     GPU_Vector<double>& vcz = group_com_velocity_z_;
     GPU_Vector<double>& ke = group_kinetic_energy_;
 
-    find_vc_and_ke(group, mass, velocity_per_atom, vcx.data(), vcy.data(), vcz.data(), ke.data());
-    ke.copy_to_host(ek2.data());
-
-    int nhc_index = 0;
-    for (int i = 0; i < num_thermostats; i++) {
-      if (thermostat_type[i] == 0) {
-        double* pos_eta = get_nhc_pos(i);
-        double* vel_eta = get_nhc_vel(i);
-        double* mas_eta = get_nhc_mas(i);
-        double kT = K_B * target_temperature(i);
-        double dN = (double)DIM * size[i];
-        double factor = nhc(
-          NOSE_HOOVER_CHAIN_LENGTH,
-          pos_eta,
-          vel_eta,
-          mas_eta,
-          ek2[label[i]],
-          kT,
-          dN,
-          time_step * 0.5);
-        energy_transferred_n[i] += ek2[label[i]] * 0.5 * (1.0 - factor * factor);
-        nhc_factors[nhc_index++] = factor;
-      }
+    find_vc_and_ke(group, mass, velocity_per_atom, vcx.data(), vcy.data(), vcz.data(),
+      ke.data(), false, gpu_nhc_labels.data(), nhc_labels.size());
+    int chain = 0;
+    for (int i = 0; i < num_thermostats; ++i) {
+      if (thermostat_type[i] != 0) continue;
+      const int start = i * NOSE_HOOVER_CHAIN_LENGTH;
+      hybrid_chain<<<1,1>>>(label[i], size[i], K_B * target_temperature(i), time_step,
+        ke.data(), d_pos_.data() + start, d_vel_.data() + start, d_mass_.data() + start,
+        gpu_nhc_factors.data() + chain++, bath_work_n.data() + i);
+      GPU_CHECK_KERNEL
     }
-
-    gpu_nhc_factors.copy_from_host(nhc_factors.data());
     scale_velocity_groups(
       gpu_nhc_factors,
       gpu_nhc_labels,
@@ -418,60 +393,17 @@ void Ensemble_Heat_Hybrid::integrate_heat_hybrid_half(
   }
 
   if (has_lan) {
-    std::vector<double>& ek2 = group_kinetic_energy_cpu_;
-    GPU_Vector<double>& ke = group_kinetic_energy_;
-
-    find_ke<<<number_of_groups, 512>>>(
-      group[0].size.data(),
-      group[0].size_sum.data(),
-      group[0].contents.data(),
-      mass.data(),
-      velocity_per_atom.data(),
-      velocity_per_atom.data() + number_of_atoms,
-      velocity_per_atom.data() + 2 * number_of_atoms,
-      ke.data());
-    GPU_CHECK_KERNEL
-
-    ke.copy_to_host(ek2.data());
-    for (int i = 0; i < num_thermostats; i++) {
-      if (thermostat_type[i] == 1) {
-        energy_transferred_n[i] += ek2[label[i]] * 0.5;
-      }
-    }
-
-    for (int i = 0; i < num_thermostats; i++) {
-      if (thermostat_type[i] == 1) {
-        gpu_langevin<<<(size[i] - 1) / 128 + 1, 128>>>(
-          curand_states[i].data(),
-          size[i],
-          offset[i],
-          group[0].contents.data(),
-          c1[i],
-          c2[i],
-          mass.data(),
-          velocity_per_atom.data(),
-          velocity_per_atom.data() + number_of_atoms,
-          velocity_per_atom.data() + 2 * number_of_atoms);
-        GPU_CHECK_KERNEL
-      }
-    }
-
-    find_ke<<<number_of_groups, 512>>>(
-      group[0].size.data(),
-      group[0].size_sum.data(),
-      group[0].contents.data(),
-      mass.data(),
-      velocity_per_atom.data(),
-      velocity_per_atom.data() + number_of_atoms,
-      velocity_per_atom.data() + 2 * number_of_atoms,
-      ke.data());
-    GPU_CHECK_KERNEL
-
-    ke.copy_to_host(ek2.data());
-    for (int i = 0; i < num_thermostats; i++) {
-      if (thermostat_type[i] == 1) {
-        energy_transferred_n[i] -= ek2[label[i]] * 0.5;
-      }
+    double* v = velocity_per_atom.data();
+    for (int i = 0; i < num_thermostats; ++i) {
+      if (thermostat_type[i] != 1) continue;
+      const int blocks = (size[i] + 127) / 128;
+      gpu_heat_group_langevin<<<blocks,128>>>(curand_states[i].data(), size[i], offset[i],
+        group[0].contents.data(), c1[i], c2[i], mass.data(), v, v + number_of_atoms,
+        v + 2 * number_of_atoms, lan_work_.data());
+      GPU_CHECK_KERNEL
+      gpu_heat_group_accumulate<<<1,128>>>(lan_work_.data(), blocks, 0,
+        bath_work_n.data() + i, num_thermostats);
+      GPU_CHECK_KERNEL
     }
   }
 }

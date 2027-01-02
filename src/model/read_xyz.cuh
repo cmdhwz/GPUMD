@@ -32,7 +32,7 @@ struct BatchInput {
   int number_of_atoms;
 };
 
-std::vector<BatchInput> discover_batch_inputs(const std::string& path);
+std::vector<BatchInput> discover_batch_inputs(const std::string& path, bool restart = false);
 std::string batch_binding_key(const BatchInput& frame, bool include_species = true);
 std::string batch_restart_key(const RunInput&, const std::string&);
 bool batch_small_box(const BatchInput& frame, double cutoff);

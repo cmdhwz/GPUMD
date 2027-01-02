@@ -15,6 +15,7 @@
 
 #pragma once
 #include "potential.cuh"
+#include "neighbor.cuh"
 #include "utilities/common.cuh"
 #include "utilities/gpu_vector.cuh"
 
@@ -24,6 +25,7 @@ struct NEP_MULTIGPU_Data {
   GPU_Vector<float> f12x; // 3-body or manybody partial forces
   GPU_Vector<float> f12y; // 3-body or manybody partial forces
   GPU_Vector<float> f12z; // 3-body or manybody partial forces
+  GPU_Vector<float> radial_u;
   GPU_Vector<float> Fp;
   GPU_Vector<float> sum_fxyz;
   GPU_Vector<float> descriptor_parameters_type_pair;
@@ -31,6 +33,7 @@ struct NEP_MULTIGPU_Data {
   GPU_Vector<int> NL_radial;    // radial neighbor list
   GPU_Vector<int> NN_angular;   // angular neighbor list
   GPU_Vector<int> NL_angular;   // angular neighbor list
+  GPU_Vector<int4> reference_cell;
   GPU_Vector<float> parameters; // parameters to be optimized
   GPU_Vector<int> cell_count;
   GPU_Vector<int> cell_count_sum;
@@ -55,6 +58,7 @@ struct NEP_MULTIGPU_Data {
   int N1, N2, N3, N4, N5; // for local system
   int M0, M1, M2;         // for global system
   gpuStream_t stream;
+  gpuEvent_t done;
 };
 
 struct NEP_TEMP_Data {
@@ -158,8 +162,20 @@ private:
   NEP_TEMP_Data nep_temp_data;
 
   int partition_direction = -1;
+  bool direct_peer_ = true;
+  gpuEvent_t input_ready_;
+  std::vector<char> host_transfer_;
+  BatchBoxSnapshot reference_box_;
+  GPU_Vector<double> reference_position_;
+  GPU_Vector<int> reference_type_, moved_;
+
+  void prepare_neighbors(Box&, const GPU_Vector<int>&, const GPU_Vector<double>&);
 
   void allocate_memory();
+  void copy_via_host(void* destination, int destination_device, const void* source, int source_device, size_t bytes);
+  void distribute(const GPU_Vector<int>& type, const GPU_Vector<double>& position);
+  void collect(GPU_Vector<double>& potential, GPU_Vector<double>& force, GPU_Vector<double>& virial,
+               bool skip_energy, bool skip_virial);
   void update_potential(float* parameters, ANN& ann);
   void initialize_dftd3(const RunInput& run_input);
 };

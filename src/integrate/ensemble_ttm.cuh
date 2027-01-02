@@ -59,6 +59,7 @@ struct TTM_Parameters
   int active_z_max = 0;
   double T_e_init = 0.0;
   int out_interval = 1;
+  int work = 0;
   std::string infile;
   std::string properties_file;
   double source = 0.0;
@@ -76,6 +77,7 @@ public:
   ~Ensemble_TTM(void) override;
 
   void finalize_run(const Atom& atom, const Box& box) override;
+  const double* get_energy_transferred() override;
 
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
@@ -107,6 +109,7 @@ private:
   double c1, c2_source, c2_sink;
   GPU_Vector<gpurandState> curand_states_source;
   GPU_Vector<gpurandState> curand_states_sink;
+  GPU_Vector<double> heat_group_partials_, heat_group_energy_;
 
   int ttm_grouping_method;
   int ttm_group_id;
@@ -126,6 +129,7 @@ private:
   bool use_electron_properties;
 
   int nx, ny, nz;
+  bool periodic_z;
   int ngrid_total;
   int active_x_min, active_x_max;
   int active_y_min, active_y_max;
@@ -138,6 +142,8 @@ private:
   std::vector<double> electron_thermal_conductivity;
   std::vector<double> electron_gamma_p_nat;
   std::vector<double> electron_eta;
+  std::vector<double> net_energy_cpu, actual_work_cpu, grid_work;
+  FILE* work_file = nullptr;
   FILE* electron_temperature_file = nullptr;
   int electron_temperature_output_interval;
 
@@ -145,6 +151,7 @@ private:
   GPU_Vector<int> gpu_electron_cell_active;
   GPU_Vector<double> gpu_electron_gamma_p_nat;
   GPU_Vector<double> gpu_net_energy;
+  GPU_Vector<double> gpu_actual_work;
   GPU_Vector<int> gpu_atom_grid_index;
   GPU_Vector<double> gpu_ttm_force;
 
@@ -169,6 +176,7 @@ private:
   void load_electron_properties(const std::string& filename);
   void write_electron_temperature_snapshot(const int step);
   void close_electron_temperature_file();
+  void write_work_snapshot(int step);
   void initialize_active_cells();
   void apply_active_cell_mask();
 

@@ -89,13 +89,13 @@ static void allocate_small_box_neighbors_het(
   data.r12.resize(slots * 6);
 }
 
-// The descriptor and large-box force kernels use signed 32-bit component strides.
+// Neighbor lists and angular scratch use size_t. Some descriptor strides are still signed.
 template <typename Parameters>
 static void check_nep_index_range(int atoms, int dimension, const Parameters& p)
 {
   const int components = (p.n_max_angular + 1) * ((p.L_max + 1) * (p.L_max + 1) - 1);
   const int limit = INT_MAX / atoms;
-  if (dimension > limit || components > limit || p.MN_angular > limit || p.MN_radial > limit) {
+  if (dimension > limit || components > limit) {
     PRINT_INPUT_ERROR("NEP atom and component counts exceed the kernel index range.");
   }
 }

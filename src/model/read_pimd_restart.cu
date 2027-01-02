@@ -236,6 +236,51 @@ void read_pimd_restart_line_2(
 }
 } // namespace
 
+void allocate_restart_beads(Atom& atom, int expected_number_of_beads)
+{
+  const int number_of_atoms = atom.number_of_atoms;
+  atom.position_beads.resize(expected_number_of_beads);
+  atom.velocity_beads.resize(expected_number_of_beads);
+  atom.force_beads.resize(expected_number_of_beads);
+  atom.potential_beads.resize(expected_number_of_beads);
+  atom.virial_beads.resize(expected_number_of_beads);
+  for (int k = 0; k < expected_number_of_beads; ++k) {
+    atom.position_beads[k].resize(number_of_atoms * 3);
+    atom.velocity_beads[k].resize(number_of_atoms * 3);
+    atom.force_beads[k].resize(number_of_atoms * 3);
+    atom.potential_beads[k].resize(number_of_atoms);
+    atom.virial_beads[k].resize(number_of_atoms * 9);
+  }
+}
+
+void finish_restart_beads(Atom& atom, int expected_number_of_beads)
+{
+  const int number_of_atoms = atom.number_of_atoms;
+  std::vector<double> position(number_of_atoms * 3), velocity(number_of_atoms * 3);
+  atom.number_of_beads = expected_number_of_beads;
+
+  // The centroid frame is stored for readability, but the bead frames are the
+  // authoritative phase-space state.  Recompute the centroid from the loaded
+  // beads so rounding cannot leave an inconsistent starting state.
+  std::fill(atom.cpu_position_per_atom.begin(), atom.cpu_position_per_atom.end(), 0.0);
+  std::fill(atom.cpu_velocity_per_atom.begin(), atom.cpu_velocity_per_atom.end(), 0.0);
+  for (int k = 0; k < expected_number_of_beads; ++k) {
+    atom.position_beads[k].copy_to_host(position.data());
+    atom.velocity_beads[k].copy_to_host(velocity.data());
+    for (int i = 0; i < number_of_atoms * 3; ++i) {
+      atom.cpu_position_per_atom[i] += position[i];
+      atom.cpu_velocity_per_atom[i] += velocity[i];
+    }
+  }
+  const double inverse_number_of_beads = 1.0 / expected_number_of_beads;
+  for (int i = 0; i < number_of_atoms * 3; ++i) {
+    atom.cpu_position_per_atom[i] *= inverse_number_of_beads;
+    atom.cpu_velocity_per_atom[i] *= inverse_number_of_beads;
+  }
+  atom.position_per_atom.copy_from_host(atom.cpu_position_per_atom.data());
+  atom.velocity_per_atom.copy_from_host(atom.cpu_velocity_per_atom.data());
+}
+
 void read_pimd_restart(
   std::ifstream& input,
   int expected_number_of_beads,
@@ -258,19 +303,7 @@ void read_pimd_restart(
   bool centroid_frame_seen = false;
   PIMD_Restart_Metadata restart_metadata;
 
-  atom.position_beads.resize(expected_number_of_beads);
-  atom.velocity_beads.resize(expected_number_of_beads);
-  atom.force_beads.resize(expected_number_of_beads);
-  atom.potential_beads.resize(expected_number_of_beads);
-  atom.virial_beads.resize(expected_number_of_beads);
-  for (int k = 0; k < expected_number_of_beads; ++k) {
-    atom.position_beads[k].resize(number_of_atoms * 3);
-    atom.velocity_beads[k].resize(number_of_atoms * 3);
-    atom.force_beads[k].resize(number_of_atoms * 3);
-    atom.potential_beads[k].resize(number_of_atoms);
-    atom.virial_beads[k].resize(number_of_atoms * 9);
-  }
-
+  allocate_restart_beads(atom, expected_number_of_beads);
   int frame_count = 0;
   while (input.peek() != EOF) {
     std::vector<std::string> tokens = get_tokens(input);
@@ -363,31 +396,7 @@ void read_pimd_restart(
     }
   }
 
-  atom.position_per_atom.copy_from_host(atom.cpu_position_per_atom.data());
-  atom.velocity_per_atom.copy_from_host(atom.cpu_velocity_per_atom.data());
-  atom.number_of_beads = expected_number_of_beads;
-
-  // The centroid frame is stored for readability, but the bead frames are the
-  // authoritative phase-space state.  Recompute the centroid from the loaded
-  // beads so rounding cannot leave an inconsistent starting state.
-  std::fill(atom.cpu_position_per_atom.begin(), atom.cpu_position_per_atom.end(), 0.0);
-  std::fill(atom.cpu_velocity_per_atom.begin(), atom.cpu_velocity_per_atom.end(), 0.0);
-  for (int k = 0; k < expected_number_of_beads; ++k) {
-    atom.position_beads[k].copy_to_host(position.data());
-    atom.velocity_beads[k].copy_to_host(velocity.data());
-    for (int i = 0; i < number_of_atoms * 3; ++i) {
-      atom.cpu_position_per_atom[i] += position[i];
-      atom.cpu_velocity_per_atom[i] += velocity[i];
-    }
-  }
-  const double inverse_number_of_beads = 1.0 / expected_number_of_beads;
-  for (int i = 0; i < number_of_atoms * 3; ++i) {
-    atom.cpu_position_per_atom[i] *= inverse_number_of_beads;
-    atom.cpu_velocity_per_atom[i] *= inverse_number_of_beads;
-  }
-  atom.position_per_atom.copy_from_host(atom.cpu_position_per_atom.data());
-  atom.velocity_per_atom.copy_from_host(atom.cpu_velocity_per_atom.data());
-
+  finish_restart_beads(atom, expected_number_of_beads);
   if (metadata != nullptr) {
     *metadata = restart_metadata;
   }

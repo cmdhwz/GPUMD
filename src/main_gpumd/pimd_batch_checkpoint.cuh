@@ -1,6 +1,7 @@
 #pragma once
 #include <iosfwd>
 #include <string>
+#include <vector>
 class Atom;
 class Box;
 
@@ -16,9 +17,17 @@ struct PimdBatchCheckpoint {
   std::string protocol;
   std::string rng;
   std::string outputs;
+  std::string proton_state;
 };
 
-PimdBatchCheckpoint read_batch_checkpoint(std::ifstream& input, const std::string& filename);
+struct PimdRestartDump {
+  int interval = 0;
+  bool cdf = false;
+  std::string backups;
+};
+PimdRestartDump parse_pimd_dump(const std::vector<std::string>& tokens);
+PimdBatchCheckpoint read_batch_checkpoint(const std::string& filename, int beads = 0,
+                                         Box* box = nullptr, Atom* atom = nullptr, double* temperature = nullptr);
 void write_batch_checkpoint(const std::string& directory, const std::string& backup_directory,
                             Atom& atom, const Box& box, double temperature,
-                            const PimdBatchCheckpoint& state);
+                            const PimdBatchCheckpoint& state, bool cdf);

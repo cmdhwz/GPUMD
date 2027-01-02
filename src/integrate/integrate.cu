@@ -22,6 +22,7 @@ The driver class for the various integrators.
 #include "ensemble_bdp.cuh"
 #include "ensemble_ber.cuh"
 #include "ensemble_lan.cuh"
+#include "ensemble_heat_profile.cuh"
 #include "ensemble_heat_hybrid.cuh"
 #include "ensemble_msst.cuh"
 #include "ensemble_mttk.cuh"
@@ -44,6 +45,7 @@ The driver class for the various integrators.
 #include "ensemble_wall_piston.cuh"
 #include "integrate.cuh"
 #include "model/atom.cuh"
+#include <algorithm>
 #include "utilities/common.cuh"
 #include "utilities/gpu_macro.cuh"
 #include "utilities/read_file.cuh"
@@ -73,9 +75,40 @@ void Integrate::set_batch_rng(
   lan->set_batch_rng(seed, trajectory_ids, lane_offsets, lane_offsets_gpu, &batch_lan_states_, temperature_pairs);
 }
 
+void Integrate::set_batch_groups(const std::vector<std::vector<Group>>& groups)
+{
+  auto* lan = dynamic_cast<Ensemble_LAN*>(ensemble_.get());
+  if (!lan) PRINT_INPUT_ERROR("nvt_batch requires a Langevin ensemble.");
+  lan->set_batch_groups(groups);
+}
+
+const double* Integrate::batch_heat_energy() const
+{
+  const auto* lan = dynamic_cast<const Ensemble_LAN*>(ensemble_.get());
+  return lan ? lan->batch_heat_energy() : nullptr;
+}
+
 EnsembleType Integrate::get_type() const
 {
   return type;
+}
+
+bool Integrate::get_heat_bath_groups(int& source_group, int& sink_group, bool& uses_region) const
+{
+  source_group = -1;
+  sink_group = -1;
+  uses_region = false;
+  if (type == EnsembleType::HEAT_LAN) {
+    const auto* ensemble_lan = static_cast<const Ensemble_LAN*>(ensemble_.get());
+    uses_region = ensemble_lan->uses_region_heat_bath();
+    if (uses_region) return true;
+  } else if (type != EnsembleType::HEAT_NHC && type != EnsembleType::HEAT_BDP &&
+             type != EnsembleType::HEAT_TTM) {
+    return false;
+  }
+  source_group = ensemble_->source;
+  sink_group = ensemble_->sink;
+  return true;
 }
 
 int Integrate::get_fixed_group() const
@@ -126,6 +159,11 @@ int Integrate::get_num_target_pressure_components() const
   return num_target_pressure_components;
 }
 
+bool Integrate::sample_pimd_centroid_qv(Atom& atom, double* dst_q, double* dst_v, const Box& box)
+{
+  return ensemble_ ? ensemble_->sample_centroid_qv(atom, dst_q, dst_v, box) : false;
+}
+
 int Integrate::get_number_of_beads() const
 {
   return number_of_beads;
@@ -133,11 +171,13 @@ int Integrate::get_number_of_beads() const
 
 const double* Integrate::get_energy_transferred() const
 {
-  return ensemble_->energy_transferred;
+  return ensemble_->get_energy_transferred();
 }
 
 const std::vector<double>& Integrate::get_energy_transferred_n() const
 {
+  if (ensemble_->bath_work_n.size())
+    ensemble_->bath_work_n.copy_to_host(ensemble_->energy_transferred_n.data(), ensemble_->energy_transferred_n.size());
   return ensemble_->energy_transferred_n;
 }
 
@@ -194,9 +234,10 @@ void Integrate::initialize(
     }
     if (
       type != EnsembleType::NVT_BER && type != EnsembleType::NVT_NHC &&
-      type != EnsembleType::NVT_BDP && type != EnsembleType::HEAT_LAN) {
+      type != EnsembleType::NVT_BDP && type != EnsembleType::HEAT_LAN &&
+      type != EnsembleType::HEAT_PROFILE) {
       PRINT_INPUT_ERROR(
-        "It is only allowed to use nvt_ber, nvt_nhc, or nvt_bdp with a moving group.");
+        "Moving groups are supported with nvt_ber, nvt_nhc, nvt_bdp, heat_lan, and heat_profile.");
     }
   }
 
@@ -217,9 +258,10 @@ void Integrate::initialize(
   ensemble.deform_xz = deform_xz;
   ensemble.deform_yz = deform_yz;
   ensemble.initialize_run(time_step, atom, box, group);
-  if (pimd_replica_seeded_ && !pimd_rng_state_.empty()) {
+  if (!pimd_rng_state_.empty()) {
     auto* pimd = dynamic_cast<Ensemble_PIMD*>(ensemble_.get());
     if (pimd) pimd->set_rng_state(pimd_rng_state_);
+    if (!pimd_replica_seeded_) pimd_rng_state_.clear();
   }
 }
 
@@ -340,6 +382,10 @@ void Integrate::parse_ensemble(
       temperature2 = ensemble_nhc->get_temperature2();
     }
     ensemble_ = std::move(ensemble_nhc);
+  } else if (tokens[1] == "heat_profile") {
+    auto ensemble_hp = std::make_unique<Ensemble_HeatProfile>(tokens);
+    type = ensemble_hp->type;
+    ensemble_ = std::move(ensemble_hp);
   } else if (tokens[1] == "nvt_lan" || tokens[1] == "heat_lan") {
     auto ensemble_lan = std::make_unique<Ensemble_LAN>(tokens, group);
     type = ensemble_lan->type;
@@ -421,7 +467,8 @@ void Integrate::parse_ensemble(
     if (pimd_replica_seeded_) ensemble_pimd->set_replica_seed(pimd_replica_seed_);
     type = ensemble_pimd->type;
     number_of_beads = ensemble_pimd->get_number_of_beads();
-    if (type == EnsembleType::PIMD) {
+    num_target_pressure_components = 0;
+    if (type == EnsembleType::PIMD || tokens.size() == 4) {
       temperature1 = ensemble_pimd->get_temperature1();
       temperature2 = ensemble_pimd->get_temperature2();
       temperature = ensemble_pimd->temperature;
@@ -613,7 +660,8 @@ void Integrate::pimd_batch_compute1(double dt, int step, int steps, const std::v
     if (step == 0) pimd->initialize_before_first_step(dt, steps, group, *boxes[k], *atoms[k], *thermos[k]);
     pimd->batch_set_temperature();
   }
-  Ensemble_PIMD::batch_langevin(dt, pimds, atoms);
+  if (std::any_of(lanes.begin(), lanes.end(), [](const Integrate* lane) { return lane->type != EnsembleType::RPMD; }))
+    Ensemble_PIMD::batch_langevin(dt, pimds, atoms);
   Ensemble_PIMD::batch_half_kick(dt, pimds, atoms);
   bool has_pressure = false;
   for (auto* p : pimds) has_pressure = has_pressure || p->get_num_target_pressure_components() > 0;
@@ -637,7 +685,8 @@ void Integrate::pimd_batch_compute2(double dt, int step, int steps, const std::v
     pimd->temperature = lane->type == EnsembleType::PIMD ? lane->temperature1 + (lane->temperature2 - lane->temperature1) * double(step) / steps : lane->temperature2;
   }
   Ensemble_PIMD::batch_half_kick(dt, pimds, atoms);
-  Ensemble_PIMD::batch_langevin(dt, pimds, atoms);
+  if (std::any_of(lanes.begin(), lanes.end(), [](const Integrate* lane) { return lane->type != EnsembleType::RPMD; }))
+    Ensemble_PIMD::batch_langevin(dt, pimds, atoms);
   if (sample_centroid) Ensemble_PIMD::batch_update_thermo(pimds, atoms, thermos, false, lanes.front()->pimd_batch_boxes_.data());
 }
 

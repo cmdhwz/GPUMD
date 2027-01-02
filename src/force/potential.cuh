@@ -82,6 +82,11 @@ public:
   }
 
 protected:
+  void find_domain_angular_properties(
+    Box& box, const int* NN, const int* NL, const float* f12x, const float* f12y, const float* f12z,
+    const GPU_Vector<double>& positions, GPU_Vector<double>& forces,
+    GPU_Vector<double>& virial, const int* layer);
+
   void find_properties_many_body(
     Box& box,
     const int* NN,

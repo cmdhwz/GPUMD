@@ -24,8 +24,8 @@ namespace
 template <typename T>
 void __global__ gpu_fill(const size_t size, const T value, T* data)
 {
-  const int i = blockDim.x * blockIdx.x + threadIdx.x;
-  if (i < size)
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < size; i += stride)
     data[i] = value;
 }
 } // anonymous namespace
@@ -188,14 +188,16 @@ public:
   // give "value" to each element
   void fill(const T value)
   {
+    if (size_ == 0) return;
     if (memory_type_ == Memory_Type::global) {
-      const int block_size = 128;
-      const int grid_size = (size_ + block_size - 1) / block_size;
-      gpu_fill<<<grid_size, block_size>>>(size_, value, data_);
+      const size_t block_size = 128;
+      const size_t raw_grid = (size_ - 1) / block_size + 1;
+      const unsigned int grid_size = static_cast<unsigned int>(raw_grid > 1048576ULL ? 1048576ULL : raw_grid);
+      gpu_fill<<<grid_size, static_cast<unsigned int>(block_size)>>>(size_, value, data_);
       GPU_CHECK_KERNEL
     } else // managed (or unified) memory
     {
-      for (int i = 0; i < size_; ++i)
+      for (size_t i = 0; i < size_; ++i)
         data_[i] = value;
     }
   }

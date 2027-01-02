@@ -53,6 +53,26 @@ Syntax::
 Set the output interval for :ref:`ttm_electron_temperature.out <ttm_electron_temperature_out>`.
 The default value is 1.
 
+:attr:`ttm_work`
+----------------
+
+::
+
+  ttm_work <0|1>
+
+Enable cumulative per-cell energy exchange output with 1 (default 0). The file
+``ttm_energy_exchange.out`` contains snapshots at step 0, each
+:attr:`ttm_out_interval`, and the final step. Each snapshot starts with
+``# step n``, followed by ``ix iy iz cumulative_actual_eV cumulative_grid_eV``
+for all cells, using one-based indices. Each run appends a new header and resets
+the cumulative values to zero. Positive values denote energy transferred
+from electrons to the lattice. The actual column sums the kinetic-energy changes
+from both TTM half kicks, attributed to the cell where each force was generated.
+The grid column integrates the coupling power subtracted in the electron update.
+The different time discretizations need not give identical values. Inactive cells
+have no electron coupling; this output does not represent direct transfer from
+metal electrons to nonmetal atoms.
+
 :attr:`ttm_infile`
 ^^^^^^^^^^^^^^^^^^
 Syntax::
@@ -110,6 +130,8 @@ energy with neighboring cells or atoms.
 Notes
 -----
 
+* The electron grid requires an orthogonal box with periodic x and y. The z direction may be periodic or open; an open z face has zero normal electron heat flux. Atom-to-grid mapping wraps periodic directions and clamps open z positions to the nearest boundary cell.
+* The atom group coupled to TTM must not overlap fixed or moving atoms.
 * The simulation box for the electron grid is the full MD box.
 * The electron grid is always uniform in real space.
 * Electron-temperature snapshots are written to :ref:`ttm_electron_temperature.out <ttm_electron_temperature_out>`.

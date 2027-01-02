@@ -42,6 +42,35 @@ Within a ring the thermostat removes its total translational momentum with a
 single velocity shift shared by all beads. Internal modes retain their relative
 velocities. The ring propagates in continuous coordinates across periodic faces.
 
+Fixed-cell RPMD or TRPMD can follow PIMD in the same batch or start from
+an explicit bead checkpoint in each case. For example, start a new run
+with proton statistics and an explicit 300 K ring temperature::
+
+  pimd_batch 4 cases
+  potential nep.txt
+  kspace pppm 0.5
+  seed 113
+  time_step 0.2
+  read_pimd_restart restart_beads.cdf
+  ensemble rpmd 32 300
+  compute_proton_ring 1 pairs proton_pairs.dat
+  dump_pimd_restart 4000 restart_backups cdf
+  run 50000
+
+This example uses qNEP. For a compatible WPE qNEP queue, append ``wpe``
+to the first line. Each case needs a matching ``model.xyz``, the named
+checkpoint (XYZ or CDF), its pair file and a free ``proton_s0001.nc`` path.
+The observer uses NetCDF-4. Replace ``rpmd`` with ``trpmd`` for thermostatted
+internal modes. RPMD has no thermostat.
+
+The optional positive temperature in kelvin overrides the checkpoint or
+previous target without rescaling velocities. If omitted, the first dynamics
+segment uses each case's saved temperature. Older checkpoints without it
+require an explicit value. Subsequent dynamics segments inherit the previous
+target unless overridden. Bead counts must match each case, including
+``pimd_beads`` overrides. Temperature alone cannot initialize the beads.
+Use ``continue`` only to resume the original matching protocol and outputs.
+
 Force modes
 -----------
 
@@ -67,6 +96,14 @@ Optionally, ``pimd_force_batch <frames>`` limits the
 number of bead frames evaluated at once by native qNEP1/2. It requires fixed,
 identical cells and atom types within each group. All frames are evaluated
 before the second integration step. The default evaluates the entire group.
+For native qNEP fixed-cell large boxes with identical frame sizes and cells,
+the force calculation uses the homogeneous batch layout. Small boxes and
+variable cells retain the heterogeneous layout.
+When the requested width does not divide the frame count, the implementation
+chooses an exact divisor if doing so retains the same number of force calls.
+For example, 32 frames with ``pimd_force_batch 24`` use two batches of 16.
+Compare widths by measuring the elapsed time per integrated step for the same
+input and output intervals, excluding initialization and the final checkpoint.
 Predicted charge and BEC output in ``dump_xyz`` is unavailable in this mode.
 The kspace command must also match when continuing a checkpoint.
 
@@ -144,6 +181,58 @@ stress components and lattice). ``dump_xyz`` writes the centroid trajectory.
 and thermo files append. ``dump_pimd_restart`` replaces ``restart_beads.xyz``
 and optionally saves cumulative-step copies under its case's backup directory.
 
+In PIMD, RPMD and TRPMD batch runs, ``dump_restart <interval>`` replaces
+each case's ``restart.xyz`` with a single centroid frame including velocities,
+masses, cell and group labels. Its interval is independent of the bead
+checkpoint interval. For example, these commands can appear together::
+
+  dump_restart 100000
+  dump_pimd_restart 4000 restart_backups cdf
+
+Use the bead checkpoint for ``read_pimd_restart``. The centroid alone cannot
+restore the ring. Do not use ``restart.xyz`` for trajectory output or as the
+input bead checkpoint when ``dump_restart`` is enabled.
+
+Both native GPUMD and WPE support compressed checkpoints when built with
+``USE_NETCDF=1`` and NetCDF-C with NetCDF-4 support. Rebuild cleanly when
+changing the native build flag. Use one dump command per run::
+
+  dump_pimd_restart 4000 restart_backups
+  dump_pimd_restart 4000 restart_backups cdf
+  dump_pimd_restart 4000 - cdf
+
+The first form retains XYZ. The second replaces ``restart_beads.cdf`` and
+copies each checkpoint to e.g. ``restart_backups/restart_beads_step_0000004000.cdf``.
+The third keeps only the latest CDF. A third argument alone is always a
+directory name, including ``cdf``. The two latest files are independent.
+CDF uses lossless deflate and stores double precision positions and velocities
+in GPUMD internal units, ordered by bead, Cartesian component and atom.
+The centroid is reconstructed from the beads. Container overhead can dominate
+for small systems.
+
+Specify the input file explicitly. GPUMD detects the checkpoint format by
+content. A trajectory written by ``dump_netcdf`` or ``dump_xyz`` is not a
+ring checkpoint. For batch continuation, use e.g.
+``read_pimd_restart restart_beads.cdf continue``.
+
+Single-structure runs use the same dump syntax. Keep a matching ``model.xyz``
+and specify the checkpoint before the run, for example::
+
+  potential nep.txt
+  time_step 0.1
+  read_pimd_restart restart_beads.cdf
+  ensemble rpmd 16
+  dump_pimd_restart 4000 restart_backups cdf
+  run 20000
+
+The single run starts a new segment of 20000 additional steps. It loads the
+cell, bead positions and velocities, and where available, RNG state, elapsed
+time and step count. RPMD and TRPMD take their temperature from the file
+unless explicitly supplied. PIMD uses its new ensemble schedule. Match the
+bead count, atom order, masses and periodicity. Single runs do not restore
+batch schedules or observer progress. Use the same RNG implementation.
+Forces are recomputed on restart, so trajectories can diverge by roundoff.
+
 To resume the same protocol mid-ramp, add
 ``read_pimd_restart restart_beads.xyz continue`` before the first run and keep
 the original segment lengths, effective pressure targets for that case,
@@ -170,3 +259,8 @@ bead order, assuming each physical link used its shortest periodic image. For a
 triclinic cell this distance is measured in Cartesian space. Tied shortest
 images and nonzero winding are rejected. Both restart forms resolve the
 filename inside each case.
+
+For O--H--O and O--H--Cl observations, add
+``compute_proton_ring 1 pairs proton_pairs.dat`` after the ensemble and before
+``run``. The pair file is read separately inside each case. See
+:attr:`compute_proton_ring` for geometry, outputs, and continuation requirements.

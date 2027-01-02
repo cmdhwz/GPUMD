@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 class Box;
+class CompactWriter;
 
 // Writes a row of thermo.out from the thermo vector T, U and the six components of the stress.
 // A PIMD ensemble stores the kinetic energy instead of the temperature in that vector, and the
@@ -38,6 +39,7 @@ public:
   void parse(const std::vector<std::string>& tokens, bool verbose = true);
 
   Dump_Thermo(const std::vector<std::string>& tokens, bool verbose = true);
+  void set_compact_writer(CompactWriter* writer) { compact_writer_ = writer; }
   void set_output_directory(const std::string& directory) { output_directory_ = directory; }
   void write_batch_row(const double* thermo, int number_of_atoms, const Box& box);
 
@@ -73,8 +75,11 @@ public:
     const double temperature);
 
 private:
+  CompactWriter* compact_writer_ = nullptr;
   std::string output_directory_;
   int dump_interval_ = 1;
   FILE* fid_;
-  char filename_[200];
+  std::vector<FILE*> lane_files_;
+  GPU_Vector<double> lane_thermo_;
+  std::vector<double> host_thermo_;
 };

@@ -71,6 +71,7 @@ protected:
 
   void integrate_nvt_nhc_2(
     const bool gpu_chain,
+    const bool temperature_only,
     const double time_step,
     const double volume,
     const std::vector<Group>& group,
@@ -82,6 +83,8 @@ protected:
     GPU_Vector<double>& velocity_per_atom,
     GPU_Vector<double>& thermo);
 
+  void apply_heat_chains(double dt, const std::vector<Group>& group, const GPU_Vector<double>& mass,
+                         GPU_Vector<double>& velocity);
   void integrate_heat_nhc_1(
     const double time_step,
     const std::vector<Group>& group,
@@ -117,6 +120,7 @@ protected:
 private:
   GPU_Vector<int> tile_offsets_, tile_lanes_;
   bool kinetic_ready_ = false;
+  bool single_gpu_chain_ = false;
   GPU_Vector<double> batch_vel_nhc_;
   GPU_Vector<double> batch_mas_nhc_;
   GPU_Vector<double> batch_kinetic_parts_;

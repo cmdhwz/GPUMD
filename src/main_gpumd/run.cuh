@@ -32,12 +32,15 @@ class RunInput;
 #include "utilities/common.cuh"
 #include "utilities/gpu_vector.cuh"
 #include "velocity.cuh"
+#include "pimd_batch_checkpoint.cuh"
 #include <chrono>
 #include <string>
 #include <vector>
 #include <utility>
 
 using BatchTemperatureSchedule = std::vector<std::map<int, std::pair<double, double>>>;
+
+enum class StructureBackend { Auto, Native, Wpe };
 
 struct StructureBatchProgress {
   std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -63,7 +66,7 @@ public:
   Run(const RunInput& run_input, const std::vector<std::string>& batch_files = {}, const std::vector<std::string>& batch_outputs = {}, double batch_temperature = 0.0, const std::string& reference_file = {}, bool native_batch = false, bool hnemd_batch = false, const Atom* snapshot = nullptr, const Box* snapshot_box = nullptr, const OhWallState* snapshot_wall = nullptr);
   Run(const RunInput& run_input, const std::vector<BatchInput>& inputs, const std::vector<int>& ids,
       unsigned long long seed, double initial_temperature, const NptPressureSchedule& pressures,
-      const BatchTemperatureSchedule& temperatures, bool force_native = false,
+      const BatchTemperatureSchedule& temperatures, StructureBackend backend = StructureBackend::Auto,
       StructureBatchProgress* progress = nullptr);
   Run(const std::vector<const HnemdWarmupState*>& warmups, const std::vector<int>& source_lanes,
       const std::vector<std::string>& batch_outputs, double batch_temperature, bool native_batch,
@@ -74,7 +77,7 @@ public:
 
 private:
   void execute_run_in(const RunInput& run_input);
-  void perform_a_run(const int number_of_steps);
+  void perform_a_run(const int number_of_steps, const RunInput& run_input);
   void compute_force();
   void parse_one_keyword(
     const std::vector<std::string>& tokens, const RunInput& run_input);
@@ -85,7 +88,7 @@ private:
   void parse_correct_velocity(
     const std::vector<std::string>& tokens, const std::vector<Group>& group);
   void parse_time_step(const std::vector<std::string>& tokens);
-  void parse_run(const std::vector<std::string>& tokens);
+  void parse_run(const std::vector<std::string>& tokens, const RunInput& run_input);
 
   int number_of_types; // number of atom types
   int has_velocity_in_xyz = 0;
@@ -96,6 +99,10 @@ private:
   int replicate_size_[3] = {1, 1, 1};
   std::string first_potential_filename_;
   double global_time = 0.0; // run time of entire simulation (fs)
+  long long completed_steps_ = 0;
+  PimdRestartDump pimd_dump_;
+  std::string pimd_input_;
+  bool lift_pimd_ = false;
   double time_step = 1.0 / TIME_UNIT_CONVERSION;
   double max_distance_per_step = -1.0;
   Atom atom;
@@ -105,6 +112,7 @@ private:
   std::vector<Group> group;
   StructureBatchProgress* structure_progress_ = nullptr;
   bool structure_nve_ = false;
+  bool structure_heat_ = false;
   bool nvt_batch_ = false; // shared structure-batch inputs and per-case outputs
   std::unique_ptr<Batch_NPT> npt_;
   const BatchTemperatureSchedule* batch_temperatures_ = nullptr;
@@ -120,7 +128,10 @@ private:
   unsigned long long nvt_seed_ = 0;
   std::vector<std::vector<Group>> nvt_groups_;
   std::vector<std::string> nvt_directories_;
+  std::vector<std::string> nve_restart_stems_;
   std::vector<std::vector<std::string>> nvt_output_commands_;
+  std::vector<std::vector<std::string>> heat_output_commands_;
+  std::vector<std::vector<std::string>> stage_commands_;
 
   Force force;
   OhWall oh_wall_;

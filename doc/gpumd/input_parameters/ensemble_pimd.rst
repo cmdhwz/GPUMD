@@ -54,7 +54,7 @@ If the first parameter is :attr:`rpmd`, it means that the current run will use r
 
 It can be used as follows::
 
-    ensemble rpmd <num_beads> 
+    ensemble rpmd <num_beads> [temperature_K]
 
 This can be understood as the NVE version of :term:`PIMD`, where no thermostat is applied.
 
@@ -64,6 +64,12 @@ If the first parameter is :attr:`trpmd`, it means that the current run will use 
 
 It can be used as follows::
 
-    ensemble trpmd <num_beads> 
+    ensemble trpmd <num_beads> [temperature_K]
 
 This is similar to :term:`RPMD`, but the Langevin thermosat is applied to the internal modes.
+
+For both commands, supply a preceding ring ensemble or load a bead checkpoint
+with ``read_pimd_restart <file>``. An explicit positive temperature sets the
+ring spring temperature and, for TRPMD, the internal-mode bath temperature.
+It does not rescale the checkpoint velocities. Otherwise the previous target
+or the saved checkpoint temperature is used.

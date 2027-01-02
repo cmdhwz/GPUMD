@@ -142,6 +142,18 @@ run 800000
 
 同一批可使用不同珠数（2–128 的偶数）；pimd_beads 覆盖项贯穿所有阶段。若仅做不控压 PIMD，保留固定晶胞 ensemble pimd 段即可，该段可用 batch_temperature 分别设温，压力控制阶段不支持此项。dump_xyz 输出质心，dump_beads 可输出各珠，dump_pimd_restart 保存完整环聚合物状态而非仅质心；从各 case 的 restart_beads.xyz 开始新方案用 `read_pimd_restart restart_beads.xyz`，按原方案断点续算用 `read_pimd_restart restart_beads.xyz continue`，保持原 case 名与检查点对应。详见 [pimd_batch](doc/gpumd/input_parameters/pimd_batch.rst)。
 
+原生和 WPE 均可用 `USE_NETCDF=1` 编译，需支持 NetCDF-4 的 NetCDF-C。原生版切换构建选项时先清理旧目标文件。单结构和批量都支持以下写法，每段选一种。
+
+```text
+dump_pimd_restart 4000 restart_backups
+dump_pimd_restart 4000 restart_backups cdf
+dump_pimd_restart 4000 - cdf
+```
+
+第一行保留原 XYZ 行为。第二行更新 `restart_beads.cdf` 并保存带累计步数的 CDF 备份。第三行只更新最新 CDF。格式必须写在第 4 列，单独写在第 3 列的 `cdf` 仍是目录名。CDF 对双精度珠坐标和速度做无损压缩，每个原子的元素、质量只保存一次。
+
+单结构和 `pimd_batch` 均可从完整珠检查点直接启动 RPMD 或 TRPMD。保留匹配的 `model.xyz`，在第一段前指定 `read_pimd_restart restart_beads.cdf` 或 `read_pimd_restart restart_beads.xyz`，格式按内容识别。珠数须匹配。`ensemble rpmd 32` 使用各自的检查点温度，`ensemble rpmd 32 300` 显式指定 300 K，TRPMD 同理。旧文件缺少温度时须显式指定。显式温度不会重置速度。质子统计在该段的 `ensemble` 和 `run` 之间加入 `compute_proton_ring 1 pairs proton_pairs.dat`，各 case 独立读写。新方案的 `run` 给出追加步数。批量按原方案断点续算用 `read_pimd_restart restart_beads.cdf continue`。
+
 ### 8. 质子换氧统计
 
 在经典 NVT/NPT batch 需要统计的 run 前加入，例如：
@@ -152,7 +164,7 @@ compute_proton_hopping 50 1.15 0.10 100
 
 参数为采样步间隔、最大 O–H 距离（Å）、最近两个氧距离的最小差（Å）、确认驻留时间（fs）。每个结构输出 proton_hopping.out（累计事件与频率）和 proton_events.out（换氧时间和原子编号）。每段 run 独立统计，阈值应根据体系验证。详细定义见 [npt_batch](doc/gpumd/input_parameters/npt_batch.rst#proton-hopping)。
 
-可在命令末尾加入 `detail`，或加入 `detail geometry`。前者另写首次确认和逐 H 候选连续段，后者还写正式事件的起始及确认几何。需要固定正时间步；普通经典运行、结构批处理和独立 `nve_batch` 均支持，`hnemd_batch` 和 PIMD 不支持。详细文件以实际采样步为时间主键，段头给出参数与旧事件文件的字节偏移标识，正常结束有段尾。可用 `python scripts/replay_proton_hopping.py case_A/proton_segments.out` 校验，加 `--dwell-fs 10` 可输出 10 fs 驻留时间的重放结果。候选段不能恢复更密采样或改变几何阈值，几何仅记录原判据下正式事件。
+可在命令末尾加入 `detail`，或加入 `detail geometry`。前者另写首次确认和逐 H 候选连续段，后者还写正式事件的起始及确认几何。需要固定正时间步；普通经典运行、结构批处理、独立 `nve_batch` 和原生单方向 `hnemd_batch` 均支持，PIMD 不支持。详细文件以实际采样步为时间主键，段头给出参数与旧事件文件的字节偏移标识，正常结束有段尾。可用 `python scripts/replay_proton_hopping.py case_A/proton_segments.out` 校验，加 `--dwell-fs 10` 可输出 10 fs 驻留时间的重放结果。候选段不能恢复更密采样或改变几何阈值，几何仅记录原判据下正式事件。
 
 可选的 `restrain_oh O H 1.15 15625 4 1000 1.25` 对初始固定配对施加四次软墙；它不会保证零换氧，系数仅为示例，需针对体系验证。绑定跨同次运行的各段及 HNEMD 预热交接保持，重启后重新建立；墙势能已计入势能。日志采样可能漏掉步间最大距离，需要逐步检查时将间隔设为 1。绑定后不支持 MC 类型交换，启用时不支持 PIMD。语法与日志位置见 [restrain_oh](doc/gpumd/input_parameters/restrain_oh.rst)。
 

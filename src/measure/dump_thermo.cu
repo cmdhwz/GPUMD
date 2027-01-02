@@ -18,7 +18,9 @@ Dump thermo data to a file at a given interval.
 --------------------------------------------------------------------------------------------------*/
 
 #include "dump_thermo.cuh"
+#include "compact_writer.cuh"
 #include "integrate/integrate.cuh"
+#include "integrate/thermo.cuh"
 #include "model/box.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
@@ -104,9 +106,27 @@ void write_thermo_row(
     number_of_atoms_for_temperature, box);
 }
 
+static std::vector<char> compact_thermo_values(const double* thermo, bool kinetic, double target, int n, const Box& box)
+{
+  const double temperature = kinetic ? target : thermo[0];
+  const double energy = kinetic ? thermo[0] : 1.5 * n * K_B * thermo[0];
+  char row[1024];
+  const int length = std::snprintf(row, sizeof(row),
+    "%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e"
+    "%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e%20.10e\n",
+    temperature, energy, thermo[1], thermo[2] * PRESSURE_UNIT_CONVERSION,
+    thermo[3] * PRESSURE_UNIT_CONVERSION, thermo[4] * PRESSURE_UNIT_CONVERSION,
+    thermo[7] * PRESSURE_UNIT_CONVERSION, thermo[6] * PRESSURE_UNIT_CONVERSION,
+    thermo[5] * PRESSURE_UNIT_CONVERSION, box.cpu_h[0], box.cpu_h[3], box.cpu_h[6],
+    box.cpu_h[1], box.cpu_h[4], box.cpu_h[7], box.cpu_h[2], box.cpu_h[5], box.cpu_h[8]);
+  if (length < 0 || static_cast<size_t>(length) >= sizeof(row)) PRINT_INPUT_ERROR("Failed to format thermo output.\n");
+  return std::vector<char>(row, row + length);
+}
+
 void Dump_Thermo::write_batch_row(const double* thermo, int number_of_atoms, const Box& box)
 {
-  write_thermo_values(fid_, thermo, false, 0.0, number_of_atoms, box);
+  if (compact_writer_) compact_writer_->write(fid_, compact_thermo_values(thermo, false, 0.0, number_of_atoms, box));
+  else write_thermo_values(fid_, thermo, false, 0.0, number_of_atoms, box);
 }
 
 void Dump_Thermo::pre_run(
@@ -118,17 +138,43 @@ void Dump_Thermo::pre_run(
   Box& box,
   Force& force)
 {
-  fid_ = my_fopen((output_directory_ + "thermo.out").c_str(), "a");
-  fprintf(fid_, "# dump_thermo %d\n", dump_interval_);
-  fprintf(fid_, "# format_version 1\n");
-  fprintf(fid_, "# num_atoms %d\n", atom.number_of_atoms);
-  fprintf(fid_, "# dt_output %.10e fs\n", time_step * dump_interval_ * TIME_UNIT_CONVERSION);
-  if (is_pimd(integrate.get_type())) {
-    fprintf(
-      fid_,
-      "# columns T_target KE_quantum PE sxx syy szz syz sxz sxy ax ay az bx by bz cx cy cz\n");
+  auto header = [&](FILE* file, int n) {
+    fprintf(file, "# dump_thermo %d\n", dump_interval_);
+    fprintf(file, "# format_version 1\n");
+    fprintf(file, "# num_atoms %d\n", n);
+    fprintf(file, "# dt_output %.10e fs\n", time_step * dump_interval_ * TIME_UNIT_CONVERSION);
+    if (is_pimd(integrate.get_type())) {
+      fprintf(
+        file,
+        "# columns T_target KE_quantum PE sxx syy szz syz sxz sxy ax ay az bx by bz cx cy cz\n");
+    } else {
+      fprintf(file, "# columns T KE PE sxx syy szz syz sxz sxy ax ay az bx by bz cx cy cz\n");
+    }
+  };
+  if (box.batch_mode && !box.hnemd_batch && output_directory_.empty() && integrate.get_type() == EnsembleType::NVE) {
+    lane_thermo_.resize(8 * box.batch_count);
+    host_thermo_.resize(8 * box.batch_count);
+    for (const auto& name : atom.batch_outputs) {
+      FILE* file = my_fopen(("thermo" + name.substr(3)).c_str(), "w");
+      header(file, atom.number_of_atoms / box.batch_count);
+      lane_files_.push_back(file);
+    }
   } else {
-    fprintf(fid_, "# columns T KE PE sxx syy szz syz sxz sxy ax ay az bx by bz cx cy cz\n");
+    if (compact_writer_) {
+      fid_ = compact_writer_->open(output_directory_ + "thermo.out", true);
+      char text[512];
+      const int length = std::snprintf(text, sizeof(text),
+        "# dump_thermo %d\n# format_version 1\n# num_atoms %d\n# dt_output %.10e fs\n%s",
+        dump_interval_, atom.number_of_atoms, time_step * dump_interval_ * TIME_UNIT_CONVERSION,
+        is_pimd(integrate.get_type()) ?
+        "# columns T_target KE_quantum PE sxx syy szz syz sxz sxy ax ay az bx by bz cx cy cz\n" :
+        "# columns T KE PE sxx syy szz syz sxz sxy ax ay az bx by bz cx cy cz\n");
+      if (length < 0 || static_cast<size_t>(length) >= sizeof(text)) PRINT_INPUT_ERROR("Failed to format thermo header.\n");
+      compact_writer_->write(fid_, std::vector<char>(text, text + length));
+    } else {
+      fid_ = my_fopen((output_directory_ + "thermo.out").c_str(), "a");
+      header(fid_, atom.number_of_atoms);
+    }
   }
 }
 
@@ -149,6 +195,23 @@ void Dump_Thermo::end_of_step(
   if ((step + 1) % dump_interval_ != 0)
     return;
 
+  if (!lane_files_.empty()) {
+    const int n = atom.number_of_atoms / box.batch_count;
+    Thermo calculator;
+    calculator.compute(n, box.get_volume(), atom.mass, atom.potential_per_atom, atom.velocity_per_atom,
+                       atom.virial_per_atom, lane_thermo_, &box);
+    lane_thermo_.copy_to_host(host_thermo_.data(), 8 * box.batch_count);
+    for (int b = 0; b < box.batch_count; ++b)
+      write_thermo_values(lane_files_[b], host_thermo_.data() + 8 * b, false, 0.0, n, box);
+    return;
+  }
+  if (compact_writer_) {
+    double values[8];
+    gpu_thermo.copy_to_host(values, 8);
+    compact_writer_->write(fid_, compact_thermo_values(values, is_pimd(integrate.get_type()),
+      integrate.get_target_temperature_of_step(), integrate.get_number_of_atoms_for_temperature(atom.number_of_atoms, group), box));
+    return;
+  }
   write_thermo_row(
     fid_,
     gpu_thermo,
@@ -166,5 +229,6 @@ void Dump_Thermo::post_run(
   const double time_step,
   const double temperature)
 {
-  fclose(fid_);
+  if (lane_files_.empty() && !compact_writer_) fclose(fid_);
+  for (FILE* file : lane_files_) fclose(file);
 }

@@ -16,6 +16,7 @@
 #pragma once
 #include "dftd3.cuh"
 #include "neighbor.cuh"
+#include "nep_plane_flux_view.cuh"
 #include "potential.cuh"
 #include "utilities/common.cuh"
 #include "utilities/gpu_vector.cuh"
@@ -26,6 +27,7 @@ struct NEP_Data {
   GPU_Vector<float> f12x; // 3-body or manybody partial forces
   GPU_Vector<float> f12y; // 3-body or manybody partial forces
   GPU_Vector<float> f12z; // 3-body or manybody partial forces
+  GPU_Vector<float> radial_u;
   GPU_Vector<float> Fp;
   GPU_Vector<float> sum_fxyz;
   GPU_Vector<float> descriptor_parameters_type_pair;
@@ -126,12 +128,21 @@ public:
     GPU_Vector<double>& force,
     GPU_Vector<double>& virial);
 
+  bool latest_native_batch_large_box() const { return latest_native_batch_large_box_; }
+  bool latest_large_box() const { return latest_large_box_; }
+  void arm_batch_plane_flux(const NEPBatchPlaneFlux& pf) { batch_plane_flux_ = pf; }
+  void clear_batch_plane_flux() { batch_plane_flux_ = NEPBatchPlaneFlux{}; }
+  int latest_batch_plane_flux_step() const { return latest_batch_plane_flux_step_; }
   float hopping_cutoff(int h, int o) const { return (paramb.rc_radial[h] + paramb.rc_radial[o]) * 0.5f; }
   const GPU_Vector<int>& get_NN_radial_ptr();
 
   const GPU_Vector<int>& get_NL_radial_ptr();
 
 private:
+  bool latest_native_batch_large_box_ = false;
+  bool latest_large_box_ = false;
+  NEPBatchPlaneFlux batch_plane_flux_{};
+  int latest_batch_plane_flux_step_ = -1;
   unsigned long long num_calls = 0;
   ParaMB paramb;
   ANN annmb;

@@ -545,7 +545,7 @@ static int batch_atom_count(const std::string& line)
   return atoms;
 }
 
-std::vector<BatchInput> discover_batch_inputs(const std::string& path)
+std::vector<BatchInput> discover_batch_inputs(const std::string& path, bool restart)
 {
   struct stat info;
   if (stat(path.c_str(), &info) != 0)
@@ -589,10 +589,18 @@ std::vector<BatchInput> discover_batch_inputs(const std::string& path)
     std::sort(names.begin(), names.end());
     for (const auto& name : names) {
       const std::string directory = path + "/" + name;
-      const std::string xyz = directory + "/model.xyz";
+      const std::string xyz = directory + (restart ? "/restart.xyz" : "/model.xyz");
       if (stat(xyz.c_str(), &info) != 0) {
-        if (errno == ENOENT || errno == ENOTDIR) continue;
-        PRINT_INPUT_ERROR(("Cannot inspect batch model: " + xyz).c_str());
+        if (errno != ENOENT && errno != ENOTDIR)
+          PRINT_INPUT_ERROR(("Cannot inspect batch input: " + xyz).c_str());
+        if (restart) {
+          const std::string model = directory + "/model.xyz";
+          if (stat(model.c_str(), &info) == 0)
+            PRINT_INPUT_ERROR(("Missing batch restart: " + xyz).c_str());
+          if (errno != ENOENT && errno != ENOTDIR)
+            PRINT_INPUT_ERROR(("Cannot inspect batch input: " + model).c_str());
+        }
+        continue;
       }
       if (!batch_is_regular_file(info))
         PRINT_INPUT_ERROR(("Batch model is not a regular file: " + xyz).c_str());
@@ -603,6 +611,7 @@ std::vector<BatchInput> discover_batch_inputs(const std::string& path)
       inputs.push_back({xyz, directory, 0, batch_atom_count(line)});
     }
   } else {
+    if (restart) PRINT_INPUT_ERROR("Batch restart source must be a directory.");
     if (!batch_is_regular_file(info))
       PRINT_INPUT_ERROR(("Batch input is not a regular file: " + path).c_str());
     std::ifstream input(path, std::ios::binary);

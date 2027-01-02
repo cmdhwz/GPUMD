@@ -35,6 +35,33 @@ namespace scan_backend = hipcub;
 namespace scan_backend = cub;
 #endif
 
+static bool compact_lane_layout_valid(const Box& box)
+{
+  return box.native_force_batch && box.batch_count > 1 &&
+    ((!box.batch_boxes_host && !box.batch_atom_lane) ||
+     (box.batch_boxes_host && box.batch_atom_lane && box.batch_lane_offsets_host && box.batch_lane_offsets_device));
+}
+
+static bool compact_lane_supported(const Box& box)
+{
+  return !box.npt_batch && compact_lane_layout_valid(box);
+}
+
+static int compact_lane_stride(const Box& box, int n)
+{
+  if (!compact_lane_layout_valid(box)) return 0;
+  if (!box.batch_boxes_host && !box.batch_atom_lane) return n / box.batch_count;
+  if (!box.batch_boxes_host || !box.batch_atom_lane || !box.batch_lane_offsets_host || !box.batch_lane_offsets_device) return 0;
+  const int* offsets = box.batch_lane_offsets_host;
+  if (offsets[0] != 0 || offsets[box.batch_count] != n) return 0;
+  int maximum = 0;
+  for (int i = 0; i < box.batch_count; ++i) {
+    if (offsets[i] < 0 || offsets[i + 1] <= offsets[i] || offsets[i + 1] > n) return 0;
+    maximum = std::max(maximum, offsets[i + 1] - offsets[i]);
+  }
+  return maximum;
+}
+
 static __device__ void find_cell_id(
   const Box& box,
   const double x,
@@ -63,13 +90,15 @@ static __global__ void find_cell_counts(
   const double rc_inv,
   const BatchCellInfo* lane_cell_info = nullptr,
   const int* active_lanes = nullptr,
-  const int active_count = 0)
+  const int active_count = 0, int active_stride = 0)
 {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  const int lane_size = active_lanes ? N / box.batch_count : 0;
+  const int lane_size = active_lanes ? active_stride : 0;
   if (index < (active_lanes ? active_count * lane_size : N)) {
     const int slot = active_lanes ? index / lane_size : 0;
-    const int n1 = active_lanes ? active_lanes[slot] * lane_size + index % lane_size : index;
+    const int n1 = active_lanes ? compact_batch_atom(index, lane_size, active_lanes,
+      box.batch_atom_lane ? box.batch_lane_offsets_device : nullptr) : index;
+    if (n1 < 0) return;
     if (!candidate_lane_enabled(box, n1, N)) return;
     const int lane = get_batch_lane(box, n1, N);
     const Box& atom_box = get_atom_box(box, n1, N);
@@ -100,13 +129,15 @@ static __global__ void find_cell_contents(
   const double rc_inv,
   const BatchCellInfo* lane_cell_info = nullptr,
   const int* active_lanes = nullptr,
-  const int active_count = 0)
+  const int active_count = 0, int active_stride = 0)
 {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  const int lane_size = active_lanes ? N / box.batch_count : 0;
+  const int lane_size = active_lanes ? active_stride : 0;
   if (index < (active_lanes ? active_count * lane_size : N)) {
     const int slot = active_lanes ? index / lane_size : 0;
-    const int n1 = active_lanes ? active_lanes[slot] * lane_size + index % lane_size : index;
+    const int n1 = active_lanes ? compact_batch_atom(index, lane_size, active_lanes,
+      box.batch_atom_lane ? box.batch_lane_offsets_device : nullptr) : index;
+    if (n1 < 0) return;
     if (!candidate_lane_enabled(box, n1, N)) return;
     const int lane = get_batch_lane(box, n1, N);
     const Box& atom_box = get_atom_box(box, n1, N);
@@ -146,13 +177,15 @@ static __global__ void gpu_find_neighbor_ON1(
   const float cutoff_square,
   const BatchCellInfo* lane_cell_info = nullptr,
   const int* active_lanes = nullptr,
-  const int active_count = 0)
+  const int active_count = 0, int active_stride = 0)
 {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  const int lane_size = active_lanes ? N / box.batch_count : 0;
+  const int lane_size = active_lanes ? active_stride : 0;
   if (active_lanes && index >= active_count * lane_size) return;
   const int slot = active_lanes ? index / lane_size : 0;
-  const int n1 = active_lanes ? active_lanes[slot] * lane_size + index % lane_size : index + N1;
+  const int n1 = active_lanes ? compact_batch_atom(index, lane_size, active_lanes,
+    box.batch_atom_lane ? box.batch_lane_offsets_device : nullptr) : index + N1;
+  if (n1 < 0) return;
   if (n1 < N2 && !candidate_lane_enabled(box, n1, N)) {
     NN[n1] = 0;
     return;
@@ -180,9 +213,9 @@ static __global__ void gpu_find_neighbor_ON1(
     int z_begin, z_end;
     int y_begin, y_end;
     int x_begin, x_end;
-    get_neighbor_cell_offset_range(atom_box.pbc_z, lz, z_begin, z_end);
-    get_neighbor_cell_offset_range(atom_box.pbc_y, ly, y_begin, y_end);
-    get_neighbor_cell_offset_range(atom_box.pbc_x, lx, x_begin, x_end);
+    get_neighbor_cell_offset_range(atom_box.pbc_z, lz, z_begin, z_end, cell_id_z);
+    get_neighbor_cell_offset_range(atom_box.pbc_y, ly, y_begin, y_end, cell_id_y);
+    get_neighbor_cell_offset_range(atom_box.pbc_x, lx, x_begin, x_end, cell_id_x);
 
     // get radial descriptors
     for (int k = z_begin; k < z_end; ++k) {
@@ -233,6 +266,22 @@ static __global__ void gpu_find_neighbor_ON1(
   }
 }
 
+// Only the general neighbor search clips its stencil at open faces.
+static void neighbor_bins(Box& box, double width, int* bins, int atoms)
+{
+  box.get_num_bins(width, bins);
+  if (box.pbc_x && box.pbc_y && box.pbc_z) return;
+  const int pbc[] = {box.pbc_x, box.pbc_y, box.pbc_z};
+  const double length[] = {box.thickness_x, box.thickness_y, box.thickness_z};
+  // Avoid allocating a huge empty grid for isolated systems in vacuum.
+  double cells = 1.0;
+  for (int d = 0; d < 3; ++d)
+    cells *= pbc[d] ? bins[d] : std::max(1.0, floor(length[d] / width));
+  if (cells > 8.0 * atoms || cells > INT_MAX) return;
+  for (int d = 0; d < 3; ++d)
+    if (!pbc[d]) bins[d] = std::max(1, int(floor(length[d] / width)));
+}
+
 void find_cell_list(
   const double rc,
   const int* num_bins,
@@ -245,11 +294,13 @@ void find_cell_list(
   const int* active_lanes,
   int active_count,
   GPU_Vector<char>* scan_storage,
-  BatchCellCache* cell_cache)
+  BatchCellCache* cell_cache,
+  int active_stride)
 {
   const int N = position_per_atom.size() / 3;
+  if (active_lanes && active_stride == 0) active_stride = N / box.batch_count;
   const int block_size = 256;
-  const int active_atoms = active_lanes ? active_count * (N / box.batch_count) : N;
+  const int active_atoms = active_lanes ? active_count * active_stride : N;
   const int grid_size = (active_atoms - 1) / block_size + 1;
   const double rc_inv = 1.0 / rc;
   const double* x = position_per_atom.data();
@@ -266,7 +317,8 @@ void find_cell_list(
         Box lane_box = box.batch_boxes_host[b];
         int nb[3] = {1, 1, 1};
         if (!box.candidate_lane_mask_host || box.candidate_lane_mask_host[b])
-          lane_box.get_num_bins(rc, nb);
+        neighbor_bins(lane_box, rc, nb, box.batch_lane_offsets_host
+          ? box.batch_lane_offsets_host[b+1] - box.batch_lane_offsets_host[b] : N / box.batch_count);
         if (nb[0] <= 0 || nb[1] <= 0 || nb[2] <= 0 ||
             nb[0] > INT_MAX / nb[1] || nb[0] * nb[1] > INT_MAX / nb[2]) {
           PRINT_INPUT_ERROR("Cell list exceeds the integer index range.");
@@ -307,13 +359,13 @@ void find_cell_list(
     cell_count_sum.resize(N_cells);
   }
 
-  if (active_lanes) N_cells = (N_cells / box.batch_count) * active_count;
+  if (active_lanes && !lane_cell_info_ptr) N_cells = (N_cells / box.batch_count) * active_count;
 
   CHECK(gpuMemset(cell_count.data(), 0, sizeof(int) * N_cells));
 
   find_cell_counts<<<grid_size, block_size>>>(
     box, N, cell_count.data(), x, y, z, num_bins[0], num_bins[1], num_bins[2], rc_inv, lane_cell_info_ptr,
-    active_lanes, active_count);
+    active_lanes, active_count, active_stride);
   GPU_CHECK_KERNEL
 
   if (scan_storage) {
@@ -343,7 +395,7 @@ void find_cell_list(
     rc_inv,
     lane_cell_info_ptr,
     active_lanes,
-    active_count);
+    active_count, active_stride);
   GPU_CHECK_KERNEL
 }
 
@@ -444,11 +496,13 @@ void find_neighbor(
   const int* active_lanes,
   int active_count,
   GPU_Vector<char>* scan_storage,
-  BatchCellCache* cell_cache)
+  BatchCellCache* cell_cache,
+  int active_stride, bool skip_sort)
 {
   const int N = NN.size();
+  if (active_lanes && active_stride == 0) active_stride = N / box.batch_count;
   const int block_size = 256;
-  const int active_atoms = active_lanes ? active_count * (N / box.batch_count) : N2 - N1;
+  const int active_atoms = active_lanes ? active_count * active_stride : N2 - N1;
   const int grid_size = (active_atoms - 1) / block_size + 1;
   const double* x = position_per_atom.data();
   const double* y = position_per_atom.data() + N;
@@ -458,12 +512,17 @@ void find_neighbor(
 
   int num_bins[3] = {1, 1, 1};
   if (box.batch_boxes_host == nullptr) {
-    box.get_num_bins(rc_cell_list, num_bins);
+    neighbor_bins(box, rc_cell_list, num_bins, N / box.batch_count);
   }
 
+  Box cell_box = box;
+  if (rebuild_lane && box.native_force_batch && box.batch_atom_lane &&
+      !box.candidate_lane_mask && !box.candidate_lane_mask_host) {
+    cell_box.candidate_lane_mask = rebuild_lane;
+  }
   find_cell_list(
-    rc_cell_list, num_bins, box, position_per_atom, cell_count, cell_count_sum, cell_contents, lane_cell_info,
-    active_lanes, active_count, scan_storage, cell_cache);
+    rc_cell_list, num_bins, cell_box, position_per_atom, cell_count, cell_count_sum, cell_contents, lane_cell_info,
+    active_lanes, active_count, scan_storage, cell_cache, active_stride);
 
   const BatchCellInfo* lane_cell_info_ptr =
     (box.batch_boxes_host != nullptr && lane_cell_info != nullptr) ? lane_cell_info->data() : nullptr;
@@ -491,12 +550,13 @@ void find_neighbor(
     rc * rc,
     lane_cell_info_ptr,
     active_lanes,
-    active_count);
+    active_count, active_stride);
   GPU_CHECK_KERNEL
 
+  if (skip_sort) return;
   const int MN = NL.size() / NN.size();
   gpu_sort_neighbor_list<<<active_lanes ? active_atoms : N, min(1024, MN), MN * sizeof(int)>>>(
-    N, NN.data(), NL.data(), rebuild_lane, N / box.batch_count, box.batch_atom_lane, active_lanes);
+    N, NN.data(), NL.data(), rebuild_lane, active_lanes ? active_stride : N / box.batch_count, box.batch_atom_lane, active_lanes, box.batch_atom_lane ? box.batch_lane_offsets_device : nullptr);
   GPU_CHECK_KERNEL
 }
 
@@ -820,13 +880,15 @@ __global__ void gpu_check_atom_distance(
   int bid = blockIdx.x;
   int n = bid * blockDim.x + tid;
   bool moved = false;
+  float dist2 = 0.0f;
   if (n < N && candidate_lane_enabled(box, n, N)) {
     const Box& atom_box = get_atom_box(box, n, N);
     float dx = x_new[n] - x_old[n];
     float dy = y_new[n] - y_old[n];
     float dz = z_new[n] - z_old[n];
     apply_mic(atom_box, dx, dy, dz);
-    moved = dx * dx + dy * dy + dz * dz > d2;
+    dist2 = dx * dx + dy * dy + dz * dz;
+    moved = dist2 > d2;
     if (moved && rebuild_lane) {
       const int lane = get_batch_lane(box, n, N);
       const int already_marked = atomicExch(&rebuild_lane[lane], 1);
@@ -835,31 +897,37 @@ __global__ void gpu_check_atom_distance(
   }
   // The non-compacted path only tests whether a rebuild is necessary.
   if (!active_lanes && moved) atomicExch(g_sum, 1);
+
 }
 
+struct SmallNptTransforms { double values[80]; };
+
 __global__ void gpu_check_npt_distance(
-  Box box, int N, const double* transforms, const double* x0, const double* y0,
+  Box box, int N, const double* transforms, SmallNptTransforms small, const double* x0, const double* y0,
   const double* z0, const double* x, const double* y, const double* z, int* changed)
 {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= N) return;
-  const double* a = transforms + 10 * get_batch_lane(box, n, N);
+  const int lane = get_batch_lane(box, n, N);
+  const double* a = (transforms ? transforms : small.values) + 10 * (box.batch_boxes_host ? lane : 0);
   const Box& b = get_atom_box(box, n, N);
   double dx = x[n] - (a[0] * x0[n] + a[1] * y0[n] + a[2] * z0[n]);
   double dy = y[n] - (a[3] * x0[n] + a[4] * y0[n] + a[5] * z0[n]);
   double dz = z[n] - (a[6] * x0[n] + a[7] * y0[n] + a[8] * z0[n]);
   apply_mic(b, dx, dy, dz);
-  if (!(dx * dx + dy * dy + dz * dz < a[9] * a[9])) atomicExch(changed, 1);
+  if (!(dx * dx + dy * dy + dz * dz < a[9] * a[9]))
+    atomicExch(changed + (box.batch_boxes_host ? lane : 0), 1);
 }
 
 __global__ void
 gpu_update_xyz0(int N, const double* x, const double* y, const double* z, double* x0, double* y0,
                 double* z0, const int* rebuild_lane, int lane_size, const int* atom_lane = nullptr,
-                const int* active_lanes = nullptr, int active_count = 0)
+                const int* active_lanes = nullptr, int active_count = 0, const int* offsets = nullptr)
 {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (active_lanes && index >= active_count * lane_size) return;
-  int n = active_lanes ? active_lanes[index / lane_size] * lane_size + index % lane_size : index;
+  const int n = active_lanes ? compact_batch_atom(index, lane_size, active_lanes, offsets) : index;
+  if (n < 0) return;
   if (n < N) {
     if (rebuild_lane) {
       const int lane = atom_lane ? atom_lane[n] : (n / lane_size);
@@ -931,6 +999,7 @@ int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, co
   // Reserve part of the skin for the FP32 displacement used by small NEP.
   const double limit = (box.candidate_overflow_fallback ? 0.49 : 0.5) * skin;
   const double d2 = limit * limit;
+  if (distance_count.size() < 1) distance_count.resize(1, 0);
   if (!host_distance_count) {
 #ifdef USE_HIP
     CHECK(hipHostMalloc((void**)&host_distance_count, sizeof(int)));
@@ -941,18 +1010,18 @@ int Neighbor::check_atom_distance(Box& box, const double* x, const double* y, co
   gpu_check_atom_distance<<<(N - 1) / 128 + 1, 128>>>(
     box, N, d2, x0.data(), y0.data(), z0.data(), x, y, z,
     box.batch_count > 1 ? rebuild_lane.data() : nullptr,
-    box.native_force_batch && box.batch_count > 1 && box.batch_boxes_host == nullptr &&
-        box.batch_atom_lane == nullptr ? active_lanes.data() : nullptr,
+    compact_lane_supported(box) ? active_lanes.data() : nullptr,
     distance_count.data());
   GPU_CHECK_KERNEL
+  const size_t copy_bytes = sizeof(int);
 #ifdef USE_HIP
-  CHECK(hipMemcpyAsync(host_distance_count, distance_count.data(), sizeof(int), hipMemcpyDeviceToHost, 0));
+  CHECK(hipMemcpyAsync(host_distance_count, distance_count.data(), copy_bytes, hipMemcpyDeviceToHost, 0));
   CHECK(hipStreamSynchronize(0));
 #else
-  CHECK(cudaMemcpyAsync(host_distance_count, distance_count.data(), sizeof(int), cudaMemcpyDeviceToHost, 0));
+  CHECK(cudaMemcpyAsync(host_distance_count, distance_count.data(), copy_bytes, cudaMemcpyDeviceToHost, 0));
   CHECK(cudaStreamSynchronize(0));
 #endif
-  return *host_distance_count;
+  return host_distance_count[0];
 }
 
 void Neighbor::find_neighbor_global(
@@ -960,7 +1029,7 @@ void Neighbor::find_neighbor_global(
   Box& box, 
   const GPU_Vector<int>& type, 
   const GPU_Vector<double>& position_per_atom,
-  bool allow_npt_reuse)
+  bool allow_npt_reuse, bool skip_sort)
 {
   const int N = type.size();
   const double* x = position_per_atom.data();
@@ -981,40 +1050,52 @@ void Neighbor::find_neighbor_global(
     rebuild_lane.resize(box.batch_count);
     CHECK(gpuMemset(rebuild_lane.data(), 0, sizeof(int) * box.batch_count));
   }
-  if (box.native_force_batch && box.batch_count > 1 && box.batch_boxes_host == nullptr &&
-      box.batch_atom_lane == nullptr && active_lanes.size() != static_cast<size_t>(box.batch_count))
+  if (compact_lane_supported(box) && active_lanes.size() != static_cast<size_t>(box.batch_count))
     active_lanes.resize(box.batch_count);
 
   // A changing lattice can bring periodic images inside the cutoff even at zero atomic displacement.
+  const bool het_npt = box.batch_boxes_host && box.batch_boxes_device && box.batch_atom_lane &&
+    box.batch_lane_offsets_host && box.batch_lane_offsets_device;
+  const bool hom_npt = !box.batch_boxes_host && !box.batch_atom_lane && !box.batch_lane_offsets_host;
   bool npt_reuse = allow_npt_reuse && box.npt_batch && box.batch_mode &&
     box.native_force_batch && box.batch_count > 0 && !box.candidate_lane_mask &&
     !box.candidate_lane_mask_host && !box.candidate_overflow_fallback &&
-    box.batch_boxes_host && box.batch_boxes_device && box.batch_atom_lane &&
-    box.batch_lane_offsets_host && box.batch_lane_offsets_device;
+    (het_npt || hom_npt);
   const bool mask_mode_changed = previous_candidate_mask != (box.candidate_lane_mask != nullptr) ||
     previous_candidate_fallback != box.candidate_overflow_fallback;
   const bool batch_geometry_changed = box.batch_mode && !box.npt_batch &&
     ((box.batch_atom_lane != nullptr && box.batch_lane_offsets_host == nullptr) ||
      previous_batch_count != box.batch_count || mask_mode_changed || !box_snapshot.matches(box));
-  bool rebuild_all = is_first_time || batch_geometry_changed ||
+  const bool single_geometry_changed = !box.batch_mode &&
+    (previous_batch_count != 0 || mask_mode_changed || box.candidate_lane_mask ||
+     box.candidate_lane_mask_host || !box_snapshot.matches(box));
+  bool rebuild_all = force_rebuild || is_first_time || batch_geometry_changed || single_geometry_changed || (previous_skip_sort && !skip_sort) ||
     (box.npt_batch && (!npt_reuse || !previous_npt_reuse)) ||
     (!box.npt_batch && previous_npt_reuse);
+  previous_skip_sort = skip_sort;
+  force_rebuild = false;
   int active_count = 0;
+  auto& npt_active_list = host_npt_active;
+  npt_active_list.clear();
   if (npt_reuse && !rebuild_all) {
-    if (previous_batch_count != box.batch_count || !box_snapshot.heterogeneous ||
-        box_snapshot.boxes.size() != static_cast<size_t>(box.batch_count) ||
-        box_snapshot.offsets.size() != static_cast<size_t>(box.batch_count + 1) ||
-        !std::equal(box_snapshot.offsets.begin(), box_snapshot.offsets.end(), box.batch_lane_offsets_host))
+    const int n_cells = het_npt ? box.batch_count : 1;
+    if (previous_batch_count != box.batch_count || box_snapshot.heterogeneous != het_npt ||
+        box_snapshot.boxes.size() != static_cast<size_t>(n_cells) ||
+        (het_npt && (box_snapshot.offsets.size() != static_cast<size_t>(box.batch_count + 1) ||
+         !std::equal(box_snapshot.offsets.begin(), box_snapshot.offsets.end(), box.batch_lane_offsets_host))))
       rebuild_all = true;
-    std::vector<double> transforms(box.batch_count * 10);
-    for (int b = 0; !rebuild_all && b < box.batch_count; ++b) {
-      const Box& now = box.batch_boxes_host[b];
+    auto& transforms = host_npt_transforms;
+    transforms.resize(n_cells * 10);
+    for (int b = 0; !rebuild_all && b < n_cells; ++b) {
+      const Box& now = het_npt ? box.batch_boxes_host[b] : box;
       const auto& old = box_snapshot.boxes[b];
       if (now.pbc_x != old.pbc_x || now.pbc_y != old.pbc_y || now.pbc_z != old.pbc_z ||
           now.is_orthogonal != old.is_orthogonal) { rebuild_all = true; break; }
       // With thickness > 2.5 * list radius, every image inside it has |fractional| < 0.4;
       // fractional MIC therefore selects that image even for a sheared cell.
+      const int pbc[3] = {now.pbc_x, now.pbc_y, now.pbc_z};
       for (int i = 0; i < 3; ++i) {
+        if (!pbc[i]) continue;
         double old_norm = 0.0, now_norm = 0.0;
         for (int j = 0; j < 3; ++j) {
           old_norm += old.cpu_h[9 + 3 * i + j] * old.cpu_h[9 + 3 * i + j];
@@ -1035,24 +1116,50 @@ void Neighbor::find_neighbor_global(
       // ||A-I||_F bounds contraction; two atom residuals share the remaining distance.
       // Reserve 0.01 A for floating-point differences in candidate construction.
       a[9] = 0.5 * ((1.0 - std::sqrt(norm2)) * (rc + skin) - rc - 0.01);
-      if (!(a[9] > 0.0) || !std::isfinite(a[9])) rebuild_all = true;
+      if (!(a[9] > 0.0) || !std::isfinite(a[9])) a[9] = 0.0;
     }
     if (!rebuild_all) {
-      if (npt_transforms.size() != transforms.size()) npt_transforms.resize(transforms.size());
-      npt_transforms.copy_from_host(transforms.data());
+      SmallNptTransforms small{};
+      const double* device_transforms = nullptr;
+      if (n_cells <= 8) {
+        std::copy(transforms.begin(), transforms.end(), small.values);
+      } else {
+        if (npt_transforms.size() != transforms.size()) npt_transforms.resize(transforms.size());
+        npt_transforms.copy_from_host(transforms.data());
+        device_transforms = npt_transforms.data();
+      }
+      auto& flags = het_npt && box.batch_count > 1 ? rebuild_lane : distance_count;
       gpu_check_npt_distance<<<(N - 1) / 128 + 1, 128>>>(
-        box, N, npt_transforms.data(), x0.data(), y0.data(), z0.data(), x, y, z, distance_count.data());
+        box, N, device_transforms, small, x0.data(), y0.data(), z0.data(), x, y, z, flags.data());
       GPU_CHECK_KERNEL
-      int changed = 0;
-      distance_count.copy_to_host(&changed);
-      rebuild_all = changed != 0;
+      auto& changed = host_npt_changed;
+      changed.resize(het_npt ? box.batch_count : 1);
+      flags.copy_to_host(changed.data(), changed.size());
+      for (int b = 0; b < static_cast<int>(changed.size()); ++b) {
+        if (changed[b] == 1) npt_active_list.push_back(b);
+      }
+      active_count = static_cast<int>(npt_active_list.size());
+      if (!het_npt) {
+        rebuild_all = active_count > 0;
+      } else {
+        rebuild_all = active_count == box.batch_count;
+        // Advance the reference cell only alongside the corresponding reference positions.
+        if (active_count && !rebuild_all) {
+          box_snapshot.save(box, changed.data());
+          if (compact_lane_layout_valid(box)) {
+            if (active_lanes.size() != static_cast<size_t>(box.batch_count))
+              active_lanes.resize(box.batch_count);
+            active_lanes.copy_from_host(npt_active_list.data(), active_count);
+          }
+        }
+      }
     }
   } else if (!rebuild_all) {
     active_count = check_atom_distance(box, x, y, z);
   }
-  if (box.batch_mode && rebuild_all && (!box.npt_batch || npt_reuse)) {
+  if (rebuild_all && (!box.batch_mode || !box.npt_batch || npt_reuse)) {
     box_snapshot.save(box);
-    previous_batch_count = box.batch_count;
+    previous_batch_count = box.batch_mode ? box.batch_count : 0;
     previous_candidate_mask = box.candidate_lane_mask != nullptr;
     previous_candidate_fallback = box.candidate_overflow_fallback;
     cell_cache.snapshot.boxes.clear();
@@ -1063,9 +1170,12 @@ void Neighbor::find_neighbor_global(
   if (rebuild_all || active_count) {
     const int* flags = rebuild_all || box.batch_count == 1 ? nullptr : rebuild_lane.data();
     const int* compact_lanes = nullptr;
-    if (flags && box.native_force_batch && box.batch_boxes_host == nullptr &&
-        box.batch_atom_lane == nullptr && active_count < box.batch_count) {
-      compact_lanes = active_lanes.data();
+    int active_stride = 0;
+    const bool can_compact = compact_lane_supported(box) || (npt_reuse && het_npt && compact_lane_layout_valid(box));
+    if (flags && can_compact && active_count < box.batch_count) {
+      active_stride = compact_lane_stride(box, N);
+      if (active_stride && static_cast<long long>(active_count) * active_stride < N)
+        compact_lanes = active_lanes.data();
     }
     find_neighbor(
       0,
@@ -1084,9 +1194,10 @@ void Neighbor::find_neighbor_global(
       compact_lanes,
       active_count,
       &scan_storage,
-      &cell_cache);
+      &cell_cache, active_stride, skip_sort);
 
-    const int update_atoms = compact_lanes ? active_count * (N / box.batch_count) : N;
+    if (!compact_lanes) active_stride = N / box.batch_count;
+    const int update_atoms = compact_lanes ? active_count * active_stride : N;
     gpu_update_xyz0<<<(update_atoms - 1) / 128 + 1, 128>>>(
       N, 
       x, 
@@ -1094,10 +1205,10 @@ void Neighbor::find_neighbor_global(
       z, 
       x0.data(), 
       y0.data(), 
-      z0.data(), flags, N / box.batch_count, box.batch_atom_lane, compact_lanes, active_count);
+      z0.data(), flags, active_stride, box.batch_atom_lane, compact_lanes, active_count, box.batch_atom_lane ? box.batch_lane_offsets_device : nullptr);
     GPU_CHECK_KERNEL
     if (active_count || rebuild_all) {
-      CHECK(gpuMemset(distance_count.data(), 0, sizeof(int)));
+      CHECK(gpuMemset(distance_count.data(), 0, distance_count.size() * sizeof(int)));
       if (box.batch_count > 1)
         CHECK(gpuMemset(rebuild_lane.data(), 0, sizeof(int) * box.batch_count));
     }
@@ -1126,10 +1237,10 @@ void Neighbor::find_local_neighbor_from_global(
   GPU_CHECK_KERNEL
 }
 
-void Neighbor::initialize(const double rc, const int num_atoms, const int num_neighbors)
+void Neighbor::initialize(const double rc, const int num_atoms, const int num_neighbors, bool exact_capacity)
 {
   const double rc_plus_skin = rc + skin;
-  const int MN = num_neighbors * rc_plus_skin * rc_plus_skin * rc_plus_skin / (rc * rc * rc);
+  const int MN = exact_capacity ? num_neighbors : num_neighbors * rc_plus_skin * rc_plus_skin * rc_plus_skin / (rc * rc * rc);
   NN.resize(num_atoms);
   NL.resize(static_cast<size_t>(num_atoms) * MN);
   cell_count.resize(num_atoms);
@@ -1150,8 +1261,19 @@ int Neighbor::get_capacity() const
   return static_cast<int>(NL.size() / NN.size());
 }
 
+size_t Neighbor::estimated_bytes(int capacity) const
+{
+  const size_t n = NN.size();
+  const size_t scratch = (cell_count.size() + cell_count_sum.size() + cell_contents.size() +
+    rebuild_lane.size() + active_lanes.size()) * sizeof(int) +
+    lane_cell_info.size() * sizeof(BatchCellInfo) + scan_storage.size() + npt_transforms.size() * sizeof(double);
+  return n * (static_cast<size_t>(capacity) * sizeof(int) + sizeof(int) + 3 * sizeof(double)) +
+    scratch + scratch / 4 + 64 * 1024;
+}
+
 NeighborManager::NeighborManager()
 {
+  neighbors.emplace_back(new Neighbor());
   requirement.rc = 0.0;
   requirement.skin = 0.0;
   requirement.num_atoms = 0;
@@ -1161,11 +1283,16 @@ NeighborManager::NeighborManager()
 
 void NeighborManager::initialize(const double rc, const int num_atoms, const int num_neighbors)
 {
-  neighbor.initialize(rc, num_atoms, num_neighbors);
+  neighbors.clear();
+  neighbors.emplace_back(new Neighbor());
+  active_slot = 0;
+  slot_budget = 0;
+  slot_budget_ready = slot_budget_reported = false;
+  neighbors[0]->initialize(rc, num_atoms, num_neighbors);
   requirement.rc = rc;
-  requirement.skin = neighbor.get_skin();
+  requirement.skin = neighbors[0]->get_skin();
   requirement.num_atoms = num_atoms;
-  requirement.capacity = neighbor.get_capacity();
+  requirement.capacity = neighbors[0]->get_capacity();
   initialized = true;
 }
 
@@ -1173,24 +1300,63 @@ void NeighborManager::update(
   Box& box,
   const GPU_Vector<int>& type,
   const GPU_Vector<double>& position_per_atom,
-  bool allow_npt_reuse)
+  bool allow_npt_reuse, bool skip_sort)
 {
-  neighbor.find_neighbor_global(requirement.rc, box, type, position_per_atom, allow_npt_reuse);
+  const int logical_slot = std::max(0, box.neighbor_slot);
+  if (logical_slot == 0) {
+    active_slot = 0;
+    neighbors[0]->find_neighbor_global(requirement.rc, box, type, position_per_atom, allow_npt_reuse, skip_sort);
+    return;
+  }
+  if (!slot_budget_ready) {
+    size_t free_bytes = 0, total_bytes = 0;
+#ifdef USE_HIP
+    const bool ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+#else
+    const bool ok = cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
+#endif
+    const size_t reserve = 64ULL * 1024 * 1024;
+    slot_budget = ok && free_bytes > reserve ? std::min<size_t>(256ULL * 1024 * 1024, (free_bytes - reserve) / 4) : 0;
+    slot_budget_ready = true;
+  }
+  const size_t slot_bytes = neighbors[0]->estimated_bytes(requirement.capacity);
+  const size_t max_extra = slot_budget / slot_bytes;
+  while (neighbors.size() > max_extra + 1) neighbors.pop_back();
+  const int slot = static_cast<size_t>(logical_slot) <= max_extra ? logical_slot : 0;
+  if (slot == 0 && !slot_budget_reported) {
+    printf("PIMD neighbor slots: memory budget reached; using a shared fallback slot.\n");
+    slot_budget_reported = true;
+  }
+  while (slot >= static_cast<int>(neighbors.size())) {
+    std::unique_ptr<Neighbor> nb(new Neighbor());
+    nb->initialize(requirement.rc, requirement.num_atoms, requirement.capacity, true);
+    neighbors.push_back(std::move(nb));
+  }
+  active_slot = slot;
+  neighbors[active_slot]->find_neighbor_global(requirement.rc, box, type, position_per_atom, allow_npt_reuse, skip_sort);
 }
 
 const GPU_Vector<int>& NeighborManager::get_candidate_NN() const
 {
-  return neighbor.NN;
+  return neighbors[active_slot]->NN;
 }
 
 const GPU_Vector<int>& NeighborManager::get_candidate_NL() const
 {
-  return neighbor.NL;
+  return neighbors[active_slot]->NL;
 }
 
 void NeighborManager::set_candidate_capacity(const int capacity)
 {
-  neighbor.NL.resize(static_cast<size_t>(requirement.num_atoms) * capacity);
+  if (slot_budget_ready) {
+    const size_t max_extra = slot_budget / neighbors[0]->estimated_bytes(capacity);
+    while (neighbors.size() > max_extra + 1) neighbors.pop_back();
+    if (active_slot >= static_cast<int>(neighbors.size())) active_slot = 0;
+  }
+  for (auto& nb : neighbors) {
+    nb->NL.resize(static_cast<size_t>(requirement.num_atoms) * capacity);
+    nb->invalidate();
+  }
   requirement.capacity = capacity;
 }
 
@@ -1202,7 +1368,7 @@ void NeighborManager::find_local_neighbor(
   GPU_Vector<int>& NL_local)
 {
   check_cutoff(rc);
-  neighbor.find_local_neighbor_from_global(rc, box, position_per_atom, NN_local, NL_local);
+  neighbors[active_slot]->find_local_neighbor_from_global(rc, box, position_per_atom, NN_local, NL_local);
 }
 
 double NeighborManager::get_supported_cutoff() const

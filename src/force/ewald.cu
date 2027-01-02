@@ -218,8 +218,8 @@ static __global__ void find_structure_factor(
     for (int n = N1 + lane * lane_size; n < N1 + (lane + 1) * lane_size; ++n) {
       float kr = g_kx[nk] * float(g_x[n]) + g_ky[nk] * float(g_y[n]) + g_kz[nk] * float(g_z[n]);
       const float charge = g_charge[n];
-      float sin_kr = sin(kr);
-      float cos_kr = cos(kr);
+      float sin_kr, cos_kr;
+      sincosf(kr, &sin_kr, &cos_kr);
       S_real += charge * cos_kr;
       S_imag -= charge * sin_kr;
     }
@@ -252,42 +252,78 @@ static __global__ void find_force_charge_reciprocal_space(
   double* g_virial,
   double* g_pe)
 {
-  int n = blockIdx.x * blockDim.x + threadIdx.x + N1;
-  if (n < N2) {
-    const float q = g_charge[n];
-    const int lane = (n - N1) / ((N2 - N1) / batch_count);
-    float temp_energy_sum = 0.0f;
-    float temp_virial_sum[6] = {0.0f};
-    float temp_force_sum[3] = {0.0f};
-    float temp_D_real_sum = 0.0f;
-    for (int nk = 0; nk < num_kpoints; ++nk) {
-      const float kx = g_kx[nk];
-      const float ky = g_ky[nk];
-      const float kz = g_kz[nk];
-      const float kr = kx * g_x[n] + ky * g_y[n] + kz * g_z[n];
-      const float G = g_G[nk];
-      const float S_real = g_S_real[size_t(lane) * num_kpoints + nk];
-      const float S_imag = g_S_imag[size_t(lane) * num_kpoints + nk];
-      float sin_kr = sin(kr);
-      float cos_kr = cos(kr);
-      const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
-      const float GSE = G * (S_real * cos_kr - S_imag * sin_kr);
-      const float qGSE = q * GSE;
-      if (g_pe) temp_energy_sum += qGSE;
+  __shared__ float s_kx[64], s_ky[64], s_kz[64], s_G[64], s_Sr[64], s_Si[64], s_alpha_k[64];
+  const int lane_size = (N2 - N1) / batch_count;
+  const int n_first = blockIdx.x * blockDim.x + N1;
+  const int n_last = min(n_first + int(blockDim.x) - 1, N2 - 1);
+  const int lane_first = (n_first < N2) ? (n_first - N1) / lane_size : 0;
+  const bool same_lane = (n_first < N2) && (lane_first == (n_last - N1) / lane_size);
+
+  int n = n_first + threadIdx.x;
+  const bool active = n < N2;
+  const float q = active ? g_charge[n] : 0.0f;
+  // Use the same coordinates as the structure factor so both phases agree.
+  const float x = active ? float(g_x[n]) : 0.0f;
+  const float y = active ? float(g_y[n]) : 0.0f;
+  const float z = active ? float(g_z[n]) : 0.0f;
+  const int lane = active ? (n - N1) / lane_size : 0;
+  float temp_energy_sum = 0.0f;
+  float temp_virial_sum[6] = {0.0f};
+  float temp_force_sum[3] = {0.0f};
+  float temp_D_real_sum = 0.0f;
+
+  for (int nk_base = 0; nk_base < num_kpoints; nk_base += 64) {
+    const int nk_load = nk_base + threadIdx.x;
+    if (nk_load < num_kpoints) {
+      s_kx[threadIdx.x] = g_kx[nk_load];
+      s_ky[threadIdx.x] = g_ky[nk_load];
+      s_kz[threadIdx.x] = g_kz[nk_load];
+      s_G[threadIdx.x] = g_G[nk_load];
       if (g_virial) {
-        const float alpha_k_factor = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
-        temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx); // xx
-        temp_virial_sum[1] += qGSE * (1.0f - alpha_k_factor * ky * ky); // yy
-        temp_virial_sum[2] += qGSE * (1.0f - alpha_k_factor * kz * kz); // zz
-        temp_virial_sum[3] -= qGSE * (alpha_k_factor * kx * ky); // xy
-        temp_virial_sum[4] -= qGSE * (alpha_k_factor * ky * kz); // yz
-        temp_virial_sum[5] -= qGSE * (alpha_k_factor * kz * kx); // zx
+        const float kx = s_kx[threadIdx.x], ky = s_ky[threadIdx.x], kz = s_kz[threadIdx.x];
+        s_alpha_k[threadIdx.x] = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
       }
-      temp_D_real_sum += GSE;
-      temp_force_sum[0] += kx * imag_term;
-      temp_force_sum[1] += ky * imag_term;
-      temp_force_sum[2] += kz * imag_term;
+      if (same_lane) {
+        const size_t s_idx = size_t(lane_first) * num_kpoints + nk_load;
+        s_Sr[threadIdx.x] = g_S_real[s_idx];
+        s_Si[threadIdx.x] = g_S_imag[s_idx];
+      }
     }
+    __syncthreads();
+    if (active) {
+      const int tile_size = min(64, num_kpoints - nk_base);
+      for (int j = 0; j < tile_size; ++j) {
+        const float kx = s_kx[j];
+        const float ky = s_ky[j];
+        const float kz = s_kz[j];
+        const float kr = kx * x + ky * y + kz * z;
+        const float G = s_G[j];
+        const float S_real = same_lane ? s_Sr[j] : g_S_real[size_t(lane) * num_kpoints + nk_base + j];
+        const float S_imag = same_lane ? s_Si[j] : g_S_imag[size_t(lane) * num_kpoints + nk_base + j];
+        float sin_kr, cos_kr;
+        sincosf(kr, &sin_kr, &cos_kr);
+        const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
+        const float GSE = G * (S_real * cos_kr - S_imag * sin_kr);
+        const float qGSE = q * GSE;
+        if (g_pe) temp_energy_sum += qGSE;
+        if (g_virial) {
+          const float alpha_k_factor = s_alpha_k[j];
+          temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx); // xx
+          temp_virial_sum[1] += qGSE * (1.0f - alpha_k_factor * ky * ky); // yy
+          temp_virial_sum[2] += qGSE * (1.0f - alpha_k_factor * kz * kz); // zz
+          temp_virial_sum[3] -= qGSE * (alpha_k_factor * kx * ky); // xy
+          temp_virial_sum[4] -= qGSE * (alpha_k_factor * ky * kz); // yz
+          temp_virial_sum[5] -= qGSE * (alpha_k_factor * kz * kx); // zx
+        }
+        temp_D_real_sum += GSE;
+        temp_force_sum[0] += kx * imag_term;
+        temp_force_sum[1] += ky * imag_term;
+        temp_force_sum[2] += kz * imag_term;
+      }
+    }
+    __syncthreads();
+  }
+  if (active) {
     if (g_pe) g_pe[n] += K_C_SP * temp_energy_sum;
     if (g_virial) {
       g_virial[n + 0 * N] += K_C_SP * temp_virial_sum[0];
@@ -339,8 +375,8 @@ static __global__ void find_structure_factor_het(
     for (int n = start; n < end; ++n) {
       const float kr = kx * float(g_x[n]) + ky * float(g_y[n]) + kz * float(g_z[n]);
       const float charge = g_charge[n];
-      const float sin_kr = sin(kr);
-      const float cos_kr = cos(kr);
+      float sin_kr, cos_kr;
+      sincosf(kr, &sin_kr, &cos_kr);
       S_real += charge * cos_kr;
       S_imag -= charge * sin_kr;
     }
@@ -373,32 +409,48 @@ static __global__ void find_force_charge_reciprocal_space_het(
   double* g_virial,
   double* g_pe)
 {
-  const int n = blockIdx.x * blockDim.x + threadIdx.x + N1;
-  if (n < N2) {
-    const float q = g_charge[n];
-    const int lane = get_batch_lane(box, n, N);
-    const int nk_begin = g_kpoint_offsets[lane];
-    const int nk_end = g_kpoint_offsets[lane + 1];
-    float temp_energy_sum = 0.0f;
-    float temp_virial_sum[6] = {0.0f};
-    float temp_force_sum[3] = {0.0f};
-    float temp_D_real_sum = 0.0f;
-    for (int nk = nk_begin; nk < nk_end; ++nk) {
-      const float kx = g_kx[nk];
-      const float ky = g_ky[nk];
-      const float kz = g_kz[nk];
-      const float kr = kx * g_x[n] + ky * g_y[n] + kz * g_z[n];
-      const float G = g_G[nk];
-      const float S_real = g_S_real[nk];
-      const float S_imag = g_S_imag[nk];
-      const float sin_kr = sin(kr);
-      const float cos_kr = cos(kr);
+  __shared__ float s_kx[64], s_ky[64], s_kz[64], s_G[64], s_Sr[64], s_Si[64], s_alpha[64];
+  const int first = blockIdx.x * blockDim.x + N1;
+  const int n = first + threadIdx.x;
+  const bool active = n < N2;
+  const int lane = active ? get_batch_lane(box, n, N) : 0;
+  __shared__ int first_lane, last_lane;
+  if (threadIdx.x == 0) { first_lane = box.batch_count; last_lane = -1; }
+  __syncthreads();
+  if (active) { atomicMin(&first_lane, lane); atomicMax(&last_lane, lane); }
+  __syncthreads();
+  const int nk_begin = g_kpoint_offsets[lane], nk_end = g_kpoint_offsets[lane + 1];
+  const int tile_begin = g_kpoint_offsets[first_lane], tile_end = g_kpoint_offsets[last_lane + 1];
+  const float q = active ? g_charge[n] : 0.0f;
+  const float x = active ? float(g_x[n]) : 0.0f, y = active ? float(g_y[n]) : 0.0f,
+              z = active ? float(g_z[n]) : 0.0f;
+  float temp_energy_sum = 0.0f;
+  float temp_virial_sum[6] = {0.0f};
+  float temp_force_sum[3] = {0.0f};
+  float temp_D_real_sum = 0.0f;
+  for (int base = tile_begin; base < tile_end; base += 64) {
+    const int nk = base + threadIdx.x;
+    if (nk < tile_end) {
+      const float kx = g_kx[nk], ky = g_ky[nk], kz = g_kz[nk];
+      s_kx[threadIdx.x] = kx; s_ky[threadIdx.x] = ky; s_kz[threadIdx.x] = kz;
+      s_G[threadIdx.x] = g_G[nk]; s_Sr[threadIdx.x] = g_S_real[nk]; s_Si[threadIdx.x] = g_S_imag[nk];
+      if (g_virial) s_alpha[threadIdx.x] = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
+    }
+    __syncthreads();
+    if (active) for (int j = max(0, nk_begin - base); j < min(64, nk_end - base); ++j) {
+      const float kx = s_kx[j], ky = s_ky[j], kz = s_kz[j];
+      const float kr = kx * x + ky * y + kz * z;
+      const float G = s_G[j];
+      const float S_real = s_Sr[j];
+      const float S_imag = s_Si[j];
+      float sin_kr, cos_kr;
+      sincosf(kr, &sin_kr, &cos_kr);
       const float imag_term = G * (S_real * sin_kr + S_imag * cos_kr);
       const float GSE = G * (S_real * cos_kr - S_imag * sin_kr);
       const float qGSE = q * GSE;
       if (g_pe) temp_energy_sum += qGSE;
       if (g_virial) {
-        const float alpha_k_factor = 2.0f * alpha_factor + 2.0f / (kx * kx + ky * ky + kz * kz);
+        const float alpha_k_factor = s_alpha[j];
         temp_virial_sum[0] += qGSE * (1.0f - alpha_k_factor * kx * kx);
         temp_virial_sum[1] += qGSE * (1.0f - alpha_k_factor * ky * ky);
         temp_virial_sum[2] += qGSE * (1.0f - alpha_k_factor * kz * kz);
@@ -411,7 +463,9 @@ static __global__ void find_force_charge_reciprocal_space_het(
       temp_force_sum[1] += ky * imag_term;
       temp_force_sum[2] += kz * imag_term;
     }
-    if (g_pe) g_pe[n] += K_C_SP * temp_energy_sum;
+    __syncthreads();
+  }
+  if (active) {    if (g_pe) g_pe[n] += K_C_SP * temp_energy_sum;
     if (g_virial) {
       g_virial[n + 0 * N] += K_C_SP * temp_virial_sum[0];
       g_virial[n + 1 * N] += K_C_SP * temp_virial_sum[1];
@@ -498,11 +552,11 @@ void Ewald::find_force(
   }
 
   het_initialized_ = false;
-  bool reuse_k = box.native_force_batch && batch_k_valid_;
+  bool reuse_k = batch_k_valid_;
   for (int i = 0; i < 9 && reuse_k; ++i) reuse_k = batch_cell_[i] == box.cpu_h[i];
   if (!reuse_k) {
     find_k_and_G(box.cpu_h);
-    batch_k_valid_ = box.native_force_batch;
+    batch_k_valid_ = true;
     for (int i = 0; i < 9; ++i) batch_cell_[i] = box.cpu_h[i];
   }
   if (S_real.size() < size_t(num_kpoints) * box.batch_count) {

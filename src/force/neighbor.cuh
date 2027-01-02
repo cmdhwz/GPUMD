@@ -17,6 +17,7 @@
 #include "model/box.cuh"
 #include "model/group.cuh"
 #include "utilities/gpu_vector.cuh"
+#include <memory>
 #include <vector>
 
 struct BatchBoxSnapshot
@@ -49,12 +50,13 @@ struct BatchBoxSnapshot
       if (offsets[i] != box.batch_lane_offsets_host[i]) return false;
     return true;
   }
-  void save(const Box& box)
+  void save(const Box& box, const int* changed = nullptr)
   {
     heterogeneous = box.batch_boxes_host != nullptr;
     const int count = heterogeneous ? box.batch_count : 1;
     boxes.resize(count);
     for (int b = 0; b < count; ++b) {
+      if (changed && !changed[b]) continue;
       const Box& source = heterogeneous ? box.batch_boxes_host[b] : box;
       Geometry& dest = boxes[b];
       for (int i = 0; i < 18; ++i) {
@@ -99,7 +101,8 @@ void find_cell_list(
   const int* active_lanes = nullptr,
   int active_count = 0,
   GPU_Vector<char>* scan_storage = nullptr,
-  BatchCellCache* cell_cache = nullptr);
+  BatchCellCache* cell_cache = nullptr,
+  int active_stride = 0);
 
 void find_neighbor(
   const int N1,
@@ -118,7 +121,8 @@ void find_neighbor(
   const int* active_lanes = nullptr,
   int active_count = 0,
   GPU_Vector<char>* scan_storage = nullptr,
-  BatchCellCache* cell_cache = nullptr);
+  BatchCellCache* cell_cache = nullptr,
+  int active_stride = 0, bool skip_sort = false);
 
 // For ILP
 void find_neighbor_ilp(
@@ -154,15 +158,15 @@ void find_neighbor_SW(
   GPU_Vector<int>& NL);
 
 static __device__ void get_neighbor_cell_offset_range(
-  const int pbc, const int num_bins, int& begin, int& end)
+  const int pbc, const int num_bins, int& begin, int& end, const int center = 0)
 {
   if (pbc) {
     const int count = num_bins < 5 ? num_bins : 5;
     begin = -(count / 2);
     end = begin + count;
   } else {
-    begin = 0;
-    end = 1;
+    begin = max(-2, -center);
+    end = min(3, num_bins - center);
   }
 }
 
@@ -187,6 +191,10 @@ static __device__ void find_cell_id(
   cell_id_y = floor(sy * box.thickness_y * rc_inv);
   cell_id_z = floor(sz * box.thickness_z * rc_inv);
 
+  // Open faces collect out-of-box atoms in the nearest edge cell.
+  if (!box.pbc_x) cell_id_x = min(nx - 1, max(0, cell_id_x));
+  if (!box.pbc_y) cell_id_y = min(ny - 1, max(0, cell_id_y));
+  if (!box.pbc_z) cell_id_z = min(nz - 1, max(0, cell_id_z));
   while (cell_id_x < 0)
     cell_id_x += nx;
   while (cell_id_x >= nx)
@@ -202,6 +210,13 @@ static __device__ void find_cell_id(
   cell_id = cell_id_x + nx * cell_id_y + nx * ny * cell_id_z;
 }
 
+static __device__ inline int compact_batch_atom(int index, int stride, const int* lanes, const int* offsets)
+{
+  const int lane = lanes[index / stride], local = index % stride;
+  if (offsets && local >= offsets[lane + 1] - offsets[lane]) return -1;
+  return (offsets ? offsets[lane] : lane * stride) + local;
+}
+
 // The rank-based sort requires unique atom indices in each neighbor list.
 static __global__ void gpu_sort_neighbor_list(
   const int N,
@@ -210,10 +225,11 @@ static __global__ void gpu_sort_neighbor_list(
   const int* rebuild_lane = nullptr,
   int lane_size = 0,
   const int* atom_lane = nullptr,
-  const int* active_lanes = nullptr)
+  const int* active_lanes = nullptr,
+  const int* offsets = nullptr)
 {
-  int bid = active_lanes ? active_lanes[blockIdx.x / lane_size] * lane_size + blockIdx.x % lane_size
-                         : blockIdx.x;
+  const int bid = active_lanes ? compact_batch_atom(blockIdx.x, lane_size, active_lanes, offsets) : blockIdx.x;
+  if (bid < 0) return;
   if (rebuild_lane) {
     const int lane = atom_lane ? atom_lane[bid] : (bid / lane_size);
     if (!rebuild_lane[lane]) return;
@@ -244,15 +260,17 @@ class Neighbor
 public:
   ~Neighbor();
   GPU_Vector<int> NN, NL; // global neighbor list
-  void initialize(const double rc, const int num_atoms, const int num_neighbors);
+  void initialize(const double rc, const int num_atoms, const int num_neighbors, bool exact_capacity = false);
+  void invalidate() { force_rebuild = true; }
   double get_skin() const;
   int get_capacity() const;
+  size_t estimated_bytes(int capacity) const;
   void find_neighbor_global(
     const double rc,
     Box& box, 
     const GPU_Vector<int>& type, 
     const GPU_Vector<double>& position_per_atom,
-    bool allow_npt_reuse = false);
+    bool allow_npt_reuse = false, bool skip_sort = false);
   void find_local_neighbor_from_global(
     const double rc,
     Box& box, 
@@ -268,7 +286,11 @@ private:
   BatchCellCache cell_cache;
   BatchBoxSnapshot box_snapshot;
   GPU_Vector<double> npt_transforms;
+  std::vector<double> host_npt_transforms;
+  std::vector<int> host_npt_changed, host_npt_active;
+  bool force_rebuild = false;
   bool previous_npt_reuse = false;
+  bool previous_skip_sort = false;
   int previous_batch_count = 0;
   bool previous_candidate_mask = false;
   bool previous_candidate_fallback = false;
@@ -299,7 +321,7 @@ public:
     Box& box,
     const GPU_Vector<int>& type,
     const GPU_Vector<double>& position_per_atom,
-    bool allow_npt_reuse = false);
+    bool allow_npt_reuse = false, bool skip_sort = false);
   const GPU_Vector<int>& get_candidate_NN() const;
   const GPU_Vector<int>& get_candidate_NL() const;
   void set_candidate_capacity(const int capacity);
@@ -310,11 +332,15 @@ public:
     GPU_Vector<int>& NN_local,
     GPU_Vector<int>& NL_local);
   double get_supported_cutoff() const;
-  double get_skin() const { return neighbor.get_skin(); }
+  double get_skin() const { return neighbors[active_slot]->get_skin(); }
   void check_cutoff(const double requested_cutoff) const;
 
 private:
-  Neighbor neighbor;
+  std::vector<std::unique_ptr<Neighbor>> neighbors;
+  int active_slot = 0;
+  size_t slot_budget = 0;
+  bool slot_budget_ready = false;
+  bool slot_budget_reported = false;
   NeighborRequirement requirement;
   bool initialized;
 };

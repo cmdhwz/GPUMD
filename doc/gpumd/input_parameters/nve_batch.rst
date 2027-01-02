@@ -10,6 +10,7 @@ files. This must be the first effective command in ``run.in``::
   potential nep.txt
   time_step 1
   ensemble nve
+  dump_thermo 500
   compute_hac 10 1000 1
   run 100000
 
@@ -28,16 +29,30 @@ If an output name exceeds 255 bytes, ``hac_index_<index>.out`` is used instead;
 indices start at zero. The working directory's ``batch_diagnostics.out``
 records the input-to-output mapping for each batch.
 
-For qNEP charge1/charge2, restarts are automatically grouped by compatible atom
+Both backends support ``dump_thermo <interval>`` once, with a positive
+integer step interval. Each trajectory writes the standard 18 columns at
+multiples of the interval, independently of HAC sampling. The temperature
+is measured from the trajectory velocities, not the HAC reference temperature.
+Files use the HAC suffix with the prefix ``thermo``, e.g.
+``thermo_step_0000000001.out``, ``thermo_file_sample.out`` or
+``thermo_index_0.out``. These files are overwritten on a new invocation.
+Thermo can be the only measurement.
+
+For qNEP charge1/charge2 and native NEP4, restarts are automatically grouped by compatible atom
 count, lattice, periodic boundaries and species order. Within each group,
 velocities must be present and masses, charges and group labels are checked
 against the group's reference. Other models require all restarts to have
 identical atom count, species and order, masses, charges, groups, lattice and
 periodic boundaries, with velocities present; the first file is the reference.
 One each of ``potential``, ``ensemble nve`` and ``run`` is required, along with
-at least one of ``compute_hac``, ``compute_proton_hopping`` or an active
+at least one of ``dump_thermo``, ``compute_hac``, ``compute_proton_hopping`` or an active
 :ref:`restrain_oh <kw_restrain_oh>` wall (at most one of each). A wall alone is
 allowed, including when its logging interval is zero.
+To apply the O-H barrier to selected trajectories, append ``only`` and
+restart stems to ``restrain_oh``, e.g.
+``restrain_oh O H barrier 0.05 0.08 1000 only restart_step_0000005000 sample_b``.
+Both backends match stems before grouping. The diagnostics record wall
+selection and log paths. Average HAC separately for each bias condition.
 ``hac_terms`` requires ``compute_hac``. A fixed positive ``time_step`` is optional and defaults to 1 fs;
 ``run`` must be last. One ``kspace`` command is also permitted for qNEP.
 Use a temperature-independent NEP4 or qNEP model, optionally with ZBL.
@@ -52,7 +67,7 @@ maps to ``proton_events_step_0000000001.out`` and similarly for the other proton
 files. Proton files append segments; HAC files are overwritten. Longer prefixes
 are considered when choosing an index fallback for long input names.
 Other commands and DFT-D3 are unsupported. WPE batch execution is experimental.
-Explicit WPE multi-trajectory qNEP uses independent WPE instances per trajectory.
+Explicit WPE multi-trajectory qNEP and NEP4-ZBL use independent WPE instances per trajectory.
 For plain ``nep4_charge1`` and ``nep4_charge2``, setting
 ``GPUMD_WPE_QNEP_QUEUE=1`` opts into a shared same-cell WPE force queue.
 This requires a WPE library supporting qNEP queues; older builds without that

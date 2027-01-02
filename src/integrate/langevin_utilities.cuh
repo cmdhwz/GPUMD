@@ -165,6 +165,66 @@ static __global__ void gpu_langevin(
   }
 }
 
+// Each RNG state remains indexed by its original position in the bath group.
+static __global__ void gpu_heat_group_langevin(
+  gpurandState* states, int count, int offset, const int* contents,
+  double c1, double c2, const double* mass, double* vx, double* vy, double* vz,
+  double* partials)
+{
+  __shared__ double sum[128];
+  const int m = blockIdx.x * blockDim.x + threadIdx.x;
+  double work = 0.0;
+  if (m < count) {
+    gpurandState state = states[m];
+    const int n = contents[offset + m];
+    const double c2m = c2 * sqrt(1.0 / mass[n]);
+    const double x = vx[n], y = vy[n], z = vz[n];
+    const double x_new = c1 * x + c2m * CURAND_NORMAL(&state);
+    const double y_new = c1 * y + c2m * CURAND_NORMAL(&state);
+    const double z_new = c1 * z + c2m * CURAND_NORMAL(&state);
+    vx[n] = x_new;
+    vy[n] = y_new;
+    vz[n] = z_new;
+    states[m] = state;
+    work = 0.5 * mass[n] * ((x*x + y*y + z*z) -
+                             (x_new*x_new + y_new*y_new + z_new*z_new));
+  }
+  sum[threadIdx.x] = work;
+  __syncthreads();
+  for (int stride = 64; stride; stride >>= 1) {
+    if (threadIdx.x < stride) sum[threadIdx.x] += sum[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) partials[blockIdx.x] = sum[0];
+}
+
+static __global__ void gpu_heat_group_accumulate(
+  const double* partials, int source_blocks, int sink_blocks, double* energy, int stride = 2)
+{
+  __shared__ double sum[128];
+  const int bath = blockIdx.x;
+  const int begin = bath ? source_blocks : 0;
+  const int count = bath ? sink_blocks : source_blocks;
+  double value = 0.0;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) value += partials[begin + i];
+  sum[threadIdx.x] = value;
+  __syncthreads();
+  for (int stride = 64; stride; stride >>= 1) {
+    if (threadIdx.x < stride) sum[threadIdx.x] += sum[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const double running = energy[stride + bath];
+    const double value = sum[0];
+    const double next = running + value;
+    double correction = energy[2 * stride + bath];
+    correction += fabs(running) >= fabs(value) ? (running - next) + value : (value - next) + running;
+    energy[stride + bath] = next;
+    energy[2 * stride + bath] = correction;
+    energy[bath] = next + correction;
+  }
+}
+
 static __device__ void get_fractional_position(
   const Box& box,
   const double x,

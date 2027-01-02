@@ -37,13 +37,14 @@ static __global__ void initialize_batch_lan_states(
 static __global__ void gpu_batch_langevin(
   gpurandState* states, const int* offsets, const double* temperatures, double phase,
   double c1, double c2, const double* mass, double* vx, double* vy, double* vz,
-  const double* force, int number_of_atoms, double time_step)
+  const double* force, int number_of_atoms, double time_step, const int* fixed)
 {
   const int lane = blockIdx.y;
   const int local = blockIdx.x * blockDim.x + threadIdx.x;
   const int start = offsets[lane];
   if (local < offsets[lane + 1] - start) {
     const int n = start + local;
+    if (fixed && fixed[n]) { vx[n] = vy[n] = vz[n] = 0.0; return; }
     const double lane_c2 = temperatures ? sqrt((1 - c1 * c1) * K_B *
       (temperatures[2 * lane] + (temperatures[2 * lane + 1] - temperatures[2 * lane]) * phase)) : c2;
     const double c2m = lane_c2 * sqrt(1.0 / mass[n]);
@@ -84,6 +85,77 @@ static __global__ void gpu_batch_correct_and_verlet(
       position[i] += v * time_step;
     }
   }
+}
+
+static __global__ void gpu_batch_fixed_verlet(
+  bool first, int n, const int* fixed, double dt, const double* mass,
+  const double* force, double* position, double* velocity)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  for (int d = 0; d < 3; ++d) {
+    int k = i + d * n;
+    double v = fixed && fixed[i] ? 0.0 : velocity[k] + 0.5 * dt * force[k] / mass[i];
+    velocity[k] = v;
+    if (first) position[k] += dt * v;
+  }
+}
+
+static __global__ void gpu_batch_heat(
+  const int* indices, const int* offsets, gpurandState* states, double c1,
+  double hot, double cold, int n, const double* mass, double* velocity, double* energy)
+{
+  __shared__ double sum[128];
+  int bath = blockIdx.x;
+  double e = 0.0;
+  for (int j = offsets[bath] + threadIdx.x; j < offsets[bath + 1]; j += blockDim.x) {
+    int i = indices[j];
+    gpurandState state = states[i];
+    double scale = (bath % 2 ? cold : hot) * sqrt(1.0 / mass[i]);
+    for (int d = 0; d < 3; ++d) {
+      int k = i + d * n;
+      double before = velocity[k];
+      double after = c1 * before + scale * CURAND_NORMAL(&state);
+      velocity[k] = after;
+      e += 0.5 * mass[i] * (before - after) * (before + after);
+    }
+    states[i] = state;
+  }
+  sum[threadIdx.x] = e;
+  __syncthreads();
+  for (int stride = 64; stride; stride >>= 1) {
+    if (threadIdx.x < stride) sum[threadIdx.x] += sum[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const int baths = gridDim.x;
+    const double running = energy[baths + bath];
+    const double value = sum[0];
+    const double next = running + value;
+    double correction = energy[2 * baths + bath];
+    correction += fabs(running) >= fabs(value) ? (running - next) + value : (value - next) + running;
+    energy[baths + bath] = next;
+    energy[2 * baths + bath] = correction;
+    energy[bath] = next + correction;
+  }
+}
+
+
+void Ensemble_LAN::batch_verlet(bool first, double time_step, Atom& atom)
+{
+  int n = atom.number_of_atoms;
+  gpu_batch_fixed_verlet<<<(n - 1) / 128 + 1, 128>>>(first, n, fixed_group >= 0 ? batch_fixed_.data() : nullptr,
+    time_step, atom.mass.data(), atom.force_per_atom.data(), atom.position_per_atom.data(),
+    atom.velocity_per_atom.data());
+  GPU_CHECK_KERNEL
+}
+
+void Ensemble_LAN::batch_heat_half(Atom& atom)
+{
+  gpu_batch_heat<<<2 * batch_trajectory_ids_.size(), 128>>>(batch_bath_indices_.data(),
+    batch_bath_offsets_.data(), batch_states_->data(), c1, c2_source, c2_sink,
+    atom.number_of_atoms, atom.mass.data(), atom.velocity_per_atom.data(), batch_energy_.data());
+  GPU_CHECK_KERNEL
 }
 
 Ensemble_LAN::Ensemble_LAN() {}
@@ -294,6 +366,20 @@ void Ensemble_LAN::set_batch_rng(
   }
 }
 
+bool Ensemble_LAN::uses_region_heat_bath() const
+{
+  return use_region;
+}
+
+const double* Ensemble_LAN::get_energy_transferred()
+{
+  if (type == EnsembleType::HEAT_LAN && !use_region && batch_trajectory_ids_.empty() &&
+      heat_group_energy_.size() == 6) {
+    heat_group_energy_.copy_to_host(energy_transferred, 2);
+  }
+  return energy_transferred;
+}
+
 void Ensemble_LAN::initialize_run(
   const double, Atom& atom, Box&, const std::vector<Group>& group)
 {
@@ -302,6 +388,64 @@ void Ensemble_LAN::initialize_run(
   }
 
   c1 = exp(-0.5 / temperature_coupling);
+  if (!batch_trajectory_ids_.empty()) {
+    const int n = atom.number_of_atoms;
+    if (!batch_groups_ || batch_groups_->size() != batch_trajectory_ids_.size() ||
+        batch_lane_offsets_.size() != batch_trajectory_ids_.size() + 1 ||
+        batch_lane_offsets_.front() != 0 || batch_lane_offsets_.back() != n || batch_max_atoms_ <= 0)
+      PRINT_INPUT_ERROR("Invalid batch Langevin layout.");
+    if (run_mode_ == RunMode::HEAT_REGION) PRINT_INPUT_ERROR("Batch heat_lan requires groups.");
+    std::vector<int> fixed(n, 0), indices, offsets(1, 0);
+    for (size_t lane = 0; lane < batch_groups_->size(); ++lane) {
+      const auto& groups = (*batch_groups_)[lane];
+      int start = batch_lane_offsets_[lane], count = batch_lane_offsets_[lane + 1] - start;
+      if (count <= 0) PRINT_INPUT_ERROR("Empty batch lane.");
+      if (fixed_group >= 0) {
+        if (fixed_grouping_method < 0 || fixed_grouping_method >= groups.size() ||
+            fixed_group >= groups[fixed_grouping_method].number ||
+            groups[fixed_grouping_method].cpu_label.size() != count ||
+            groups[fixed_grouping_method].cpu_size[fixed_group] == 0 ||
+            groups[fixed_grouping_method].cpu_size[fixed_group] == count)
+          PRINT_INPUT_ERROR("Invalid batch fixed group.");
+        for (int i = 0; i < count; ++i)
+          fixed[start + i] = groups[fixed_grouping_method].cpu_label[i] == fixed_group;
+      }
+      if (run_mode_ == RunMode::HEAT_GROUP) {
+        if (groups.empty() || source == sink || source < 0 || sink < 0 ||
+            source >= groups[0].number || sink >= groups[0].number ||
+            groups[0].cpu_label.size() != count || groups[0].cpu_size[source] == 0 || groups[0].cpu_size[sink] == 0)
+          PRINT_INPUT_ERROR("Invalid batch heat groups.");
+        for (int bath = 0; bath < 2; ++bath) {
+          int label = bath ? sink : source;
+          for (int i = 0; i < count; ++i) if (groups[0].cpu_label[i] == label) {
+            if (fixed[start + i]) PRINT_INPUT_ERROR("Fixed and heat groups overlap.");
+            indices.push_back(start + i);
+          }
+          offsets.push_back(indices.size());
+        }
+      }
+    }
+    if (fixed_group >= 0) {
+      batch_fixed_.resize(n);
+      batch_fixed_.copy_from_host(fixed.data());
+    }
+    if (run_mode_ == RunMode::HEAT_GROUP) {
+      batch_bath_indices_.resize(indices.size());
+      batch_bath_indices_.copy_from_host(indices.data());
+      batch_bath_offsets_.resize(offsets.size());
+      batch_bath_offsets_.copy_from_host(offsets.data());
+      batch_energy_.resize(6 * batch_groups_->size(), 0.0);
+    }
+    if (batch_states_->size() == 0) {
+      batch_states_->resize(n);
+      for (size_t i = 0; i < batch_trajectory_ids_.size(); ++i) {
+        int start = batch_lane_offsets_[i], count = batch_lane_offsets_[i + 1] - start;
+        initialize_batch_lan_states<<<(count - 1) / 128 + 1, 128>>>(batch_states_->data() + start,
+          count, batch_seed_ + static_cast<unsigned long long>(batch_trajectory_ids_[i]));
+      }
+      GPU_CHECK_KERNEL
+    } else if (batch_states_->size() != n) PRINT_INPUT_ERROR("Batch Langevin RNG size changed.");
+  }
   if (run_mode_ == RunMode::NVT) {
     c2 = sqrt((1 - c1 * c1) * K_B * temperature);
     const int number_of_atoms = atom.number_of_atoms;
@@ -310,22 +454,6 @@ void Ensemble_LAN::initialize_run(
       curand_states.resize(number_of_atoms);
       initialize_curand_states<<<grid_size, 128>>>(
         curand_states.data(), number_of_atoms, rand());
-    } else {
-      if (batch_max_atoms_ <= 0 ||
-          batch_lane_offsets_.size() != batch_trajectory_ids_.size() + 1 ||
-          batch_lane_offsets_.front() != 0 ||
-          batch_lane_offsets_.back() != number_of_atoms)
-        PRINT_INPUT_ERROR("Invalid nvt_batch Langevin RNG layout.");
-      if (batch_states_->size() == 0) {
-        batch_states_->resize(number_of_atoms);
-        for (size_t i = 0; i < batch_trajectory_ids_.size(); ++i) {
-          const int start = batch_lane_offsets_[i];
-          const int count = batch_lane_offsets_[i + 1] - start;
-          const unsigned long long seed = batch_seed_ + static_cast<unsigned long long>(batch_trajectory_ids_[i]);
-          initialize_batch_lan_states<<<(count - 1) / 128 + 1, 128>>>(
-            batch_states_->data() + start, count, seed);
-        }
-      }
     }
     GPU_CHECK_KERNEL
     return;
@@ -333,6 +461,8 @@ void Ensemble_LAN::initialize_run(
 
   c2_source = sqrt((1 - c1 * c1) * K_B * (temperature + delta_temperature));
   c2_sink = sqrt((1 - c1 * c1) * K_B * (temperature - delta_temperature));
+
+  if (!batch_trajectory_ids_.empty()) return;
 
   if (run_mode_ == RunMode::HEAT_REGION) {
     const int number_of_atoms = atom.number_of_atoms;
@@ -362,7 +492,11 @@ void Ensemble_LAN::initialize_run(
   GPU_CHECK_KERNEL
   energy_transferred[0] = 0.0;
   energy_transferred[1] = 0.0;
-  initialize_group_kinetic_energy_workspace(2 * group[0].number);
+  const int source_blocks = (N_source + 127) / 128;
+  const int sink_blocks = (N_sink + 127) / 128;
+  heat_group_partials_.resize(source_blocks + sink_blocks);
+  heat_group_energy_.resize(6);
+  heat_group_energy_.fill(0.0);
 }
 
 // wrapper of the global Langevin thermostatting kernels
@@ -380,7 +514,7 @@ void Ensemble_LAN::integrate_nvt_lan_half(
       mass.data(), velocity_per_atom.data(), velocity_per_atom.data() + number_of_atoms,
       velocity_per_atom.data() + 2 * number_of_atoms,
       fused_atom && !first ? fused_atom->force_per_atom.data() : nullptr,
-      number_of_atoms, time_step);
+      number_of_atoms, time_step, fixed_group >= 0 ? batch_fixed_.data() : nullptr);
   } else {
     gpu_langevin<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
       batch_states_ ? batch_states_->data() : curand_states.data(),
@@ -393,6 +527,8 @@ void Ensemble_LAN::integrate_nvt_lan_half(
       velocity_per_atom.data() + 2 * number_of_atoms);
   }
   GPU_CHECK_KERNEL
+
+  if (!batch_trajectory_ids_.empty() && fixed_group >= 0) return;
 
   const bool is_batch = !batch_trajectory_ids_.empty();
   const int replicas = is_batch ? static_cast<int>(batch_trajectory_ids_.size()) : 1;
@@ -433,65 +569,27 @@ void Ensemble_LAN::integrate_heat_lan_half(
   const GPU_Vector<double>& mass,
   GPU_Vector<double>& velocity_per_atom)
 {
-  const int number_of_atoms = mass.size();
-
-  const int Ng = group[0].number;
-  std::vector<double>& ek2 = group_kinetic_energy_cpu_;
-  GPU_Vector<double>& ke = group_kinetic_energy_;
-
-  find_ke<<<Ng, 512>>>(
-    group[0].size.data(),
-    group[0].size_sum.data(),
-    group[0].contents.data(),
-    mass.data(),
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms,
-    ke.data());
+  const int n = mass.size();
+  const int source_blocks = (N_source + 127) / 128;
+  const int sink_blocks = (N_sink + 127) / 128;
+  double* velocity = velocity_per_atom.data();
+  if (source_blocks) {
+    gpu_heat_group_langevin<<<source_blocks, 128>>>(
+      curand_states_source.data(), N_source, offset_source, group[0].contents.data(),
+      c1, c2_source, mass.data(), velocity, velocity+n, velocity+2*n, heat_group_partials_.data());
+    GPU_CHECK_KERNEL
+  }
+  if (sink_blocks) {
+    gpu_heat_group_langevin<<<sink_blocks, 128>>>(
+      curand_states_sink.data(), N_sink, offset_sink, group[0].contents.data(),
+      c1, c2_sink, mass.data(), velocity, velocity+n, velocity+2*n,
+      heat_group_partials_.data()+source_blocks);
+    GPU_CHECK_KERNEL
+  }
+  gpu_heat_group_accumulate<<<2, 128>>>(
+    heat_group_partials_.data(), source_blocks, sink_blocks, heat_group_energy_.data());
   GPU_CHECK_KERNEL
 
-  gpu_langevin<<<(N_source - 1) / 128 + 1, 128>>>(
-    curand_states_source.data(),
-    N_source,
-    offset_source,
-    group[0].contents.data(),
-    c1,
-    c2_source,
-    mass.data(),
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms);
-  GPU_CHECK_KERNEL
-
-  gpu_langevin<<<(N_sink - 1) / 128 + 1, 128>>>(
-    curand_states_sink.data(),
-    N_sink,
-    offset_sink,
-    group[0].contents.data(),
-    c1,
-    c2_sink,
-    mass.data(),
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms);
-  GPU_CHECK_KERNEL
-
-  find_ke<<<Ng, 512>>>(
-    group[0].size.data(),
-    group[0].size_sum.data(),
-    group[0].contents.data(),
-    mass.data(),
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms,
-    ke.data() + Ng);
-  GPU_CHECK_KERNEL
-
-  ke.copy_to_host(ek2.data());
-  energy_transferred[0] += ek2[source] * 0.5;
-  energy_transferred[1] += ek2[sink] * 0.5;
-  energy_transferred[0] -= ek2[Ng + source] * 0.5;
-  energy_transferred[1] -= ek2[Ng + sink] * 0.5;
 }
 
 void Ensemble_LAN::integrate_heat_lan_region_half(
@@ -598,6 +696,13 @@ void Ensemble_LAN::compute1(
   Atom& atom,
   GPU_Vector<double>& thermo)
 {
+  if (!batch_trajectory_ids_.empty() && (type == EnsembleType::HEAT_LAN || fixed_group >= 0)) {
+    if (type == EnsembleType::NVT_LAN)
+      integrate_nvt_lan_half(atom.mass, atom.velocity_per_atom, double(step) / number_of_steps);
+    else batch_heat_half(atom);
+    batch_verlet(true, time_step, atom);
+    return;
+  }
   if (type == EnsembleType::NVT_LAN) {
     if (!batch_trajectory_ids_.empty() && fixed_group == -1) {
       integrate_nvt_lan_half(
@@ -643,6 +748,13 @@ void Ensemble_LAN::compute2(
   GPU_Vector<double>& thermo,
   Force& force)
 {
+  if (!batch_trajectory_ids_.empty() && (type == EnsembleType::HEAT_LAN || fixed_group >= 0)) {
+    batch_verlet(false, time_step, atom);
+    if (type == EnsembleType::NVT_LAN)
+      integrate_nvt_lan_half(atom.mass, atom.velocity_per_atom, double(step) / number_of_steps);
+    else batch_heat_half(atom);
+    return;
+  }
   if (type == EnsembleType::NVT_LAN) {
     if (!batch_trajectory_ids_.empty() && fixed_group == -1) {
       integrate_nvt_lan_half(
@@ -660,7 +772,7 @@ void Ensemble_LAN::compute2(
 
     integrate_nvt_lan_half(atom.mass, atom.velocity_per_atom, double(step) / number_of_steps);
 
-    if (batch_trajectory_ids_.empty()) find_thermo(
+    if (batch_trajectory_ids_.empty() && !(box.skip_force_virial && box.skip_force_energy)) find_thermo(
       box.get_volume(),
       group,
       atom.mass,

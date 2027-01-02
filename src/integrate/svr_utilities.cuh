@@ -25,12 +25,15 @@
 #pragma once
 #include "utilities/gpu_macro.cuh"
 
+// Internal linkage keeps each translation unit's original Gaussian stream separate.
+static int gasdev_ready = 0;
+static double gasdev_spare = 0;
 static double gasdev(std::mt19937& rng)
 {
   std::uniform_real_distribution<double> rand1(0, 1);
 
-  static int iset = 0;
-  static double gset;
+  int& iset = gasdev_ready;
+  double& gset = gasdev_spare;
   double fac, rsq, v1, v2;
 
   if (iset == 0) {
@@ -101,6 +104,14 @@ static double resamplekin_sumnoises(int nn, std::mt19937& rng)
   }
 }
 
+static __host__ __device__ inline double resampled_energy(
+  double kk, double sigma, int ndeg, double taut, double rr, double noise)
+{
+  const double factor = taut > 0.1 ? exp(-1.0 / taut) : 0.0;
+  return kk + (1.0 - factor) * (sigma * (noise + rr * rr) / ndeg - kk) +
+         2.0 * rr * sqrt(kk * sigma / ndeg * (1.0 - factor) * factor);
+}
+
 static inline double resamplekin(double kk, double sigma, int ndeg, double taut, std::mt19937& rng)
 {
   /*
@@ -109,14 +120,6 @@ static inline double resamplekin(double kk, double sigma, int ndeg, double taut,
     ndeg:  number of degrees of freedom of the atoms to be thermalized
     taut:  relaxation time of the thermostat, in units of 'how often this routine is called'
   */
-  double factor, rr;
-  if (taut > 0.1) {
-    factor = exp(-1.0 / taut);
-  } else {
-    factor = 0.0;
-  }
-  rr = gasdev(rng);
-  return kk +
-         (1.0 - factor) * (sigma * (resamplekin_sumnoises(ndeg - 1, rng) + rr * rr) / ndeg - kk) +
-         2.0 * rr * sqrt(kk * sigma / ndeg * (1.0 - factor) * factor);
+  const double rr = gasdev(rng);
+  return resampled_energy(kk, sigma, ndeg, taut, rr, resamplekin_sumnoises(ndeg - 1, rng));
 }

@@ -102,6 +102,11 @@ Each SHC block contains 1999 correlation rows and 800 frequency rows.
 GPUMD checks the available frame count before warmup and warns when
 the requested maximum angular frequency exceeds the Nyquist limit.
 
+Native single-direction batches can combine structures with different atom counts
+and cells. Optional ``compute_proton_hopping`` writes separate files per case.
+Warmup starts from supplied velocities and evolves them with Langevin dynamics.
+Mixed batches can be slower than separate runs grouped by atom count.
+
 All cases share the potential, production step count, time step and NHC
 settings. Each has its own thermostat chain. WPE accepts up to 128 real
 single-direction trajectories per queue. Explicit ``wpe`` groups compatible

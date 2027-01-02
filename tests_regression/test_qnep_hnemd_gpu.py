@@ -105,6 +105,64 @@ def rows(path, columns=5):
     return data
 
 
+def heterogeneous_single(executable, root, mixed_geometry=False):
+    cases = [("a", 81, "13.5"), ("b", 78, "13.5")]
+    if mixed_geometry:
+        cases += [("c", 75, "13.4"), ("d", 72, "15.5")]
+
+    def execute(width):
+        work = root / f"heterogeneous_{'mixed_' if mixed_geometry else ''}{width}"
+        work.mkdir()
+        shutil.copyfile(MODEL, work / "nep.txt")
+        for name, count, lattice in cases:
+            case = work / "cases" / name
+            case.mkdir(parents=True)
+            lines = water().splitlines()
+            lines[0] = str(count)
+            lines[1] = lines[1].replace("13.5", lattice)
+            (case / "model.xyz").write_text("\n".join(lines[:count + 2]) + "\n")
+        lines = [f"hnemd_batch {width} cases single native", "potential nep.txt",
+                 "kspace pppm 0.5", "velocity 300 seed 12345", "time_step 0.1",
+                 "ensemble nvt_lan 300 300 100", "run 4",
+                 "ensemble nvt_nhc 300 300 100", "compute_hnemd 2 0 0 0.0001",
+                 "batch_hnemd b 2 0 0 0.0002", "compute_shc 1 100 2 4 10",
+                 "compute_proton_hopping 1 1.15 0.10 0.2 detail geometry", "run 120"]
+        (work / "run.in").write_text("\n".join(lines) + "\n")
+        result = subprocess.run([str(executable)], cwd=work, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        assert result.returncode == 0, result.stdout
+        if width == len(cases):
+            assert f"{width} equilibrated structures, {width} driven trajectories" in result.stdout, result.stdout
+            if mixed_geometry:
+                assert "PPPM heterogeneous batch group (3 trajectories):" in result.stdout, result.stdout
+                assert "PPPM heterogeneous batch group (1 trajectories):" in result.stdout, result.stdout
+        return work
+
+    reference, batch = execute(1), execute(len(cases))
+    for name, _, _ in cases:
+        for filename in ("kappa_z.out", "shc_z.out"):
+            left, right = [], []
+            for work, target in ((reference, left), (batch, right)):
+                for line in (work / "cases" / name / filename).read_text().splitlines():
+                    if line.strip() and not line.lstrip().startswith("#"):
+                        target.append([float(x) for x in line.split()])
+            assert left and len(left) == len(right), (name, filename)
+            if filename == "kappa_z.out":
+                assert len(left) == 60
+            scales = [max(1e-8, *(abs(row[i]) for row in left)) for i in range(len(left[0]))]
+            for a, b in zip(left, right):
+                assert len(a) == len(b)
+                for i, (x, y) in enumerate(zip(a, b)):
+                    assert math.isfinite(x) and math.isfinite(y)
+                    assert abs(x-y) <= 5e-4 * scales[i] + 1e-8, (name, filename, x, y)
+        for filename in ("proton_hopping.out", "proton_events.out", "proton_initial.out",
+                         "proton_segments.out", "proton_geometry.out"):
+            def values(work):
+                return [line.split() for line in (work / "cases" / name / filename).read_text().splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")]
+            assert values(reference) == values(batch), (name, filename)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -117,6 +175,8 @@ def main():
         run(executable, batch, None, args.wpe)
         assert sorted(p.name for p in batch.glob("kappa_*.out")) == ["kappa_x.out", "kappa_y.out", "kappa_z.out"]
         if not args.wpe:
+            heterogeneous_single(executable, root)
+            heterogeneous_single(executable, root, mixed_geometry=True)
             compacts = []
             for n_max in (6, 8):
                 compact = root / f"compact{n_max}"

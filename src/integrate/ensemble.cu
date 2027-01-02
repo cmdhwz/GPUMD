@@ -18,6 +18,7 @@ The abstract base class (ABC) for the ensemble classes.
 ------------------------------------------------------------------------------*/
 
 #include "ensemble.cuh"
+#include <algorithm>
 #include "utilities/common.cuh"
 #include "utilities/gpu_macro.cuh"
 #include <cstring>
@@ -503,7 +504,9 @@ void Ensemble::scale_velocity_global(const double factor, GPU_Vector<double>& ve
   GPU_CHECK_KERNEL
 }
 
+template <bool finish>
 static __global__ void gpu_find_vc_and_ke(
+  const int group1, const int group2, const int* selected_groups,
   const int* g_group_size,
   const int* g_group_size_sum,
   const int* g_group_contents,
@@ -514,12 +517,11 @@ static __global__ void gpu_find_vc_and_ke(
   double* g_vcx,
   double* g_vcy,
   double* g_vcz,
-  double* g_ke)
+  double* g_ke, int tiles, double* parts)
 {
-  //<<<number_of_groups, 512>>>
-
   int tid = threadIdx.x;
-  int bid = blockIdx.x;
+  int bid = selected_groups ? selected_groups[blockIdx.x] :
+    (group1 < 0 ? blockIdx.x : (blockIdx.x == 0 ? group1 : group2));
 
   int group_size = g_group_size[bid];
   int offset = g_group_size_sum[bid];
@@ -537,7 +539,16 @@ static __global__ void gpu_find_vc_and_ke(
   s_vz[tid] = 0.0;
   s_ke[tid] = 0.0;
 
-  for (int batch = 0; batch < number_of_batches; ++batch) {
+  if (finish) {
+    if (tid < tiles) {
+      const double* p = parts + (blockIdx.x * tiles + tid) * 5;
+      s_mc[tid] = p[0];
+      s_vx[tid] = p[1];
+      s_vy[tid] = p[2];
+      s_vz[tid] = p[3];
+      s_ke[tid] = p[4];
+    }
+  } else for (int batch = blockIdx.y; batch < number_of_batches; batch += tiles) {
     int n = tid + batch * 512;
     if (n < group_size) {
       int index = g_group_contents[offset + n];
@@ -545,7 +556,6 @@ static __global__ void gpu_find_vc_and_ke(
       double vx = g_vx[index];
       double vy = g_vy[index];
       double vz = g_vz[index];
-
       s_mc[tid] += mass;
       s_vx[tid] += mass * vx;
       s_vy[tid] += mass * vy;
@@ -568,6 +578,15 @@ static __global__ void gpu_find_vc_and_ke(
   }
 
   if (tid == 0) {
+    if (!finish && tiles > 1) {
+      double* p = parts + (blockIdx.x * tiles + blockIdx.y) * 5;
+      p[0] = s_mc[0];
+      p[1] = s_vx[0];
+      p[2] = s_vy[0];
+      p[3] = s_vz[0];
+      p[4] = s_ke[0];
+      return;
+    }
     double mc = s_mc[0];
     double vx = s_vx[0] / mc;
     double vy = s_vy[0] / mc;
@@ -589,11 +608,19 @@ void Ensemble::find_vc_and_ke(
   double* vcx,
   double* vcy,
   double* vcz,
-  double* ke)
+  double* ke,
+  bool source_sink_only, const int* selected_groups, int selected_count)
 {
   const int number_of_atoms = mass.size();
 
-  gpu_find_vc_and_ke<<<group[0].number, 512>>>(
+  const int groups = selected_groups ? selected_count : (source_sink_only ? 2 : group[0].number);
+  const int largest = source_sink_only ? std::max(group[0].cpu_size[source], group[0].cpu_size[sink])
+                                       : number_of_atoms / groups;
+  const int tiles = std::min(512, 1 + (largest - 1) / 1024);
+  const size_t count = size_t(groups) * tiles * 5;
+  if (tiles > 1 && bath_partials_.size() < count) bath_partials_.resize(count);
+  gpu_find_vc_and_ke<false><<<dim3(groups, tiles), 512>>>(
+    source_sink_only ? source : -1, source_sink_only ? sink : 0, selected_groups,
     group[0].size.data(),
     group[0].size_sum.data(),
     group[0].contents.data(),
@@ -604,53 +631,30 @@ void Ensemble::find_vc_and_ke(
     vcx,
     vcy,
     vcz,
-    ke);
+    ke, tiles, bath_partials_.data());
   GPU_CHECK_KERNEL
+  if (tiles > 1) {
+    gpu_find_vc_and_ke<true><<<groups, 512>>>(
+      source_sink_only ? source : -1, source_sink_only ? sink : 0, selected_groups,
+      group[0].size.data(), group[0].size_sum.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
+      vcx, vcy, vcz, ke, tiles, bath_partials_.data());
+    GPU_CHECK_KERNEL
+  }
 }
 
 static __global__ void gpu_scale_velocity(
-  const int number_of_particles,
-  const int label_1,
-  const int label_2,
-  const int* g_atom_label,
-  const double factor_1,
-  const double factor_2,
-  const double* g_vcx,
-  const double* g_vcy,
-  const double* g_vcz,
-  const double* g_ke,
-  double* g_vx,
-  double* g_vy,
-  double* g_vz)
+  int source, int sink, const int* sizes, const int* offsets, const int* contents,
+  double factor_1, double factor_2, const double* vcx, const double* vcy,
+  const double* vcz, double* vx, double* vy, double* vz, const double* factors)
 {
-  // <<<(N - 1) / BLOCK_SIZE + 1, BLOCK_SIZE>>>
-
-  int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n < number_of_particles) {
-    int atom_label = g_atom_label[n];
-
-    if (atom_label == label_1) {
-      // center of mass velocity for the source
-      double vcx = g_vcx[atom_label];
-      double vcy = g_vcy[atom_label];
-      double vcz = g_vcz[atom_label];
-
-      // momentum is conserved
-      g_vx[n] = vcx + factor_1 * (g_vx[n] - vcx);
-      g_vy[n] = vcy + factor_1 * (g_vy[n] - vcy);
-      g_vz[n] = vcz + factor_1 * (g_vz[n] - vcz);
-    }
-    if (atom_label == label_2) {
-      // center of mass velocity for the sink
-      double vcx = g_vcx[atom_label];
-      double vcy = g_vcy[atom_label];
-      double vcz = g_vcz[atom_label];
-
-      // momentum is conserved
-      g_vx[n] = vcx + factor_2 * (g_vx[n] - vcx);
-      g_vy[n] = vcy + factor_2 * (g_vy[n] - vcy);
-      g_vz[n] = vcz + factor_2 * (g_vz[n] - vcz);
-    }
+  const int label = blockIdx.y == 0 ? source : sink;
+  const int m = blockIdx.x * blockDim.x + threadIdx.x;
+  if (m < sizes[label]) {
+    const int n = contents[offsets[label] + m];
+    const double factor = factors ? factors[blockIdx.y] : (blockIdx.y == 0 ? factor_1 : factor_2);
+    vx[n] = vcx[label] + factor * (vx[n] - vcx[label]);
+    vy[n] = vcy[label] + factor * (vy[n] - vcy[label]);
+    vz[n] = vcz[label] + factor * (vz[n] - vcz[label]);
   }
 }
 
@@ -661,25 +665,19 @@ void Ensemble::scale_velocity_local(
   const double* vcx,
   const double* vcy,
   const double* vcz,
-  const double* ke,
+  const double* factors,
   const std::vector<Group>& group,
   GPU_Vector<double>& velocity_per_atom)
 {
   const int number_of_atoms = velocity_per_atom.size() / 3;
 
-  gpu_scale_velocity<<<(number_of_atoms - 1) / 128 + 1, 128>>>(
-    number_of_atoms,
-    source,
-    sink,
-    group[0].label.data(),
-    factor_1,
-    factor_2,
-    vcx,
-    vcy,
-    vcz,
-    ke,
-    velocity_per_atom.data(),
-    velocity_per_atom.data() + number_of_atoms,
-    velocity_per_atom.data() + 2 * number_of_atoms);
+  const int source_blocks = (group[0].cpu_size[source] + 127) / 128;
+  const int sink_blocks = (group[0].cpu_size[sink] + 127) / 128;
+  const int blocks = source_blocks > sink_blocks ? source_blocks : sink_blocks;
+  if (blocks == 0) return;
+  gpu_scale_velocity<<<dim3(blocks, 2), 128>>>(
+    source, sink, group[0].size.data(), group[0].size_sum.data(), group[0].contents.data(),
+    factor_1, factor_2, vcx, vcy, vcz, velocity_per_atom.data(),
+    velocity_per_atom.data() + number_of_atoms, velocity_per_atom.data() + 2 * number_of_atoms, factors);
   GPU_CHECK_KERNEL
 }

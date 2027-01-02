@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 class Box;
+class CompactWriter;
 class Group;
 
 class Dump_Restart : public Action
@@ -26,6 +27,7 @@ class Dump_Restart : public Action
 public:
   Dump_Restart(const std::vector<std::string>& tokens, bool verbose = true);
   void set_output_directory(const std::string& directory);
+  void set_compact_writer(CompactWriter* writer);
   void parse(const std::vector<std::string>& tokens, bool verbose = true);
   virtual void pre_run(
     const int number_of_steps,
@@ -60,6 +62,7 @@ public:
 
 private:
   std::string output_directory_;
+  CompactWriter* compact_writer_ = nullptr;
   bool dump_ = false;
   bool backup_ = false;
   int dump_interval_ = 1;

@@ -18,6 +18,7 @@ Dump a restart file
 --------------------------------------------------------------------------------------------------*/
 
 #include "dump_restart.cuh"
+#include "compact_writer.cuh"
 #include "model/box.cuh"
 #include "model/group.cuh"
 #include "utilities/common.cuh"
@@ -88,6 +89,11 @@ void Dump_Restart::set_output_directory(const std::string& directory)
       PRINT_INPUT_ERROR("Invalid nvt_batch restart backup directory name.");
     backup_directory_ = directory + backup_directory_;
   }
+}
+
+void Dump_Restart::set_compact_writer(CompactWriter* writer)
+{
+  compact_writer_ = writer;
 }
 
 void Dump_Restart::parse(const std::vector<std::string>& tokens, bool verbose)
@@ -165,12 +171,66 @@ void Dump_Restart::end_of_step(
     filename = backup_filename.str();
   }
 
-  FILE* fid = my_fopen(filename.c_str(), "w");
-
   const int number_of_atoms = atom.number_of_atoms;
 
   atom.position_per_atom.copy_to_host(atom.cpu_position_per_atom.data());
   atom.velocity_per_atom.copy_to_host(atom.cpu_velocity_per_atom.data());
+
+  if (compact_writer_ && !backup_) {
+    std::string text;
+    text.reserve(256 + static_cast<size_t>(number_of_atoms) * (192 + group.size() * 8));
+    char line[512];
+    const auto append_fmt = [&text, &line](const char* fmt, auto... args) {
+      const int n = std::snprintf(line, sizeof(line), fmt, args...);
+      if (n < 0 || static_cast<size_t>(n) >= sizeof(line))
+        PRINT_INPUT_ERROR("Failed to format restart.xyz line.");
+      text.append(line, static_cast<size_t>(n));
+    };
+    append_fmt("%d\n", number_of_atoms);
+    append_fmt(
+      "pbc=\"%c %c %c\" ",
+      box.pbc_x ? 'T' : 'F',
+      box.pbc_y ? 'T' : 'F',
+      box.pbc_z ? 'T' : 'F');
+    append_fmt(
+      "Lattice=\"%.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g\" ",
+      box.cpu_h[0],
+      box.cpu_h[3],
+      box.cpu_h[6],
+      box.cpu_h[1],
+      box.cpu_h[4],
+      box.cpu_h[7],
+      box.cpu_h[2],
+      box.cpu_h[5],
+      box.cpu_h[8]);
+    if (group.size() == 0) {
+      text += "Properties=species:S:1:pos:R:3:mass:R:1:vel:R:3\n";
+    } else {
+      append_fmt("Properties=species:S:1:pos:R:3:mass:R:1:vel:R:3:group:I:%d\n", int(group.size()));
+    }
+    const double natural_to_A_per_fs = 1.0 / TIME_UNIT_CONVERSION;
+    for (int n = 0; n < number_of_atoms; n++) {
+      append_fmt(
+        "%s %.17g %.17g %.17g %.17g %.17g %.17g %.17g ",
+        atom.cpu_atom_symbol[n].c_str(),
+        atom.cpu_position_per_atom[n],
+        atom.cpu_position_per_atom[n + number_of_atoms],
+        atom.cpu_position_per_atom[n + 2 * number_of_atoms],
+        atom.cpu_mass[n],
+        atom.cpu_velocity_per_atom[n] * natural_to_A_per_fs,
+        atom.cpu_velocity_per_atom[n + number_of_atoms] * natural_to_A_per_fs,
+        atom.cpu_velocity_per_atom[n + 2 * number_of_atoms] * natural_to_A_per_fs);
+      for (size_t m = 0; m < group.size(); ++m) {
+        append_fmt("%d ", group[m].cpu_label[n]);
+      }
+      text.push_back('\n');
+    }
+    std::vector<char> bytes(text.begin(), text.end());
+    compact_writer_->replace(filename, std::move(bytes), false);
+    return;
+  }
+
+  FILE* fid = my_fopen(filename.c_str(), "w");
 
   fprintf(fid, "%d\n", number_of_atoms);
 

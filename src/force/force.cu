@@ -42,6 +42,8 @@ The driver class calculating force and related quantities.
 #include "ilp_tersoff.cuh"
 #include "lj.cuh"
 #include "nep.cuh"
+#include "interface_nep.cuh"
+#include "interface_nep_charge.cuh"
 #include "nep_multigpu.cuh"
 #include "nep_charge.cuh"
 #include "potential.cuh"
@@ -142,7 +144,11 @@ std::unique_ptr<Potential> Force::create_potential(
     strcmp(potential_name, "nep4_zbl_charge1") == 0 ||
     strcmp(potential_name, "nep4_zbl_charge2") == 0 ||
     strcmp(potential_name, "nep4_zbl_charge3") == 0) {
-    potential.reset(new NEP_Charge(tokens[1].c_str(), number_of_atoms, run_input));
+    if (!box.batch_mode && run_input.contains("compute_interface_shc")) {
+      potential.reset(new InterfaceNEP_Charge(tokens[1].c_str(), number_of_atoms, run_input));
+    } else {
+      potential.reset(new NEP_Charge(tokens[1].c_str(), number_of_atoms, run_input));
+    }
     is_nep = true;
   } else if (
     strcmp(potential_name, "nep4") == 0 || strcmp(potential_name, "nep4_zbl") == 0 ||
@@ -153,8 +159,21 @@ std::unique_ptr<Potential> Force::create_potential(
 #ifdef ZHEYONG
     num_gpus = 3;
 #endif
+    bool every_step_interface = false;
+    for (const auto& line : run_input.lines()) {
+      int interval = 0;
+      if (line.tokens.size() > 1 && line.tokens[0] == "compute_interface_shc" &&
+          is_valid_int(line.tokens[1], &interval) && interval == 1) {
+        every_step_interface = true;
+      }
+    }
+    const bool interface_requested = !box.batch_mode && run_input.contains("compute_interface_shc");
     if (num_gpus == 1 || box.batch_mode) {
-      potential.reset(new NEP(tokens[1].c_str(), number_of_atoms, run_input));
+      if (interface_requested && every_step_interface) {
+        potential.reset(new InterfaceNEP(tokens[1].c_str(), number_of_atoms, run_input));
+      } else {
+        potential.reset(new NEP(tokens[1].c_str(), number_of_atoms, run_input));
+      }
     } else {
       int partition_direction = -1;
       if (num_param == 3) {
@@ -171,6 +190,11 @@ std::unique_ptr<Potential> Force::create_potential(
       potential.reset(
         new NEP_MULTIGPU(
           num_gpus, tokens[1].c_str(), number_of_atoms, partition_direction, run_input));
+    }
+    if (interface_requested && !dynamic_cast<InterfaceNEP*>(potential.get())) {
+      interface_nep_observer_.reset(new InterfaceNEP(tokens[1].c_str(), number_of_atoms, run_input, true));
+      interface_nep_observer_->N1 = 0;
+      interface_nep_observer_->N2 = number_of_atoms;
     }
     is_nep = true;
 #ifdef USE_DEEPMD
@@ -256,12 +280,52 @@ void Force::parse_potential(
       PRINT_INPUT_ERROR(
         "Wisevolve Potential Engine integration supports exactly one potential. Use standard GPUMD for multiple potentials.\n");
     }
-    (void)run_input;
+    if (!box.batch_mode && run_input.contains("compute_interface_shc")) {
+      std::ifstream model(tokens[1]);
+      std::string model_type;
+      model >> model_type;
+      if (run_input.contains("dftd3")) PRINT_INPUT_ERROR("WPE interface SHC rejects DFTD3.\n");
+      if (model_type == "nep4" || model_type == "nep4_zbl") {
+        interface_nep_observer_.reset(new InterfaceNEP(tokens[1].c_str(), number_of_atoms, run_input));
+      } else if (model_type == "nep4_charge1" || model_type == "nep4_charge2" ||
+                 model_type == "nep4_zbl_charge1" || model_type == "nep4_zbl_charge2") {
+        const bool smooth = InterfaceNEP_Charge::requested_smoothing() &&
+          (model_type == "nep4_charge1" || model_type == "nep4_zbl_charge1");
+        std::vector<std::string> observer_lines;
+        int kspace_count = 0;
+        for (const auto& line : run_input.lines()) {
+          if (!line.tokens.empty() && line.tokens[0] == "kspace") {
+            ++kspace_count;
+            observer_lines.push_back(!smooth && line.tokens.size() == 2 && line.tokens[1] == "pppm"
+              ? "kspace pppm 1.0" : line.raw_line);
+          } else {
+            observer_lines.push_back(line.raw_line);
+          }
+        }
+        if (kspace_count > 1) PRINT_INPUT_ERROR("WPE qNEP SHC requires one consistent kspace setting.\n");
+        if (!kspace_count && !smooth) observer_lines.push_back("kspace pppm 1.0");
+        RunInput observer_input(observer_lines);
+        interface_nep_observer_.reset(new InterfaceNEP_Charge(tokens[1].c_str(), number_of_atoms, observer_input));
+      } else {
+        PRINT_INPUT_ERROR("WPE interface SHC supports regular NEP4 and qNEP charge1/charge2 only.\n");
+      }
+      interface_nep_observer_->N1 = 0;
+      interface_nep_observer_->N2 = number_of_atoms;
+      auto* local = dynamic_cast<InterfaceNEP_Charge*>(interface_nep_observer_.get());
+      if (local && (local->distributed() || local->smoothing())) {
+        printf("    GPUMD %s qNEP handles forces; the WPE library is not used for force calculation.\n",
+          local->distributed() ? "distributed" : "smoothed");
+        potentials.push_back(std::move(interface_nep_observer_));
+        return;
+      }
+    }
     if (box.batch_mode) {
       std::ifstream model(tokens[1]);
       std::string kind;
       model >> kind;
-      wpe_qnep_batch_ = kind.find("charge") != std::string::npos;
+      // WPE 1.0.0 cannot queue ZBL evaluations through its PIMD interface.
+      wpe_qnep_batch_ = kind.find("charge") != std::string::npos ||
+        (kind == "nep4_zbl" && !box.hnemd_batch && !box.npt_batch && nvt_batch_boxes_.empty());
       const char* queue_env = std::getenv("GPUMD_WPE_QNEP_QUEUE");
       if (queue_env && strcmp(queue_env, "1") == 0 &&
           (kind == "nep4_charge1" || kind == "nep4_charge2") &&
@@ -367,16 +431,29 @@ void Force::resolve_wpe_batch_check_interval(const bool hnemd_batch)
 
 void Force::wpe_process_command(
   const std::vector<std::string>& tokens,
-  const int current_number_of_atoms, const Box& box, bool qnep_hopping)
+  const int current_number_of_atoms, const Box& box, bool qnep_hopping, bool local_virial)
 {
   if (use_native_batch_) return;
   WpeStageInfo stage{};
   const int n = box.batch_mode ? current_number_of_atoms / box.batch_count : current_number_of_atoms;
   if (wpe_stage_state_.process_command(tokens, n, stage)) {
+    if (local_virial) stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+    auto* observer = dynamic_cast<InterfaceNEP_Charge*>(interface_nep_observer_.get());
+    if (observer && !tokens.empty() && tokens[0] == "run") {
+      const bool stage_pppm = stage.qnep_kspace_method == WPE_QNEP_KSPACE_PPPM;
+      if (stage_pppm != observer->interface_uses_pppm() ||
+          (stage_pppm && std::abs(stage.qnep_pppm_spacing - observer->interface_pppm_spacing()) > 1e-12)) {
+        PRINT_INPUT_ERROR("WPE qNEP SHC observer kspace settings differ from the active WPE stage.\n");
+      }
+      stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
+    }
     // WPE 1.0.0 qNEP force-only evaluation can fail with a CUDA error.
     if (qnep_hopping) stage.facts |= WPE_STAGE_HAS_SYSTEM_VIRIAL_CONSUMER;
     if (box.batch_mode) {
       resolve_wpe_batch_check_interval(box.hnemd_batch);
+      // The heat diagnostics are consumed by BatchHeatOutput before WPE parses the run.
+      const bool heat = stage.ensemble_name && strcmp(stage.ensemble_name, "heat_lan") == 0;
+      if (heat) stage.facts |= WPE_STAGE_HAS_ATOM_VIRIAL_CONSUMER;
       batch_reference_stage_ = stage;
       if (box.hnemd_batch) {
         batch_reference_stage_.ensemble_name = "nvt_nhc";
@@ -397,7 +474,8 @@ void Force::wpe_process_command(
       if (queued && box.batch_count > WPE_MAX_QUEUE_LANES)
         PRINT_INPUT_ERROR("WPE PIMD force queue capacity exceeded.");
       wpe_batch_request_count_ = queued && !separate ? box.batch_count + box.batch_count % 2 : box.batch_count;
-      const char* ensemble_label = stage.ensemble_name && strcmp(stage.ensemble_name, "nve") == 0 ? "NVE" : "NVT";
+      const char* ensemble_label = heat ? "heat_lan" :
+        (stage.ensemble_name && strcmp(stage.ensemble_name, "nve") == 0 ? "NVE" : "NVT");
       if (queued && !separate) stage.ensemble_name = "pimd";
       else if (separate) stage = batch_reference_stage_;
       else if (nvt_batch_boxes_.empty()) stage.ensemble_name = "nve";
@@ -433,7 +511,8 @@ void Force::wpe_process_command(
         printf("Experimental WPE nve_batch: %d independent NVE trajectories requesting %d WPE PIMD force lanes.\n",
                box.batch_count, wpe_batch_request_count_);
     }
-    gpumd_wpe_activate_stage(potentials, stage);
+    if (potentials.empty() || !dynamic_cast<InterfaceNEP_Charge*>(potentials.front().get()))
+      gpumd_wpe_activate_stage(potentials, stage);
     if (box.batch_mode) {
       if (box.batch_count == 1 && !box.hnemd_batch && nvt_batch_boxes_.empty())
         printf("Experimental WPE nve_batch: one independent NVE trajectory using ordinary WPE force evaluation.\n");
@@ -641,7 +720,7 @@ void Force::prepare_compute(
     force_per_atom.data() + number_of_atoms,
     force_per_atom.data() + number_of_atoms * 2,
     box.needs_potential() ? potential_per_atom.data() : nullptr,
-    (box.native_force_batch && !box.batch_sample_virial) ? nullptr : virial_per_atom.data());
+    box.needs_virial() ? virial_per_atom.data() : nullptr);
   GPU_CHECK_KERNEL
 }
 
@@ -1125,8 +1204,29 @@ void Force::compute(
     force_per_atom,
     virial_per_atom);
 
-  if (oh_wall)
+  if (oh_wall) {
+    const int* nn = nullptr;
+    const int* nl = nullptr;
+    const auto* wpe = box.hnemd_batch ? hnemd_wpe_lanes() : nullptr;
+    if (box.native_force_batch && !box.npt_batch && !wpe && get_number_of_potentials() == 1) {
+      if (auto* nep = dynamic_cast<NEP_Charge*>(&get_potential(0))) {
+        const double cutoff = nep->hopping_cutoff(0, 0);
+        bool large = cutoff > 1.71;
+        for (int b = 0; b < box.batch_count && large; ++b) {
+          const Box& cell = get_lane_box_host(box, b);
+          const double volume = cell.get_volume();
+          large = cell.pbc_x && cell.pbc_y && cell.pbc_z;
+          for (int d = 0; d < 3 && large; ++d)
+            large = volume / cell.get_area(d) > 2.5 * (cutoff + 1.0);
+        }
+        if (large && nep->nep_data.NN_radial.size() == static_cast<size_t>(number_of_atoms)) {
+          nn = nep->nep_data.NN_radial.data();
+          nl = nep->nep_data.NL_radial.data();
+        }
+      }
+    }
     oh_wall->apply(box, position_per_atom, potential_per_atom, force_per_atom, virial_per_atom,
-      box.hnemd_batch ? hnemd_wpe_lanes() : nullptr);
+      wpe, nn, nl);
+  }
 
 }

@@ -15,6 +15,7 @@
 
 #pragma once
 #include "action.cuh"
+#include "compact_writer.cuh"
 #include "utilities/gpu_vector.cuh"
 #include "model/atom.cuh"
 #include "model/group.cuh"
@@ -30,12 +31,15 @@ class Force;
 class Group;
 class Integrate;
 class Ensemble;
+class InterfaceGeometry;
 class Measure
 {
 public:
   bool hac_terms = false;
   int hnemd_terms = -1; // unset, off, on for the current run
   int hac_sample_interval() const;
+  int nve_thermo_interval = 0;
+  void set_replay_run_input(const std::vector<std::string>& lines) { replay_lines_ = lines; }
 
   bool parse_action(
     const std::vector<std::string>& tokens,
@@ -54,7 +58,8 @@ public:
     std::vector<Group>& group,
     Atom& atom,
     Box& box,
-    Force& force);
+    Force& force,
+    const bool velocity_correction_enabled);
 
   void setup_force(
     const double time_step,
@@ -115,6 +120,10 @@ public:
 
 private:
   std::vector<std::unique_ptr<Action>> actions_;
+  std::shared_ptr<InterfaceGeometry> interface_geometry_;
+  std::vector<std::string> replay_lines_;
+  std::unique_ptr<CompactWriter> compact_writer_;
+  void* stats_stream_ = nullptr;
 };
 
 class Batch_Output
@@ -123,10 +132,10 @@ public:
   enum Fields { positions = 1, forces = 2, thermodynamics = 4, atomic_energy_or_virial = 8 };
   int fields_at_step(int step) const;
   static void write_batch_thermo(std::vector<std::unique_ptr<Batch_Output>>& outputs,
-    int step, Box& batch_box, const std::vector<Box>& boxes, const Atom& atom);
+    int step, Box& batch_box, const std::vector<Box>& boxes, const Atom& atom, Integrate& integrate);
   Batch_Output(const std::vector<std::vector<std::string>>& commands, const std::string& directory,
     const Atom& batch_atom, int atom_offset, int atoms_in_trajectory,
-    std::vector<Group>& frame_group);
+    std::vector<Group>& frame_group, CompactWriter* compact_writer = nullptr);
   void pre_run(int steps, double dt, Integrate& integrate, Box& box, Force& force);
   void end_of_step(int steps, int step, double global_time, Integrate& integrate,
     Box& box, Atom& batch_atom, Force& force, int fields, const double* npt_thermo);

@@ -756,7 +756,7 @@ static __global__ void calc_UF_force(
 
     for (int i1 = 0; i1 < g_NN[i]; ++i1) {
 
-      int n2 = g_NL[i + number_of_atoms * i1];
+      int n2 = g_NL[i + size_t(number_of_atoms) * i1];
 
       double x12double = g_x[n2] - x1;
       double y12double = g_y[n2] - y1;

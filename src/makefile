@@ -37,6 +37,10 @@ endif
 INC = -I./
 LDFLAGS = 
 LIBS = -lcublas -lcusolver -lcufft
+ifeq ($(USE_NETCDF),1)
+override CFLAGS += -DUSE_NETCDF
+LIBS += -lnetcdf
+endif
 NEP_LIBS =
 GNEP_LIBS =
 # Opt in when the DeepMD library provides the canonical graph API.

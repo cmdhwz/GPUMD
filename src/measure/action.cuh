@@ -34,6 +34,8 @@ public:
 
   std::string action_name = "";
 
+  virtual std::vector<std::string> interface_output_paths() const { return {}; }
+
   virtual void pre_run(
     const int number_of_steps,
     const double time_step,

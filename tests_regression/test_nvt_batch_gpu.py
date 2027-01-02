@@ -323,7 +323,7 @@ def check_qnep_thermo_only(executable, root):
         compare_thermo(single / path, batch / path, rel_tol=5e-4, abs_tol=1e-4, steps=12)
 
 
-def check_qnep_neighbor_rebuild(executable, root):
+def check_qnep_neighbor_rebuild(executable, root, long_active=False):
     # Lane 1 enters the cutoff from outside the original candidate list.
     frames = [
         make_frame([32, 0, 0, 0, 32, 0, 0, 0, 32], ["H", "H", "H"],
@@ -333,14 +333,19 @@ def check_qnep_neighbor_rebuild(executable, root):
                    [(0.2, 0.5, 0.5), (0.438333333333, 0.5, 0.5)],
                    velocities=[(0.02, 0, 0), (-0.02, 0, 0)]),
     ]
-    test_dir = root / "qnep_neighbor_rebuild"
+    if long_active:
+        frames[1] = make_frame([30, 0, 0, 0, 30, 0, 0, 0, 30], ["H"] * 4,
+            [(0.2, 0.5, 0.5), (0.438333333333, 0.5, 0.5),
+             (0.7, 0.1, 0.2), (0.9, 0.8, 0.1)],
+            velocities=[(0.02, 0, 0), (-0.02, 0, 0), (0, 0, 0), (0, 0, 0)])
+    test_dir = root / ("qnep_neighbor_rebuild_long" if long_active else "qnep_neighbor_rebuild")
     single, batch = test_dir / "single", test_dir / "batch"
     for work, width in ((single, 1), (batch, 2)):
         work.mkdir(parents=True)
         write_qnep_model(work / "nep.txt", 2)
         (work / "input.xyz").write_text("".join(frames), encoding="utf-8")
         (work / "run.in").write_text(
-            f"nvt_batch {width} input.xyz\npotential nep.txt\n"
+            f"nvt_batch {width} input.xyz native\npotential nep.txt\n"
             "velocity 1 seed 12345\nkspace pppm 0.5\n"
             "time_step 1\nensemble nvt_lan 1 1 1e10\n"
             "dump_xyz 10 trajectory.xyz mass velocity force potential virial precision double\n"
@@ -358,7 +363,7 @@ def check_qnep_neighbor_rebuild(executable, root):
                        rel_tol=5e-4, abs_tol=1e-4, steps=10)
     initial = xyz(batch / "input.xyz")[1][1]
     moving = xyz(batch / "input.xyz.frames/frame_000002/trajectory.xyz")
-    distance = lambda rows: math.dist(*[list(map(float, row[1:4])) for row in rows])
+    distance = lambda rows: math.dist(*[list(map(float, row[1:4])) for row in rows[:2]])
     assert distance(initial) > 7.0
     reference_frames = xyz(single / "input.xyz.frames/frame_000002/trajectory.xyz")
     candidates = []
@@ -532,6 +537,7 @@ def main():
         if not is_wpe:
             check_qnep_thermo_only(executable, root)
             check_qnep_neighbor_rebuild(executable, root)
+            check_qnep_neighbor_rebuild(executable, root, long_active=True)
     print("PASS: nvt_batch heterogeneous GPU regression")
 
 

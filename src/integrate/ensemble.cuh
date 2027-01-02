@@ -40,6 +40,7 @@ enum class EnsembleType
   NPT_QTB,
   HEAT_NHC,
   HEAT_LAN,
+  HEAT_PROFILE,
   HEAT_BDP,
   HEAT_TTM,
   TTM,
@@ -129,6 +130,11 @@ public:
 
   virtual void finalize_run(const Atom& /* atom */, const Box& /* box */) {}
 
+  virtual bool sample_centroid_qv(Atom& /* atom */, double* /* dst_q */, double* /* dst_v */, const Box& /* box */)
+  {
+    return false;
+  }
+
   void find_thermo(
     const double volume,
     const std::vector<Group>& group,
@@ -164,9 +170,16 @@ public:
   int deform_xz = 0;
   int deform_yz = 0;
 
+  virtual const double* get_energy_transferred()
+  {
+    if (bath_state_.size()) bath_state_.copy_to_host(energy_transferred, 2);
+    return energy_transferred;
+  }
+
   double energy_transferred[2]; // energy transferred from system to heat baths
 
   std::vector<double> energy_transferred_n; // energy transferred from system to multiple heat baths
+  GPU_Vector<double> bath_work_n;
 
 protected:
   // Reusable workspaces for local heat baths. The kinetic-energy arrays
@@ -176,6 +189,8 @@ protected:
   GPU_Vector<double> group_com_velocity_y_;
   GPU_Vector<double> group_com_velocity_z_;
   GPU_Vector<double> group_kinetic_energy_;
+  GPU_Vector<double> bath_state_; // two cumulative energies followed by two scale factors
+  GPU_Vector<double> bath_partials_;
   Thermo thermo_;
 
   void initialize_group_kinetic_energy_workspace(const int number_of_groups);
@@ -219,7 +234,9 @@ protected:
     double* vcx,
     double* vcy,
     double* vcz,
-    double* ke);
+    double* ke,
+    bool source_sink_only = false,
+    const int* selected_groups = nullptr, int selected_count = 0);
 
   void scale_velocity_local(
     const double factor_1,
@@ -227,7 +244,7 @@ protected:
     const double* vcx,
     const double* vcy,
     const double* vcz,
-    const double* ke,
+    const double* factors,
     const std::vector<Group>& group,
     GPU_Vector<double>& velocity_per_atom);
 };

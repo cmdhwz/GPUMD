@@ -93,7 +93,8 @@ public:
 #ifdef GPUMD_WPE_ENABLED
   void wpe_process_command(
     const std::vector<std::string>& tokens,
-    int current_number_of_atoms, const Box& box, bool qnep_hopping = false);
+    int current_number_of_atoms, const Box& box, bool qnep_hopping = false,
+    bool local_virial = false);
   void set_nve_batch_native(bool enabled) { use_native_batch_ = enabled; }
   void set_wpe_batch_check_interval(unsigned long long interval)
   {
@@ -118,10 +119,12 @@ public:
   void advance_temperature();
   int get_number_of_potentials() const;
   Potential& get_potential(const int index);
+  Potential* get_interface_observer() { return interface_nep_observer_.get(); }
 
 private:
   bool deepmd_batch_ = true;
   bool deepmd_batch_explicit_ = false;
+  std::unique_ptr<Potential> interface_nep_observer_;
 #ifdef GPUMD_WPE_ENABLED
   WpeGpumdStageState wpe_stage_state_;
   int wpe_batch_request_count_ = 0;

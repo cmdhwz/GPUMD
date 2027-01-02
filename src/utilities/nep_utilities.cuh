@@ -276,12 +276,16 @@ static __device__ void apply_ann_one_layer_charge(
     }
     float x1 = tanh(w0_times_q - b0[n]);
     float tanh_der = 1.0f - x1 * x1;
-    energy += w1[n] * x1;
-    charge += w1[n + N_neu] * x1;
+    const float w1_e = w1[n];
+    const float w1_q = w1[n + N_neu];
+    const float g_e = w1_e * tanh_der;
+    const float g_q = w1_q * tanh_der;
+    energy += w1_e * x1;
+    charge += w1_q * x1;
     for (int d = 0; d < N_des; ++d) {
-      float y1 = tanh_der * w0[n * N_des + d];
-      energy_derivative[d] += w1[n] * y1;
-      charge_derivative[d] += w1[n + N_neu] * y1;
+      const float w = w0[n * N_des + d];
+      energy_derivative[d] += g_e * w;
+      charge_derivative[d] += g_q * w;
     }
   }
   energy -= b1[0];
@@ -1375,6 +1379,85 @@ static __device__ __forceinline__ void accumulate_f12_one(
       const float xy_temp = s[2 * n1 - 1] * real_part + s[2 * n1 - 0] * imag_part;
       for (int d = 0; d < 3; ++d) {
         f12[d] += xy_temp * (z_factor * fnp * r12[d] + fn * dz_factor * dz[d]);
+      }
+    }
+  }
+}
+
+template <int L>
+static __device__ __forceinline__ void accumulate_f12_one_ab(
+  const float d12inv, const float* a, const float* b, const float* r12, float* f12)
+{
+  const float dx[3] = {
+    (1.0f - r12[0] * r12[0]) * d12inv, -r12[0] * r12[1] * d12inv, -r12[0] * r12[2] * d12inv};
+  const float dy[3] = {
+    -r12[0] * r12[1] * d12inv, (1.0f - r12[1] * r12[1]) * d12inv, -r12[1] * r12[2] * d12inv};
+  const float dz[3] = {
+    -r12[0] * r12[2] * d12inv, -r12[1] * r12[2] * d12inv, (1.0f - r12[2] * r12[2]) * d12inv};
+
+  float z_pow[L + 1] = {1.0f};
+  for (int n = 1; n <= L; ++n) {
+    z_pow[n] = r12[2] * z_pow[n - 1];
+  }
+
+  float real_part = 1.0f;
+  float imag_part = 0.0f;
+  for (int n1 = 0; n1 <= L; ++n1) {
+    int n2_start = (L + n1) % 2 == 0 ? 0 : 1;
+    float z_factor = 0.0f;
+    float dz_factor = 0.0f;
+    for (int n2 = n2_start; n2 <= L - n1; n2 += 2) {
+      if (L == 1) {
+        z_factor += Z_COEFFICIENT_1[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_1[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 2) {
+        z_factor += Z_COEFFICIENT_2[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_2[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 3) {
+        z_factor += Z_COEFFICIENT_3[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_3[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 4) {
+        z_factor += Z_COEFFICIENT_4[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_4[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 5) {
+        z_factor += Z_COEFFICIENT_5[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_5[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 6) {
+        z_factor += Z_COEFFICIENT_6[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_6[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 7) {
+        z_factor += Z_COEFFICIENT_7[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_7[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+      if (L == 8) {
+        z_factor += Z_COEFFICIENT_8[n1][n2] * z_pow[n2];
+        if (n2 > 0) dz_factor += Z_COEFFICIENT_8[n1][n2] * n2 * z_pow[n2 - 1];
+      }
+    }
+    if (n1 == 0) {
+      for (int d = 0; d < 3; ++d) {
+        f12[d] += b[0] * z_factor * r12[d] + a[0] * dz_factor * dz[d];
+      }
+    } else {
+      float real_part_n1 = n1 * real_part;
+      float imag_part_n1 = n1 * imag_part;
+      for (int d = 0; d < 3; ++d) {
+        float real_part_dx = dx[d];
+        float imag_part_dy = dy[d];
+        complex_product(real_part_n1, imag_part_n1, real_part_dx, imag_part_dy);
+        f12[d] += (a[2 * n1 - 1] * real_part_dx + a[2 * n1 - 0] * imag_part_dy) * z_factor;
+      }
+      complex_product(r12[0], r12[1], real_part, imag_part);
+      const float xy_a = a[2 * n1 - 1] * real_part + a[2 * n1 - 0] * imag_part;
+      const float xy_b = b[2 * n1 - 1] * real_part + b[2 * n1 - 0] * imag_part;
+      for (int d = 0; d < 3; ++d) {
+        f12[d] += xy_b * z_factor * r12[d] + xy_a * dz_factor * dz[d];
       }
     }
   }

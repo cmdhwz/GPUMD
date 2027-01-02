@@ -64,7 +64,7 @@ protected:
   bool has_nhc = false;
   bool has_lan = false;
   std::vector<int> nhc_labels;
-  std::vector<double> nhc_factors;
+  GPU_Vector<double> d_pos_, d_vel_, d_mass_, lan_work_;
   GPU_Vector<int> gpu_nhc_labels;
   GPU_Vector<double> gpu_nhc_factors;
 
